@@ -49,6 +49,24 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(rope_theta > 0.0f, "основание поворота "
                                        << rope_theta
                                        << " должно быть положительным");
+
+  // Частичный поворот проверяется здесь, а не в ядре: ядру видна только форма
+  // тензора, и оно не знает, что поворот вообще выбран развилкой позиций.
+  if (rope_rotary_dim != 0) {
+    LLM_CHECK_MSG(position == PositionKind::kRope,
+                  "задано " << rope_rotary_dim
+                            << " поворачиваемых координат, но поворот не "
+                               "выбран способом кодирования позиции — число "
+                               "ни на что не повлияло бы");
+    LLM_CHECK_MSG(rope_rotary_dim > 0 && rope_rotary_dim <= head_dim(),
+                  "поворачиваемых координат " << rope_rotary_dim
+                                              << " при размерности головы "
+                                              << head_dim());
+    LLM_CHECK_MSG(rope_rotary_dim % 2 == 0, "поворачиваемых координат "
+                                                << rope_rotary_dim
+                                                << " должно быть чётное число: "
+                                                   "поворот идёт парами");
+  }
   // Ноль допустим: это вырожденная, но осмысленная инициализация нулями.
   LLM_CHECK_MSG(init_std >= 0.0f,
                 "разброс инициализации " << init_std << " отрицателен");
@@ -134,6 +152,9 @@ std::string ModelConfig::to_string() const {
     oss << "none";
   }
   oss << " ffn_kind=" << (ffn == FfnKind::kSwiGlu ? "swiglu" : "gelu");
+  if (rope_rotary_dim != 0) {
+    oss << " rotary=" << rope_rotary_dim;
+  }
   if (qk_norm) {
     oss << " qk_norm";
   }
@@ -206,6 +227,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.n_kv_heads == rhs.n_kv_heads &&
          lhs.max_seq_len == rhs.max_seq_len &&
          lhs.ffn_hidden == rhs.ffn_hidden && lhs.rope_theta == rhs.rope_theta &&
+         lhs.rope_rotary_dim == rhs.rope_rotary_dim &&
          lhs.norm_eps == rhs.norm_eps && lhs.init_std == rhs.init_std &&
          lhs.tie_embeddings == rhs.tie_embeddings && lhs.norm == rhs.norm &&
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&

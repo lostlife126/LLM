@@ -38,7 +38,8 @@ Var embedding(const Var& weight, const std::vector<int32_t>& ids);
 
 // Поворотное кодирование позиции. Обучаемых весов нет, но градиент через него
 // проходит — и поворачивается обратно.
-Var rope(const Var& input, int64_t position_offset, float theta);
+Var rope(const Var& input, int64_t position_offset, float theta,
+         int64_t rotary_dim = 0);
 
 // Функция потерь: скаляр, от которого идёт обратный проход всего обучения.
 Var cross_entropy(const Var& logits, const std::vector<int32_t>& targets);

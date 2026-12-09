@@ -11,12 +11,27 @@ namespace ops {
 namespace {
 
 Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
-                      bool inverse) {
+                      int64_t rotary_dim, bool inverse) {
   LLM_CHECK_MSG(input.rank() >= 2, "RoPE нужны оси позиции и координаты");
   const int64_t head_dim = input.dim(-1);
   const int64_t sequence = input.dim(-2);
   LLM_CHECK_MSG(head_dim % 2 == 0,
                 "размерность головы " << head_dim << " должна быть чётной");
+
+  // Ноль означает «вся голова»; смысл сигнального значения описан в rope.h.
+  const int64_t rotated = rotary_dim == 0 ? head_dim : rotary_dim;
+  // Ноль допустим, и это не послабление: при голове больше нуля он недостижим
+  // — rotary_dim == 0 превращается в head_dim. Достижим он ровно у пустого
+  // тензора формы (..., 0), где голова сама нулевая, а такой тензор здесь
+  // законный вход. Запрет нуля отвергал бы его, и на этом уже ловились:
+  // проверка пустого тензора ниже появилась после такого случая.
+  LLM_CHECK_MSG(
+      rotated >= 0 && rotated <= head_dim,
+      "поворачиваемых координат " << rotated << " при голове " << head_dim);
+  LLM_CHECK_MSG(rotated % 2 == 0, "поворачиваемых координат "
+                                      << rotated
+                                      << " должно быть чётное число: поворот "
+                                         "идёт парами");
 
   const Tensor dense = input.contiguous();
   const float* source = dense.data();
@@ -31,7 +46,7 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
   if (input.numel() == 0) {
     return out;
   }
-  const int64_t pairs = head_dim / 2;
+  const int64_t pairs = rotated / 2;
   const int64_t blocks = input.numel() / (sequence * head_dim);
 
   // Синусы и косинусы считаются один раз на (позицию, пару), а не на каждый
@@ -45,8 +60,12 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
   std::vector<float> cosines(static_cast<std::size_t>(sequence * pairs));
   std::vector<float> sines(cosines.size());
   for (int64_t pair = 0; pair < pairs; ++pair) {
+    // Знаменатель — число поворачиваемых координат, а не размерность головы.
+    // Разбор того, почему это не одно и то же, стоит в rope.h; при полном
+    // повороте rotated равен head_dim, и выражение совпадает с прежним
+    // побитово.
     const double exponent =
-        -2.0 * static_cast<double>(pair) / static_cast<double>(head_dim);
+        -2.0 * static_cast<double>(pair) / static_cast<double>(rotated);
     const double frequency = std::pow(static_cast<double>(theta), exponent);
     for (int64_t step = 0; step < sequence; ++step) {
       const double angle =
@@ -72,6 +91,14 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
         result[base + 2 * pair] = even * cosine - odd * sine;
         result[base + 2 * pair + 1] = even * sine + odd * cosine;
       }
+      // Непровёрнутый хвост копируется, и это обязательно, а не на всякий
+      // случай: out создан через uninitialized, и до появления частичного
+      // поворота это было безопасно ровно потому, что записывались ВСЕ пары.
+      // Оставить хвост незаписанным значило бы отдать наружу мусор из
+      // неинициализированной памяти — а он не падает, он меняет результат.
+      for (int64_t i = rotated; i < head_dim; ++i) {
+        result[base + i] = source[base + i];
+      }
     }
   });
   return out;
@@ -79,13 +106,14 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
 
 }  // namespace
 
-Tensor rope(const Tensor& input, int64_t position_offset, float theta) {
-  return apply_rotation(input, position_offset, theta, false);
+Tensor rope(const Tensor& input, int64_t position_offset, float theta,
+            int64_t rotary_dim) {
+  return apply_rotation(input, position_offset, theta, rotary_dim, false);
 }
 
 Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
-                     float theta) {
-  return apply_rotation(grad_output, position_offset, theta, true);
+                     float theta, int64_t rotary_dim) {
+  return apply_rotation(grad_output, position_offset, theta, rotary_dim, true);
 }
 
 }  // namespace ops

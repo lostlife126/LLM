@@ -289,8 +289,10 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // При других способах кодирования позиции внимание остаётся полностью
   // симметричным по позициям, и порядок задаётся только каузальной маской.
   if (config_.position == PositionKind::kRope) {
-    queries = autograd::rope(queries, position_offset, config_.rope_theta);
-    keys = autograd::rope(keys, position_offset, config_.rope_theta);
+    queries = autograd::rope(queries, position_offset, config_.rope_theta,
+                             config_.rope_rotary_dim);
+    keys = autograd::rope(keys, position_offset, config_.rope_theta,
+                          config_.rope_rotary_dim);
   }
 
   // Ключей и значений может быть больше, чем запросов: при генерации запрос

@@ -11,8 +11,8 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion =
-    4;  // 2 — развилки, 3 — QK-норма и z-loss, 4 — дропаут
+const uint32_t kVersion = 5;  // 2 — развилки, 3 — QK-норма и z-loss,
+                              // 4 — дропаут, 5 — частичный поворот
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -83,6 +83,7 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.qk_norm ? 1 : 0);
   write_pod<float>(file, config.z_loss_coef);
   write_pod<float>(file, config.dropout);
+  write_pod<int64_t>(file, config.rope_rotary_dim);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -119,6 +120,12 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // Дропаут на веса не влияет вовсе — он существует только при обучении, —
     // поэтому старые чекпоинты читаются с нулём и остаются правильными.
     config.dropout = read_pod<float>(file, path);
+  }
+  if (version >= 5) {
+    // Ноль — это «вся голова», то есть ровно то поведение, с которым писались
+    // все предыдущие версии. Поэтому старые чекпоинты читаются правильно без
+    // всяких оговорок, а не «почти правильно».
+    config.rope_rotary_dim = read_pod<int64_t>(file, path);
   }
   config.validate();
   return config;

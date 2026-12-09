@@ -267,6 +267,116 @@ LLM_TEST(Nn, RopeBackwardUndoesRotation) {
                        1e-5);
 }
 
+LLM_TEST(Nn, RopePartialUsesNarrowFrequencyLadder) {
+  // Решающая проверка частичного поворота. Повёрнутая часть обязана совпасть с
+  // полным поворотом головы ТОГО ЖЕ размера, а не с началом поворота большой
+  // головы: знаменатель показателя частоты — число поворачиваемых координат.
+  // Если взять вместо него размерность головы, лестница частот окажется
+  // другой, и ошибка не изменит ни формы, ни длины векторов — только результат.
+  const llm::Tensor wide = random_tensor(llm::Shape({3, 8}), 8101);
+  llm::Tensor narrow = llm::Tensor::uninitialized(llm::Shape({3, 4}));
+  for (int64_t step = 0; step < 3; ++step) {
+    for (int64_t i = 0; i < 4; ++i) {
+      narrow(step, i) = wide(step, i);
+    }
+  }
+
+  const llm::Tensor partial = llm::ops::rope(wide, 5, 10000.0f, 4);
+  const llm::Tensor narrow_full = llm::ops::rope(narrow, 5, 10000.0f);
+  for (int64_t step = 0; step < 3; ++step) {
+    for (int64_t i = 0; i < 4; ++i) {
+      // Побитово, а не приблизительно: арифметика там и там буквально одна и
+      // та же, вплоть до порядка умножений.
+      LLM_CHECK_MSG(partial(step, i) == narrow_full(step, i),
+                    "частичный поворот разошёлся с полным поворотом узкой "
+                    "головы в ("
+                        << step << ", " << i << "): " << partial(step, i)
+                        << " против " << narrow_full(step, i));
+    }
+  }
+
+  // Непустота: лестница для узкой головы обязана ОТЛИЧАТЬСЯ от начала
+  // лестницы для широкой, иначе проверка выше прошла бы и на неверном
+  // знаменателе, ничего не доказав.
+  const llm::Tensor wide_full = llm::ops::rope(wide, 5, 10000.0f, 8);
+  bool ladders_differ = false;
+  for (int64_t step = 0; step < 3; ++step) {
+    for (int64_t i = 0; i < 4; ++i) {
+      if (wide_full(step, i) != partial(step, i)) {
+        ladders_differ = true;
+      }
+    }
+  }
+  LLM_CHECK_MSG(ladders_differ,
+                "лестницы частот для узкой и широкой головы совпали — "
+                "проверка знаменателя ничего не различает");
+}
+
+LLM_TEST(Nn, RopePartialLeavesTailBitExact) {
+  // Непровёрнутый хвост обязан пройти насквозь побитово. Проверка не про
+  // точность, а про то, что он вообще записан: результат создаётся через
+  // uninitialized, и до частичного поворота это было безопасно ровно потому,
+  // что записывались ВСЕ пары. Незаписанный хвост — это мусор из чужой
+  // памяти, и он не падает.
+  const llm::Tensor input = random_tensor(llm::Shape({4, 10}), 8102);
+  const llm::Tensor rotated = llm::ops::rope(input, 3, 10000.0f, 4);
+  for (int64_t step = 0; step < 4; ++step) {
+    for (int64_t i = 4; i < 10; ++i) {
+      LLM_CHECK_MSG(rotated(step, i) == input(step, i),
+                    "хвост изменился в (" << step << ", " << i
+                                          << "): " << rotated(step, i)
+                                          << " вместо " << input(step, i));
+    }
+  }
+
+  // Непустота: голова обязана измениться, иначе равенство хвоста выполнялось
+  // бы и для тождественного преобразования.
+  bool head_changed = false;
+  for (int64_t step = 0; step < 4; ++step) {
+    for (int64_t i = 0; i < 4; ++i) {
+      if (rotated(step, i) != input(step, i)) {
+        head_changed = true;
+      }
+    }
+  }
+  LLM_CHECK_MSG(head_changed, "повёрнутая часть не изменилась вовсе");
+}
+
+LLM_TEST(Nn, RopeFullRotaryDimEqualsDefault) {
+  // Явно заданная полная голова обязана дать то же, что и ноль по умолчанию, —
+  // побитово. Это и есть обещание совместимости: все прежние вызовы поворота
+  // остались в точности теми же вычислениями.
+  const llm::Tensor input = random_tensor(llm::Shape({2, 3, 6}), 8103);
+  const llm::Tensor by_default = llm::ops::rope(input, 9, 10000.0f);
+  const llm::Tensor explicit_full = llm::ops::rope(input, 9, 10000.0f, 6);
+  LLM_CHECK_EQ(by_default.numel(), explicit_full.numel());
+  for (int64_t i = 0; i < by_default.numel(); ++i) {
+    LLM_CHECK_MSG(by_default.data()[i] == explicit_full.data()[i],
+                  "полный поворот разошёлся с поворотом по умолчанию в "
+                      << i << ": " << by_default.data()[i] << " против "
+                      << explicit_full.data()[i]);
+  }
+}
+
+LLM_TEST(Nn, RopeRejectsImpossibleRotaryDim) {
+  const llm::Tensor input = random_tensor(llm::Shape({2, 8}), 8106);
+  // Нечётное: поворот идёт парами, и непарная координата осталась бы без
+  // напарника — молча.
+  LLM_EXPECT_THROWS(llm::ops::rope(input, 0, 10000.0f, 3));
+  // Больше головы: читать было бы нечего.
+  LLM_EXPECT_THROWS(llm::ops::rope(input, 0, 10000.0f, 10));
+  LLM_EXPECT_THROWS(llm::ops::rope(input, 0, 10000.0f, -2));
+}
+
+LLM_TEST(Nn, RopeBackwardUndoesPartialRotation) {
+  // Обратный поворот обязан вернуть исходное целиком, вместе с хвостом:
+  // у хвоста преобразование тождественное, и обратное к нему — тоже.
+  const llm::Tensor input = random_tensor(llm::Shape({2, 10}), 8107);
+  const llm::Tensor rotated = llm::ops::rope(input, 4, 10000.0f, 6);
+  expect_tensors_close(llm::ops::rope_backward(rotated, 4, 10000.0f, 6), input,
+                       1e-5);
+}
+
 LLM_TEST(Nn, EmbeddingSelectsRows) {
   const llm::Tensor table =
       llm::Tensor::from_values(llm::Shape({3, 2}), {1, 2, 3, 4, 5, 6});
@@ -432,6 +542,16 @@ LLM_TEST(Nn, GradRope) {
   };
   LLM_EXPECT_GRADCHECK(
       fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({2, 4, 6}), 70)}));
+}
+
+LLM_TEST(Nn, GradRopePartial) {
+  // Градиент частичного поворота проверяется отдельно от полного: у хвоста
+  // другая ветвь кода, и ошибка в ней не задела бы полный поворот вовсе.
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::rope(v[0], 3, 10000.0f, 4), 8105);
+  };
+  LLM_EXPECT_GRADCHECK(fn, std::vector<llm::Tensor>(
+                               {random_tensor(llm::Shape({2, 4, 8}), 8104)}));
 }
 
 LLM_TEST(Nn, GradMaskedSoftmax) {
