@@ -27,6 +27,10 @@ Var softmax(const Var& input);
 Var sigmoid(const Var& input);
 Var softplus(const Var& input);
 
+// Экспонента своим многочленом; ops::exp из elementwise.h идёт через libm и на
+// пути модели не годится. Разбор — в ops/nn.h.
+Var exp_own(const Var& input);
+
 // Нормировка по L2 по последней оси; обучаемого веса у неё нет, поэтому и
 // второго аргумента Var нет. Отличия от RMSNorm разобраны в ops/nn.h.
 Var l2_normalize(const Var& input, float eps);

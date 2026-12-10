@@ -138,6 +138,22 @@ struct ModelConfig {
   // список; сейчас его заводить не за чем.
   int64_t full_attention_period = 0;
 
+  // Размерности линейного внимания. Они СВОИ и с размерностями обычного никак
+  // не связаны: у гибридных моделей голов значений вдвое больше, чем голов
+  // ключей, а размерность головы вдвое меньше, чем у полного внимания.
+  //
+  // Ноль означает «взять из полей обычного внимания». Так пресеты проекта
+  // остаются короткими — там разумно брать те же числа, — а чужая модель
+  // задаёт свои явно. То же сигнальное значение, что у rope_rotary_dim.
+  int64_t linear_key_heads = 0;       // ноль -> n_kv_heads
+  int64_t linear_value_heads = 0;     // ноль -> n_heads
+  int64_t linear_key_head_dim = 0;    // ноль -> head_dim()
+  int64_t linear_value_head_dim = 0;  // ноль -> head_dim()
+
+  // Длина окна свёртки по времени перед линейным вниманием. Нуля здесь нет:
+  // свёртка либо есть, либо слой не линейного внимания.
+  int64_t linear_conv_kernel = 4;
+
   // Коэффициент вспомогательных потерь, удерживающих логиты от дрейфа.
   //
   // Softmax не меняется при добавлении константы ко всем логитам, поэтому
@@ -179,6 +195,39 @@ struct ModelConfig {
     return (layer + 1) % full_attention_period == 0
                ? LayerKind::kAttention
                : LayerKind::kLinearAttention;
+  }
+
+  // Разрешённые размерности линейного внимания. Сигнальный ноль раскрывается
+  // здесь, в одном месте: иначе каждое обращение решало бы это само, и
+  // расхождение между ними прошло бы молча.
+  int64_t linear_k_heads() const {
+    return linear_key_heads != 0 ? linear_key_heads : n_kv_heads;
+  }
+  int64_t linear_v_heads() const {
+    return linear_value_heads != 0 ? linear_value_heads : n_heads;
+  }
+  int64_t linear_k_head_dim() const {
+    return linear_key_head_dim != 0 ? linear_key_head_dim : head_dim();
+  }
+  int64_t linear_v_head_dim() const {
+    return linear_value_head_dim != 0 ? linear_value_head_dim : head_dim();
+  }
+  int64_t linear_k_dim() const {
+    return linear_k_heads() * linear_k_head_dim();
+  }
+  int64_t linear_v_dim() const {
+    return linear_v_heads() * linear_v_head_dim();
+  }
+
+  // Ширина свёртки: запрос, ключ и значение проходят её вместе, одной
+  // проекцией и одним ядром на канал.
+  int64_t linear_conv_dim() const {
+    return 2 * linear_k_dim() + linear_v_dim();
+  }
+
+  // Во сколько раз голов значений больше, чем голов ключей.
+  int64_t linear_heads_per_key() const {
+    return linear_v_heads() / linear_k_heads();
   }
 
   int64_t head_dim() const { return d_model / n_heads; }
@@ -250,7 +299,7 @@ struct ModelConfig {
 // Полной защиты в C++14 без рефлексии не выходит, а эта ловит подавляющее
 // большинство случаев и стоит одну строку.
 //
-// Число получено сборкой, а не подсчётом на бумаге: 9 int64, 5 float, 3
+// Число получено сборкой, а не подсчётом на бумаге: 14 int64, 5 float, 3
 // перечисления и 5 bool с выравниванием на восемь, плюс отступ выравнивания
 // перед rope_rotary_dim — он стоит между двумя float, и переставлять его к
 // прочим int64 ради восьми байт значило бы увести поле от того места, где его
@@ -266,7 +315,7 @@ struct ModelConfig {
 // зазор не кончится. Поэтому на участие каждого такого признака в сравнении
 // конфигураций стоит отдельный тест — он, а не строка ниже, и есть настоящая
 // защита.
-static_assert(sizeof(ModelConfig) == 120,
+static_assert(sizeof(ModelConfig) == 160,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

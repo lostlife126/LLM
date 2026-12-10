@@ -502,8 +502,9 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   const std::size_t v6_fields = 1;
   const std::size_t v7_fields = 1;
   const std::size_t v8_fields = 8;
+  const std::size_t v9_fields = 5 * 8;
   const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
-                            v6_fields + v7_fields + v8_fields;
+                            v6_fields + v7_fields + v8_fields + v9_fields;
   LLM_CHECK_GT(bytes.size(), after_v1 + added);
   bytes[4] = 1;  // версия 1
   bytes[5] = 0;

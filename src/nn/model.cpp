@@ -516,19 +516,239 @@ void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   down_.collect(prefix + ".down", out, prepared);
 }
 
+namespace {
+
+// eps нормировки по L2 запросов и ключей. Отдельная константа, а не
+// config.norm_eps: та стоит в нормировках остаточного потока, и связывать два
+// разных решения одним числом значило бы, что правка одного молча меняет
+// другое.
+const float kLinearL2Eps = 1e-6f;
+
+// Границы начального логарифма скорости забывания.
+//
+// Выписаны константами намеренно. У чужой реализации это log от равномерной
+// величины на [0.01, 16], но std::log развёл бы машины уже на инициализации:
+// начальные веса определяют весь прогон. Поэтому равномерное берётся сразу в
+// логарифмической шкале — распределение выходит другое (логарифмически
+// равномерное вместо равномерного), и это даже ближе к смыслу: скорости
+// забывания у голов расходятся геометрически, а не линейно. При импорте
+// значение приходит из файла, и начальное не играет роли.
+const float kDecayLogLow = -4.605170186f;  // log(0.01)
+const float kDecayLogHigh = 2.772588722f;  // log(16)
+
+}  // namespace
+
+LinearAttention::LinearAttention(const ModelConfig& config, Rng* rng)
+    : config_(config) {
+  const int64_t d_model = config.d_model;
+  const int64_t v_heads = config.linear_v_heads();
+
+  qkv_ = Linear(d_model, config.linear_conv_dim(), config.init_std, rng);
+  gate_ = Linear(d_model, config.linear_v_dim(), config.init_std, rng);
+  beta_ = Linear(d_model, v_heads, config.init_std, rng);
+  decay_ = Linear(d_model, v_heads, config.init_std, rng);
+  output_ =
+      Linear(config.linear_v_dim(), d_model, residual_init_std(config), rng);
+
+  conv_weight_ = Var::leaf(normal_tensor(Shape({config.linear_conv_dim(),
+                                                config.linear_conv_kernel}),
+                                         config.init_std, rng),
+                           true, "linear.conv");
+
+  // Сдвиг под softplus начинается с единицы: тогда распад на старте заметно
+  // меньше единицы, и состояние не копит прошлое без границы.
+  decay_bias_ = Var::leaf(Tensor::full(Shape({v_heads}), 1.0f), true,
+                          "linear.decay_bias");
+
+  Tensor decay_log = Tensor::uninitialized(Shape({v_heads}));
+  for (int64_t head = 0; head < v_heads; ++head) {
+    decay_log.data()[head] = rng->uniform(kDecayLogLow, kDecayLogHigh);
+  }
+  decay_log_ = Var::leaf(decay_log, true, "linear.decay_log");
+
+  // Вес вентильной нормировки начинается с ЕДИНИЦЫ, а не с нуля, даже когда
+  // zero_centered_norm включён. Это не недосмотр: у вентильной нормировки
+  // соглашение другое — множителем служит сам вес. Одно общее правило здесь
+  // дало бы нулевой множитель и зарезало бы весь выход слоя.
+  norm_weight_ =
+      Var::leaf(Tensor::full(Shape({config.linear_v_head_dim()}), 1.0f), true,
+                "linear.norm");
+}
+
+Var LinearAttention::forward(const Var& input) const {
+  LLM_CHECK_MSG(input.shape().rank() == 3,
+                "линейное внимание ждёт (батч, позиция, канал), получено "
+                    << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t k_heads = config_.linear_k_heads();
+  const int64_t v_heads = config_.linear_v_heads();
+  const int64_t k_head_dim = config_.linear_k_head_dim();
+  const int64_t v_head_dim = config_.linear_v_head_dim();
+  const int64_t k_dim = config_.linear_k_dim();
+  const int64_t v_dim = config_.linear_v_dim();
+
+  // Свёртка по времени и активация: запрос, ключ и значение проходят её
+  // вместе, одной проекцией и одним ядром на канал.
+  const Var mixed = autograd::silu(
+      autograd::causal_conv1d(qkv_.forward(input), conv_weight_));
+
+  // Срез по последней оси: сначала запрос, потом ключ, потом значение. Порядок
+  // тот же, что у чужой проекции, и менять его нельзя — веса встали бы не на
+  // свои места.
+  const auto to_heads = [&](const Var& flat, int64_t heads, int64_t dim) {
+    return autograd::permute(
+        autograd::reshape(flat, Shape({batch, seq, heads, dim})), {0, 2, 1, 3});
+  };
+  Var query =
+      to_heads(autograd::slice(mixed, 2, 0, k_dim), k_heads, k_head_dim);
+  Var key =
+      to_heads(autograd::slice(mixed, 2, k_dim, k_dim), k_heads, k_head_dim);
+  const Var value = to_heads(autograd::slice(mixed, 2, 2 * k_dim, v_dim),
+                             v_heads, v_head_dim);
+
+  // Голов значений больше, чем голов ключей: запрос и ключ размножаются
+  // подряд, тем же repeat_kv, что и у GQA. Чередование там уже закреплено
+  // тестом, и оно совпадает с чужим repeat_interleave.
+  const int64_t repeats = config_.linear_heads_per_key();
+  query = repeat_kv(query, batch, k_heads, repeats, seq, k_head_dim);
+  key = repeat_kv(key, batch, k_heads, repeats, seq, k_head_dim);
+
+  // Нормировка по L2 держит длины запроса и ключа в единице: на этом стоит
+  // определяющее свойство дельта-правила — чтение по тому же ключу возвращает
+  // записанное. Деление запроса на корень из размерности головы — то же
+  // масштабирование, что у обычного внимания, только здесь оно применяется к
+  // запросу заранее, а не к оценкам.
+  query =
+      autograd::mul_scalar(autograd::l2_normalize(query, kLinearL2Eps),
+                           1.0f / std::sqrt(static_cast<float>(k_head_dim)));
+  key = autograd::l2_normalize(key, kLinearL2Eps);
+
+  // beta: насколько решительно записывается поправка. Сигмоида держит её в
+  // (0, 1).
+  const Var beta =
+      autograd::permute(autograd::sigmoid(beta_.forward(input)), {0, 2, 1});
+
+  // Множитель распада: d = exp(-exp(A_log) * softplus(a + dt_bias)).
+  // Показатель неположителен, поэтому d лежит в (0, 1] — прошлое забывается,
+  // а не усиливается. Экспонента здесь своя: ops::exp через libm на пути
+  // модели развёл бы машины.
+  const Var raw_decay =
+      autograd::add(decay_.forward(input),
+                    autograd::reshape(decay_bias_, Shape({1, 1, v_heads})));
+  const Var rate =
+      autograd::reshape(autograd::exp_own(decay_log_), Shape({1, 1, v_heads}));
+  const Var decay = autograd::permute(
+      autograd::exp_own(
+          autograd::neg(autograd::mul(rate, autograd::softplus(raw_decay)))),
+      {0, 2, 1});
+
+  const Var mixed_state =
+      autograd::gated_delta_rule(query, key, value, decay, beta);
+
+  // Обратно к (батч, позиция, голова, канал): вентильная нормировка идёт по
+  // последней оси, то есть по размерности головы значений.
+  const Var by_head = autograd::permute(mixed_state, {0, 2, 1, 3});
+  const Var gate = autograd::reshape(gate_.forward(input),
+                                     Shape({batch, seq, v_heads, v_head_dim}));
+  // Вентильная нормировка: нормировать, умножить на вес, умножить на silu
+  // вентиля. Отдельной операции для этого не нужно — она ровно эта цепочка, и
+  // вес здесь обычный, от единицы, а не с нулевым центром.
+  const Var normalized =
+      autograd::mul(autograd::rms_norm(by_head, norm_weight_, config_.norm_eps),
+                    autograd::silu(gate));
+
+  return output_.forward(
+      autograd::reshape(normalized, Shape({batch, seq, v_dim})));
+}
+
+void LinearAttention::collect(const std::string& prefix,
+                              std::vector<NamedParameter>* out,
+                              Prepared prepared) {
+  qkv_.collect(prefix + ".qkv", out, prepared);
+  gate_.collect(prefix + ".gate", out, prepared);
+  beta_.collect(prefix + ".beta", out, prepared);
+  decay_.collect(prefix + ".decay", out, prepared);
+  output_.collect(prefix + ".output", out, prepared);
+
+  NamedParameter conv;
+  conv.name = prefix + ".conv";
+  conv.value = &conv_weight_;
+  out->push_back(conv);
+
+  NamedParameter bias;
+  bias.name = prefix + ".decay_bias";
+  bias.value = &decay_bias_;
+  out->push_back(bias);
+
+  NamedParameter rate;
+  rate.name = prefix + ".decay_log";
+  rate.value = &decay_log_;
+  out->push_back(rate);
+
+  NamedParameter norm;
+  norm.name = prefix + ".norm";
+  norm.value = &norm_weight_;
+  out->push_back(norm);
+}
+
+void LinearAttention::freeze() {
+  qkv_.freeze();
+  gate_.freeze();
+  beta_.freeze();
+  decay_.freeze();
+  output_.freeze();
+  conv_weight_ = Var::constant(conv_weight_.value());
+  decay_bias_ = Var::constant(decay_bias_.value());
+  decay_log_ = Var::constant(decay_log_.value());
+  norm_weight_ = Var::constant(norm_weight_.value());
+}
+
+void LinearAttention::pack_half() {
+  qkv_.pack_half();
+  gate_.pack_half();
+  beta_.pack_half();
+  decay_.pack_half();
+  output_.pack_half();
+}
+
 Block::Block(const ModelConfig& config, LayerKind kind, Rng* rng)
     : config_(config),
       kind_(kind),
       attention_norm_(config, rng),
-      mlp_norm_(config, rng),
-      attention_(config, rng),
-      mlp_(config, rng) {
-  // Здесь встанет развилка по виду слоя, когда линейное внимание появится.
-  // Пока вид один, и отказ стоит на месте будущей развилки, а не вместо неё:
-  // слой, собранный с неизвестным видом, был бы обычным вниманием и ничем бы
-  // этого не выдал.
-  LLM_CHECK_MSG(kind_ == LayerKind::kAttention,
-                "линейное внимание пока не реализовано");
+      mlp_norm_(config, rng) {
+  // Генератор тратится только на тот вид смешивания, который выбран. Это не
+  // экономия: веса рисуются подряд, и если бы заводились оба, поток
+  // случайных чисел зависел бы от существования неиспользуемого слоя — то
+  // есть модель с линейным слоем и модель без него расходились бы в весах
+  // FFN, стоящего ПОСЛЕ.
+  if (kind_ == LayerKind::kLinearAttention) {
+    linear_attention_ = LinearAttention(config, rng);
+  } else {
+    attention_ = Attention(config, rng);
+  }
+  mlp_ = Mlp(config, rng);
+}
+
+Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
+               int64_t layer, ForwardStats* stats) const {
+  if (kind_ == LayerKind::kLinearAttention) {
+    // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
+    // рекуррентности, а не поворот.
+    (void)position_offset;
+    (void)layer;
+    (void)stats;
+    // А вот кэш — нужен, и его пока нет. Отказ здесь обязателен: с кэшем слою
+    // достаётся только новый токен, прошлое живёт в состоянии, а состояние
+    // между вызовами не переносится. Молча это дало бы связный и НЕВЕРНЫЙ
+    // текст — слой начинал бы с чистого состояния на каждом шаге.
+    LLM_CHECK_MSG(cache == nullptr,
+                  "генерация с кэшем для слоёв линейного внимания пока не "
+                  "поддержана: состояние слоя между вызовами не переносится, "
+                  "и прошлое терялось бы на каждом шаге");
+    return linear_attention_.forward(input);
+  }
+  return attention_.forward(input, position_offset, cache, layer, stats);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
@@ -537,9 +757,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
-    const Var attended =
-        dropout(attention_.forward(input, position_offset, cache, layer, stats),
-                config_.dropout);
+    const Var attended = dropout(
+        mix(input, position_offset, cache, layer, stats), config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
@@ -550,10 +769,9 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // Дропаут стоит на выходе подслоя, до сложения с остатком. Это
     // общепринятое место: путь остатка остаётся чистым, а зануляется только
     // поправка, которую подслой к нему добавляет.
-    const Var attended =
-        dropout(attention_.forward(attention_norm_.forward(input),
-                                   position_offset, cache, layer, stats),
-                config_.dropout);
+    const Var attended = dropout(mix(attention_norm_.forward(input),
+                                     position_offset, cache, layer, stats),
+                                 config_.dropout);
     const Var after_attention = autograd::add(input, attended);
     const Var transformed =
         dropout(mlp_.forward(mlp_norm_.forward(after_attention), stats),
@@ -571,6 +789,12 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
 }
 
 void Block::enable_lora(const LoraConfig& config, Rng* rng) {
+  // Адаптеры описаны для проекций обычного внимания; у линейного слоя другие
+  // проекции, и натягивать на них те же имена значило бы обещать то, чего не
+  // проверяли.
+  LLM_CHECK_MSG(kind_ == LayerKind::kAttention,
+                "дообучение адаптерами для слоёв линейного внимания не "
+                "описано");
   attention_.enable_lora(config, rng);
   mlp_.enable_lora(config, rng);
 }
@@ -583,19 +807,31 @@ void Block::merge_lora() {
 void Block::freeze() {
   attention_norm_.freeze();
   mlp_norm_.freeze();
-  attention_.freeze();
+  if (kind_ == LayerKind::kLinearAttention) {
+    linear_attention_.freeze();
+  } else {
+    attention_.freeze();
+  }
   mlp_.freeze();
 }
 
 void Block::pack_half() {
-  attention_.pack_half();
+  if (kind_ == LayerKind::kLinearAttention) {
+    linear_attention_.pack_half();
+  } else {
+    attention_.pack_half();
+  }
   mlp_.pack_half();
 }
 
 void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
                     Prepared prepared) {
   attention_norm_.collect(prefix + ".attention_norm", out);
-  attention_.collect(prefix + ".attention", out, prepared);
+  if (kind_ == LayerKind::kLinearAttention) {
+    linear_attention_.collect(prefix + ".linear_attention", out, prepared);
+  } else {
+    attention_.collect(prefix + ".attention", out, prepared);
+  }
   mlp_norm_.collect(prefix + ".mlp_norm", out);
   mlp_.collect(prefix + ".mlp", out, prepared);
 }

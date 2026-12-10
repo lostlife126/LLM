@@ -245,6 +245,21 @@ Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
                       });
 }
 
+Var exp_own(const Var& input) {
+  Tensor value = ops::exp_own(input.value());
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  // Сохраняется ВЫХОД: производная экспоненты — она сама.
+  const Tensor saved_output = value;
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "exp_own", {node},
+      [node, saved_output](const Tensor& grad) {
+        node->accumulate(ops::exp_own_backward(grad, saved_output));
+      });
+}
+
 Var softplus(const Var& input) {
   Tensor value = ops::softplus(input.value());
   if (!tracking(input)) {

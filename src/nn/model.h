@@ -259,6 +259,44 @@ class Mlp {
 // от выхода до входа — чистое сложение, и градиент доходит до первого слоя без
 // искажений. Насколько это важно на четырёх слоях — вопрос к замеру, а не к
 // рассуждению.
+// Линейное внимание с гейтовым дельта-правилом.
+//
+// Устройство: одна проекция отдаёт запрос, ключ и значение сразу, они вместе
+// проходят причинную свёртку по времени с активацией, потом нормируются по L2
+// и уходят в рекуррентность. Три отдельные проекции дают вентиль выхода,
+// beta и распад.
+//
+// Размерности здесь СВОИ: голов значений может быть больше, чем голов ключей,
+// и размерность головы не связана с размерностью головы обычного внимания.
+// Разбор — в nn/config.h.
+//
+// Дообучения адаптерами у этого слоя нет: LoraConfig описывает проекции
+// обычного внимания, и натягивать их имена на другие проекции значило бы
+// обещать то, чего не проверяли.
+class LinearAttention {
+ public:
+  LinearAttention() {}
+  LinearAttention(const ModelConfig& config, Rng* rng);
+
+  autograd::Var forward(const autograd::Var& input) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+  void freeze();
+  void pack_half();
+
+ private:
+  ModelConfig config_;
+  Linear qkv_;  // запрос, ключ и значение одной проекцией
+  Linear gate_;  // вентиль выхода, он же z у вентильной нормировки
+  Linear beta_;  // по одному числу на голову значений
+  Linear decay_;  // то же, под softplus
+  Linear output_;
+  autograd::Var conv_weight_;  // (ширина свёртки, окно)
+  autograd::Var decay_bias_;  // сдвиг под softplus, по голове значений
+  autograd::Var decay_log_;  // логарифм скорости забывания, по голове
+  autograd::Var norm_weight_;  // вес вентильной нормировки
+};
+
 class Block {
  public:
   Block() {}
@@ -280,11 +318,19 @@ class Block {
   void pack_half();
 
  private:
+  // Смешивание позиций: обычное внимание или линейное, по виду слоя.
+  autograd::Var mix(const autograd::Var& input, int64_t position_offset,
+                    KvCache* cache, int64_t layer, ForwardStats* stats) const;
+
   ModelConfig config_;
   LayerKind kind_ = LayerKind::kAttention;
   Norm attention_norm_;
   Norm mlp_norm_;
+  // Заведены оба, но веса получает только тот, чей вид выбран: у второго
+  // проекции остаются пустыми и в параметры не попадают. Так проще, чем
+  // указатель с владением, а памяти пустой слой не занимает.
   Attention attention_;
+  LinearAttention linear_attention_;
   Mlp mlp_;
 };
 

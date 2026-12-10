@@ -11,11 +11,12 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion = 8;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 9;  // 2 — развилки, 3 — QK-норма и z-loss,
                               // 4 — дропаут, 5 — частичный поворот,
                               // 6 — нулевой центр веса нормировки,
                               // 7 — вентиль на выходе внимания,
-                              // 8 — период полного внимания
+                              // 8 — период полного внимания,
+                              // 9 — размерности линейного внимания
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -90,6 +91,11 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.zero_centered_norm ? 1 : 0);
   write_pod<uint8_t>(file, config.attention_output_gate ? 1 : 0);
   write_pod<int64_t>(file, config.full_attention_period);
+  write_pod<int64_t>(file, config.linear_key_heads);
+  write_pod<int64_t>(file, config.linear_value_heads);
+  write_pod<int64_t>(file, config.linear_key_head_dim);
+  write_pod<int64_t>(file, config.linear_value_head_dim);
+  write_pod<int64_t>(file, config.linear_conv_kernel);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -148,6 +154,15 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
   if (version >= 8) {
     // Ноль — все слои обычного внимания, то есть прежнее поведение.
     config.full_attention_period = read_pod<int64_t>(file, path);
+  }
+  if (version >= 9) {
+    // Нули означают «взять из полей обычного внимания», то есть прежнее
+    // поведение: у модели без линейных слоёв эти поля ни на что не влияют.
+    config.linear_key_heads = read_pod<int64_t>(file, path);
+    config.linear_value_heads = read_pod<int64_t>(file, path);
+    config.linear_key_head_dim = read_pod<int64_t>(file, path);
+    config.linear_value_head_dim = read_pod<int64_t>(file, path);
+    config.linear_conv_kernel = read_pod<int64_t>(file, path);
   }
   config.validate();
   return config;

@@ -387,6 +387,116 @@ llm::Tensor* find_weight(std::vector<llm::nn::NamedParameter>* parameters,
   return nullptr;
 }
 
+// Небольшой гибридный стек: слой 0 линейного внимания, слой 1 обычного.
+ModelConfig hybrid_config() {
+  ModelConfig config = base_config();
+  config.n_layers = 2;
+  config.full_attention_period = 2;
+  config.validate();
+  return config;
+}
+
+LLM_TEST(Variants, HybridStackCountsParametersExactly) {
+  // Подсчёт по конфигурации обязан совпасть с настоящим числом весов. В
+  // разнородном стеке это уже не умножение на число слоёв, а сумма по слоям, и
+  // ошибка в слагаемом линейного слоя иначе ничем бы себя не выдала: модель
+  // собралась бы и обучалась.
+  const ModelConfig config = hybrid_config();
+  Model model(config, 991);
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+
+  // Непустота: гибридный стек обязан отличаться по числу весов от однородного,
+  // иначе проверка прошла бы и при подсчёте «как будто все слои обычные».
+  ModelConfig uniform = base_config();
+  uniform.n_layers = 2;
+  Model uniform_model(uniform, 991);
+  LLM_CHECK_MSG(model.parameter_count() != uniform_model.parameter_count(),
+                "гибридный стек совпал по числу весов с однородным — "
+                "подсчёт ничего не различает");
+}
+
+LLM_TEST(Variants, HybridStackTrains) {
+  // Градиент обязан дойти до всех весов линейного слоя: свёртки, четырёх
+  // проекций, сдвига под softplus, логарифма скорости и веса нормировки.
+  // Проверяется это тем же способом, что и для прочих вариантов, — потери
+  // обязаны упасть.
+  const ModelConfig config = hybrid_config();
+  const std::vector<int32_t> ids = periodic_task(3, 0);
+
+  Model model(config, 77);
+  const double before =
+      static_cast<double>(*model.loss(ids, 2, 8).value().data());
+  llm::train::overfit_batch(&model, ids, 2, 8, 60, 3e-3f);
+  const double after =
+      static_cast<double>(*model.loss(ids, 2, 8).value().data());
+
+  LLM_CHECK_MSG(after < before * 0.7, "гибридный стек не обучается: было "
+                                          << before << ", стало " << after);
+}
+
+LLM_TEST(Variants, GatedNormKeepsPlainWeightUnderZeroCenter) {
+  // У вентильной нормировки внутри линейного слоя соглашение ДРУГОЕ: множителем
+  // служит сам вес, а не (1 + вес). Поэтому её вес стартует с единицы даже
+  // тогда, когда у прочих нормировок модели включён нулевой центр.
+  //
+  // Одно общее правило здесь дало бы множитель два вместо единицы — выход слоя
+  // удвоился бы, модель осталась бы работоспособной, и заметить это было бы
+  // нечем. Проверка смотрит стартовое значение, потому что именно оно это
+  // различает.
+  ModelConfig config = hybrid_config();
+  config.zero_centered_norm = true;
+  config.validate();
+  Model model(config, 303);
+
+  int64_t checked = 0;
+  const std::vector<llm::nn::NamedParameter> parameters = model.parameters();
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    const std::string& name = parameters[i].name;
+    const llm::Tensor& value = parameters[i].value->value();
+    if (name.find("linear_attention.norm") != std::string::npos) {
+      for (int64_t k = 0; k < value.numel(); ++k) {
+        LLM_CHECK_MSG(value.data()[k] == 1.0f,
+                      "вес вентильной нормировки начинается не с единицы: "
+                          << value.data()[k]);
+      }
+      ++checked;
+    } else if (name.find("attention_norm") != std::string::npos ||
+               name.find("mlp_norm") != std::string::npos) {
+      // А у обычных нормировок при нулевом центре — ноль, как и положено.
+      for (int64_t k = 0; k < value.numel(); ++k) {
+        LLM_CHECK_MSG(value.data()[k] == 0.0f,
+                      "вес обычной нормировки при нулевом центре начинается "
+                      "не с нуля: "
+                          << value.data()[k]);
+      }
+    }
+  }
+  // Непустота: вес вентильной нормировки обязан найтись, иначе цикл не
+  // проверил ничего.
+  LLM_CHECK_MSG(checked > 0,
+                "вес вентильной нормировки не найден среди параметров");
+}
+
+LLM_TEST(Variants, HybridStackRefusesCacheUntilStateIsCarried) {
+  // Состояние линейного слоя между вызовами пока не переносится, поэтому с
+  // кэшем слою достаётся только новый токен, а прошлое теряется. Отказ здесь
+  // обязателен: молча это дало бы связный и неверный текст.
+  const ModelConfig config = hybrid_config();
+  Model model(config, 55);
+  llm::nn::KvCache cache(config, 1);
+  const std::vector<int32_t> ids(1, 0);
+  // Лента выключается НАМЕРЕННО. С включённой кэш отвергает уже слой обычного
+  // внимания — своей проверкой, — и до отказа линейного слоя дело не доходит.
+  // Первая версия этого теста так и проходила: порча, снимающая отказ,
+  // оставляла его зелёным.
+  llm::autograd::NoGradGuard no_grad;
+  LLM_EXPECT_THROWS(model.forward(ids, 1, 1, 0, &cache));
+
+  // Непустота: без кэша тот же вызов обязан проходить, иначе проверка ловила
+  // бы что угодно, а не отказ из-за кэша.
+  model.forward(ids, 1, 1, 0, nullptr);
+}
+
 LLM_TEST(Variants, FullAttentionPeriodPicksLastLayerOfEachGroup) {
   // Полным выбирается ПОСЛЕДНИЙ слой группы: (layer + 1) % period == 0.
   //
@@ -441,12 +551,21 @@ LLM_TEST(Variants, FullAttentionPeriodRefusesImpossibleSchemes) {
     LLM_EXPECT_THROWS(config.validate());
   }
   {
-    // И пока линейного внимания нет, любая схема отвергается целиком. Это
-    // лучше, чем собрать модель, где слои молча остались обычными, а описание
-    // утверждает обратное. Проверка снимается вместе с реализацией.
+    // Голов значений должно быть кратно числу голов ключей: иначе размножать
+    // запрос и ключ нечем.
     ModelConfig config = base_config();
     config.n_layers = 4;
     config.full_attention_period = 2;
+    config.linear_key_heads = 3;
+    config.linear_value_heads = 4;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Пустое окно свёртки.
+    ModelConfig config = base_config();
+    config.n_layers = 4;
+    config.full_attention_period = 2;
+    config.linear_conv_kernel = 0;
     LLM_EXPECT_THROWS(config.validate());
   }
 }

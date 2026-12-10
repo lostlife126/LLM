@@ -70,6 +70,23 @@ Tensor softmax_backward(const Tensor& grad_output, const Tensor& output);
 Tensor silu(const Tensor& input);
 Tensor silu_backward(const Tensor& grad_output, const Tensor& input);
 
+// Экспонента своим многочленом, а не из libm.
+//
+// В ops/elementwise.h есть ops::exp, и он идёт через std::exp. Для подсчёта
+// чисел рядом с моделью этого довольно, но НА ПУТИ МОДЕЛИ ему места нет:
+// std::exp стандартом до последнего разряда не определён, и две машины с
+// разными libc разошлись бы в результате. Разбор — в ops/fast_exp.h.
+//
+// Эта же экспонента уже спрятана внутри softmax, SiLU и сигмоиды; здесь она
+// просто становится отдельной операцией — линейному вниманию она нужна сама по
+// себе, чтобы получить множитель распада.
+Tensor exp_own(const Tensor& input);
+
+// Производная экспоненты — она сама, поэтому обратному проходу нужен ВЫХОД, а
+// не вход: сохранить его дешевле, чем считать заново. Тот же приём, что у
+// softmax.
+Tensor exp_own_backward(const Tensor& grad_output, const Tensor& output);
+
 // softplus: log(1 + exp(x)) — гладкая замена max(0, x).
 //
 // Нужен, чтобы получить множитель распада линейного внимания: там он стоит под

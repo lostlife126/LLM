@@ -68,13 +68,23 @@ void ModelConfig::validate() const {
                       << n_layers
                       << ": ни одного слоя обычного внимания не "
                          "осталось бы");
-    // Линейного внимания ещё нет. Отказ стоит здесь, а не в слое: лучше
-    // отвергнуть описание целиком, чем собрать модель, где часть слоёв молча
-    // оказалась обычным вниманием. Снимается это вместе с реализацией.
-    LLM_CHECK_MSG(false,
-                  "период полного внимания задан, но линейное внимание пока "
-                  "не реализовано — слои остались бы обычными, а описание "
-                  "утверждало бы обратное");
+    // Размерности линейного внимания проверяются только там, где линейные
+    // слои есть: иначе значения по умолчанию пришлось бы держать осмысленными
+    // для любой модели, в том числе такой, где они ни на что не влияют.
+    LLM_CHECK_MSG(linear_k_heads() > 0 && linear_v_heads() > 0,
+                  "голов линейного внимания: ключей "
+                      << linear_k_heads() << ", значений " << linear_v_heads());
+    LLM_CHECK_MSG(linear_v_heads() % linear_k_heads() == 0,
+                  "голов значений " << linear_v_heads()
+                                    << " должно быть кратно числу голов "
+                                       "ключей "
+                                    << linear_k_heads());
+    LLM_CHECK_MSG(linear_k_head_dim() > 0 && linear_v_head_dim() > 0,
+                  "размерности голов линейного внимания: ключа "
+                      << linear_k_head_dim() << ", значения "
+                      << linear_v_head_dim());
+    LLM_CHECK_MSG(linear_conv_kernel >= 1,
+                  "окно свёртки " << linear_conv_kernel << " пусто");
   }
 
   // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
@@ -160,10 +170,32 @@ int64_t ModelConfig::parameter_count() const {
                             + d_model * kv_dim()  // K
                             + d_model * kv_dim()  // V
                             + d_model * d_model;  // O
-  const int64_t ffn_weights = ffn_matrix_count() * d_model * ffn_hidden;
-  const int64_t norms = 2 * norm_parameter_count() + qk_norm_parameter_count();
+  // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
+  // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
+  // этого обучаемых весов не бывает.
+  const int64_t v_heads = linear_v_heads();
+  const int64_t linear = d_model * linear_conv_dim()  // запрос, ключ, значение
+                         + d_model * linear_v_dim()  // вентиль выхода
+                         + d_model * v_heads         // beta
+                         + d_model * v_heads         // распад
+                         + linear_v_dim() * d_model  // выходная проекция
+                         + linear_conv_dim() * linear_conv_kernel +
+                         v_heads    // сдвиг под softplus
+                         + v_heads  // логарифм скорости
+                         + linear_v_head_dim();  // вес нормировки
 
-  total += n_layers * (attention + ffn_weights + norms);
+  const int64_t ffn_weights = ffn_matrix_count() * d_model * ffn_hidden;
+  const int64_t block_norms = 2 * norm_parameter_count();
+
+  // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
+  for (int64_t layer = 0; layer < n_layers; ++layer) {
+    total += ffn_weights + block_norms;
+    if (layer_kind(layer) == LayerKind::kAttention) {
+      total += attention + qk_norm_parameter_count();
+    } else {
+      total += linear;
+    }
+  }
   total += norm_parameter_count();  // финальная нормировка
   return total;
 }
@@ -196,6 +228,9 @@ std::string ModelConfig::to_string() const {
   }
   if (full_attention_period != 0) {
     oss << " full_every=" << full_attention_period;
+    oss << " lin=" << linear_k_heads() << "/" << linear_v_heads() << "x"
+        << linear_k_head_dim() << "/" << linear_v_head_dim()
+        << " conv=" << linear_conv_kernel;
   }
   if (qk_norm) {
     oss << " qk_norm";
@@ -277,7 +312,12 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
-         lhs.full_attention_period == rhs.full_attention_period;
+         lhs.full_attention_period == rhs.full_attention_period &&
+         lhs.linear_key_heads == rhs.linear_key_heads &&
+         lhs.linear_value_heads == rhs.linear_value_heads &&
+         lhs.linear_key_head_dim == rhs.linear_key_head_dim &&
+         lhs.linear_value_head_dim == rhs.linear_value_head_dim &&
+         lhs.linear_conv_kernel == rhs.linear_conv_kernel;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {

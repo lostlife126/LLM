@@ -566,6 +566,35 @@ const float kSoftplusLinear = 30.0f;
 
 }  // namespace
 
+Tensor exp_own(const Tensor& input) {
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+  // Границы кусков на результат не влияют: ядро обрабатывает хвост куска тем
+  // же кодом, что и середину.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    exp_array(x + begin, y + begin, end - begin);
+  });
+  return out;
+}
+
+Tensor exp_own_backward(const Tensor& grad_output, const Tensor& output) {
+  Tensor grad_holder;
+  Tensor output_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* y = dense_data(output, &output_holder);
+  Tensor out = Tensor::uninitialized(output.shape());
+  float* dx = out.data();
+  parallel_range(output.numel(), kElementGrain,
+                 [&](int64_t begin, int64_t end) {
+                   for (int64_t i = begin; i < end; ++i) {
+                     dx[i] = g[i] * y[i];
+                   }
+                 });
+  return out;
+}
+
 Tensor softplus(const Tensor& input) {
   Tensor holder;
   const float* x = dense_data(input, &holder);
