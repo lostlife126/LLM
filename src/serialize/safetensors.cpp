@@ -125,17 +125,30 @@ int64_t SafeTensorEntry::numel() const {
   return total;
 }
 
-SafeTensors SafeTensors::load(const std::string& path) {
-  LLM_CHECK_MSG(machine_is_little_endian(),
-                "safetensors — формат little-endian, а машина другая; "
-                "преобразование не написано намеренно, чтобы не выдавать "
-                "непроверенный результат за верный");
+namespace {
 
+// Простое имя файла: без каталогов и без возврата наверх. Индекс — чужой
+// файл, и имя вида "../../etc/passwd" заставило бы нас открыть что угодно.
+// Весь смысл safetensors в том, что чужому файлу доверять не нужно, и
+// проверять здесь дешевле, чем объяснять потом.
+bool is_plain_file_name(const std::string& name) {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  return name.find('/') == std::string::npos &&
+         name.find('\\') == std::string::npos;
+}
+
+std::string directory_of(const std::string& path) {
+  const std::size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+}
+
+}  // namespace
+
+void SafeTensors::append_file(const std::string& path) {
   std::ifstream file(path.c_str(), std::ios::binary);
   LLM_CHECK_MSG(file.good(), "не удалось открыть " << path);
-
-  SafeTensors result;
-  result.path_ = path;
 
   char length_bytes[8];
   file.read(length_bytes, 8);
@@ -153,30 +166,27 @@ SafeTensors SafeTensors::load(const std::string& path) {
                   path << ": файл оборвался на заголовке");
   }
 
-  // Данные — весь остаток файла. Читаются они прямо в свой буфер, а не через
-  // ostringstream: тот держал бы внутреннюю копию, ещё одну возвращал бы
-  // str(), и третью занял бы вектор. У настоящей модели файл сам по себе в
-  // гигабайтах, и тройной пик — это разница между «загрузилось» и «не хватило
-  // памяти».
+  // Область данных — весь остаток файла. Сами данные не читаются: нужны
+  // только её начало и длина, начало — чтобы потом искать тензор, длина —
+  // чтобы проверить смещения.
   const std::streampos data_begin = file.tellg();
   file.seekg(0, std::ios::end);
   const std::streampos data_end = file.tellg();
   LLM_CHECK_MSG(data_begin >= 0 && data_end >= data_begin,
                 path << ": не удалось измерить длину файла");
-  const std::size_t data_bytes =
-      static_cast<std::size_t>(data_end - data_begin);
-  file.seekg(data_begin);
-  result.data_.resize(data_bytes);
-  if (data_bytes != 0) {
-    file.read(result.data_.data(), static_cast<std::streamsize>(data_bytes));
-    LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == data_bytes,
-                  path << ": файл оборвался на данных");
-  }
+
+  Source source;
+  source.data_begin = static_cast<uint64_t>(data_begin);
+  source.data_bytes = static_cast<uint64_t>(data_end - data_begin);
+  const std::size_t index = sources_.size();
+  sources_.push_back(source);
+  paths_.push_back(path);
 
   const JsonDocument document = JsonDocument::parse(header);
   const JsonValue root = document.root();
   LLM_CHECK_MSG(root.is_object(), path << ": заголовок не объект");
 
+  const std::size_t first_entry = entries_.size();
   for (std::size_t i = 0; i < root.size(); ++i) {
     const std::string name = root.key_at(i);
     const JsonValue value = root.value_at(i);
@@ -186,8 +196,7 @@ SafeTensors SafeTensors::load(const std::string& path) {
       for (std::size_t j = 0; j < value.size(); ++j) {
         const JsonValue item = value.value_at(j);
         if (item.is_string()) {
-          result.metadata_.push_back(
-              std::make_pair(value.key_at(j), item.text()));
+          metadata_.push_back(std::make_pair(value.key_at(j), item.text()));
         }
       }
       continue;
@@ -196,8 +205,15 @@ SafeTensors SafeTensors::load(const std::string& path) {
     LLM_CHECK_MSG(value.is_object(),
                   path << ": описание тензора " << name << " не объект");
 
+    // Одно имя в двух файлах — испорченный набор. Взять любой из двух значило
+    // бы молча выбрать, какой весами считать, а разойтись они могут как
+    // угодно.
+    LLM_CHECK_MSG(!has(name), "тензор " << name << " есть и в " << path
+                                        << ", и в другом файле набора");
+
     SafeTensorEntry entry;
     entry.name = name;
+    entry.file = index;
     entry.dtype = parse_dtype(value.field("dtype").text(), name);
 
     const JsonValue shape = value.field("shape");
@@ -222,10 +238,11 @@ SafeTensors SafeTensors::load(const std::string& path) {
     entry.end = static_cast<uint64_t>(end);
 
     // Три проверки, без которых чтение даёт связный мусор вместо отказа:
-    // кусок обязан лежать внутри файла и по длине отвечать форме и типу.
-    LLM_CHECK_MSG(entry.end <= result.data_.size(),
+    // кусок обязан лежать внутри СВОЕГО файла и по длине отвечать форме и
+    // типу.
+    LLM_CHECK_MSG(entry.end <= source.data_bytes,
                   path << ": тензор " << name << " выходит за конец файла ("
-                       << entry.end << " > " << result.data_.size() << ")");
+                       << entry.end << " > " << source.data_bytes << ")");
     const uint64_t expected =
         static_cast<uint64_t>(entry.numel()) * dtype_size(entry.dtype);
     LLM_CHECK_MSG(entry.end - entry.begin == expected,
@@ -233,16 +250,17 @@ SafeTensors SafeTensors::load(const std::string& path) {
                        << (entry.end - entry.begin) << " байт, а форма и тип "
                        << dtype_name(entry.dtype) << " требуют " << expected);
 
-    result.entries_.push_back(entry);
+    entries_.push_back(entry);
   }
 
   // Перекрытие кусков стандарт запрещает, и проверить это дёшево. Заголовок,
   // в котором два тензора указывают на одну память, — верный признак, что файл
-  // собран неправильно, и узнать об этом лучше сразу.
+  // собран неправильно, и узнать об этом лучше сразу. Сравниваются только
+  // тензоры одного файла: смещения у каждого файла свои.
   std::vector<const SafeTensorEntry*> ordered;
-  for (std::size_t i = 0; i < result.entries_.size(); ++i) {
-    if (result.entries_[i].end > result.entries_[i].begin) {
-      ordered.push_back(&result.entries_[i]);
+  for (std::size_t i = first_entry; i < entries_.size(); ++i) {
+    if (entries_[i].end > entries_[i].begin) {
+      ordered.push_back(&entries_[i]);
     }
   }
   std::sort(ordered.begin(), ordered.end(),
@@ -253,6 +271,85 @@ SafeTensors SafeTensors::load(const std::string& path) {
     LLM_CHECK_MSG(ordered[i]->begin >= ordered[i - 1]->end,
                   path << ": тензоры " << ordered[i - 1]->name << " и "
                        << ordered[i]->name << " перекрываются");
+  }
+}
+
+SafeTensors SafeTensors::load(const std::string& path) {
+  LLM_CHECK_MSG(machine_is_little_endian(),
+                "safetensors — формат little-endian, а машина другая; "
+                "преобразование не написано намеренно, чтобы не выдавать "
+                "непроверенный результат за верный");
+
+  SafeTensors result;
+  result.label_ = path;
+  result.append_file(path);
+  return result;
+}
+
+SafeTensors SafeTensors::load_sharded(const std::string& index_path) {
+  LLM_CHECK_MSG(machine_is_little_endian(),
+                "safetensors — формат little-endian, а машина другая; "
+                "преобразование не написано намеренно, чтобы не выдавать "
+                "непроверенный результат за верный");
+
+  std::ifstream index(index_path.c_str(), std::ios::binary);
+  LLM_CHECK_MSG(index.good(), "не удалось открыть " << index_path);
+  std::ostringstream buffer;
+  buffer << index.rdbuf();
+
+  const JsonDocument document = JsonDocument::parse(buffer.str());
+  const JsonValue root = document.root();
+  LLM_CHECK_MSG(root.is_object(), index_path << ": индекс не объект");
+  const JsonValue map = root.field("weight_map");
+  LLM_CHECK_MSG(map.is_object(), index_path << ": weight_map не объект");
+  LLM_CHECK_MSG(map.size() > 0, index_path << ": weight_map пуст");
+
+  // Поле metadata индекса сознательно не проверяется. Там лежит, среди
+  // прочего, total_size, и сверить его было бы заманчиво — но пишет его
+  // huggingface_hub, чей исходник я не читал, а разные их же сценарии
+  // преобразования считают это число по-разному (где-то как сумму
+  // numel * размер типа, где-то как число параметров на два). Отказ по
+  // несовпадению отверг бы исправные файлы, а проверки, которые на самом
+  // деле защищают от чтения мусора, — смещения, длины и перекрытия — идут
+  // по каждому файлу и от этого числа не зависят.
+
+  SafeTensors result;
+  result.label_ = index_path;
+  const std::string directory = directory_of(index_path);
+
+  // Файлы открываются в порядке первого появления, и каждый один раз.
+  std::vector<std::string> wanted;
+  for (std::size_t i = 0; i < map.size(); ++i) {
+    const JsonValue value = map.value_at(i);
+    LLM_CHECK_MSG(value.is_string(), index_path << ": в weight_map у тензора "
+                                                << map.key_at(i)
+                                                << " не имя файла");
+    const std::string name = value.text();
+    LLM_CHECK_MSG(is_plain_file_name(name),
+                  index_path << ": в weight_map указан файл \"" << name
+                             << "\" — ждали простое имя рядом с индексом");
+    if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) {
+      wanted.push_back(name);
+    }
+  }
+  for (std::size_t i = 0; i < wanted.size(); ++i) {
+    result.append_file(directory + wanted[i]);
+  }
+
+  // Индекс сверяется с файлами в обе стороны: каждый обещанный тензор обязан
+  // найтись, и найтись ИМЕННО в том файле, который обещан. Второе важнее, чем
+  // кажется: разойдясь, индекс и файлы дали бы чтение не того тензора, а имя
+  // при этом совпало бы.
+  for (std::size_t i = 0; i < map.size(); ++i) {
+    const std::string name = map.key_at(i);
+    LLM_CHECK_MSG(result.has(name), index_path << ": тензор " << name
+                                               << " обещан индексом, но ни в "
+                                                  "одном файле его нет");
+    const std::string promised = directory + map.value_at(i).text();
+    const std::string actual = result.paths_[result.entry(name).file];
+    LLM_CHECK_MSG(actual == promised, index_path << ": тензор " << name
+                                                 << " обещан в " << promised
+                                                 << ", а лежит в " << actual);
   }
 
   return result;
@@ -292,7 +389,7 @@ const SafeTensorEntry& SafeTensors::entry(const std::string& name) const {
   if (entries_.size() > 8) {
     available << ", ... (всего " << entries_.size() << ")";
   }
-  LLM_CHECK_MSG(false, "в " << path_ << " нет тензора " << name
+  LLM_CHECK_MSG(false, "в " << label_ << " нет тензора " << name
                             << "; есть: " << available.str());
   return entries_[0];
 }
@@ -303,37 +400,56 @@ Tensor SafeTensors::read(const std::string& name) const {
   Tensor out = Tensor::uninitialized(Shape(found.shape));
   const int64_t count = found.numel();
   if (count == 0) {
-    // У пустого тензора и указатель на данные, и указатель в файл могут быть
-    // нулевыми, а memcpy с нулевым указателем — неопределённое поведение даже
-    // при нулевой длине. Санитайзер это поймал; на практике всё «работало».
+    // У пустого тензора и указатель на данные, и смещение в файле могут быть
+    // любыми, и читать нечего. Прежде здесь была ловушка с memcpy от нулевого
+    // указателя, которую поймал санитайзер.
     return out;
   }
-  float* destination = out.data();
-  const char* source = data_.data() + found.begin;
 
-  switch (found.dtype) {
-    case SafeDtype::kF32:
-      // Копия, а не приведение указателя: выравнивание куска в файле нам
-      // никто не обещал, а читать float по невыровненному адресу — это
-      // неопределённое поведение, которое на x86 обычно работает, а потом
-      // однажды нет.
-      std::memcpy(destination, source,
-                  static_cast<std::size_t>(count) * sizeof(float));
-      break;
-    case SafeDtype::kF16:
-      for (int64_t i = 0; i < count; ++i) {
-        uint16_t bits;
-        std::memcpy(&bits, source + i * 2, sizeof(bits));
-        destination[i] = f16_to_float(bits);
-      }
-      break;
-    case SafeDtype::kBf16:
-      for (int64_t i = 0; i < count; ++i) {
-        uint16_t bits;
-        std::memcpy(&bits, source + i * 2, sizeof(bits));
-        destination[i] = bf16_to_float(bits);
-      }
-      break;
+  const std::string& path = paths_[found.file];
+  const Source& source = sources_[found.file];
+  std::ifstream file(path.c_str(), std::ios::binary);
+  LLM_CHECK_MSG(file.good(), "не удалось открыть " << path);
+  file.seekg(static_cast<std::streamoff>(source.data_begin + found.begin));
+  LLM_CHECK_MSG(file.good(), path << ": не удалось перейти к тензору " << name);
+
+  float* destination = out.data();
+
+  if (found.dtype == SafeDtype::kF32) {
+    // Прямо в тензор, без промежуточного буфера. Прежде здесь был memcpy из
+    // файла, прочитанного целиком, и к нему стояла оговорка про выравнивание:
+    // кусок в файле выровнен быть не обязан, поэтому приводить его указатель
+    // к float нельзя. Чтение в готовую память этот вопрос снимает вовсе —
+    // istream::read принимает char*, а память тензора выровнена под float.
+    const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(float);
+    file.read(reinterpret_cast<char*>(destination),
+              static_cast<std::streamsize>(bytes));
+    LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
+                  path << ": файл оборвался на тензоре " << name);
+    return out;
+  }
+
+  // Половинная точность читается кусками: иначе под сырые байты понадобился
+  // бы буфер размером во весь тензор, а у таблицы эмбеддингов большой модели
+  // это гигабайты — ровно та память, ради экономии которой чтение и сделано
+  // по требованию.
+  const int64_t kChunkValues = 1 << 16;
+  std::vector<char> buffer(static_cast<std::size_t>(kChunkValues) * 2);
+  int64_t done = 0;
+  while (done < count) {
+    const int64_t take = std::min(kChunkValues, count - done);
+    const std::size_t bytes = static_cast<std::size_t>(take) * 2;
+    file.read(buffer.data(), static_cast<std::streamsize>(bytes));
+    LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
+                  path << ": файл оборвался на тензоре " << name);
+    for (int64_t i = 0; i < take; ++i) {
+      uint16_t bits;
+      std::memcpy(&bits, buffer.data() + i * 2, sizeof(bits));
+      destination[done + i] = found.dtype == SafeDtype::kF16
+                                  ? f16_to_float(bits)
+                                  : bf16_to_float(bits);
+    }
+    done += take;
   }
   return out;
 }

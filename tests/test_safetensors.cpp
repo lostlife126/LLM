@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -273,5 +274,213 @@ LLM_TEST(Safetensors, EmptyTensorIsAllowed) {
              std::string());
   const SafeTensors file = SafeTensors::load(path);
   LLM_CHECK_EQ(file.read("w").dim(0), static_cast<int64_t>(0));
+  std::remove(path.c_str());
+}
+
+namespace {
+
+// Части набора кладутся прямо в /tmp, а не в отдельный каталог: имя файла в
+// индексе — простое, и каталог у индекса с частями получается один и тот же.
+// Создавать каталог стандартными средствами C++14 нечем, а заводить для этого
+// системный вызов ради теста не стоит.
+std::string shard_path(const std::string& name) { return "/tmp/" + name; }
+
+void write_index(const std::string& path, const std::string& weight_map) {
+  std::ofstream file(path.c_str(), std::ios::binary);
+  const std::string text =
+      "{\"metadata\":{\"total_size\":48},\"weight_map\":" + weight_map + "}";
+  file.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+}  // namespace
+
+LLM_TEST(Safetensors, ReadsSetOfFilesByIndex) {
+  // Две части с ОДИНАКОВОЙ раскладкой и разными числами. Так проверяется не
+  // только то, что набор собрался, но и то, что тензор читается из своего
+  // файла: при путанице смещения совпали бы, формы совпали бы, а числа
+  // оказались бы чужими — и правдоподобными.
+  const std::string first = shard_path("llm_set_part_a.safetensors");
+  const std::string second = shard_path("llm_set_part_b.safetensors");
+  const std::string index = shard_path("llm_set.index.json");
+
+  const std::string header =
+      "{\"left\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},"
+      "\"right\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,16]}}";
+  const std::string other =
+      "{\"third\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},"
+      "\"fourth\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,16]}}";
+  write_file(first, header, float_bytes({1.0f, 2.0f, 3.0f, 4.0f}));
+  write_file(second, other, float_bytes({10.0f, 20.0f, 30.0f, 40.0f}));
+  write_index(index,
+              "{\"left\":\"llm_set_part_a.safetensors\","
+              "\"right\":\"llm_set_part_a.safetensors\","
+              "\"third\":\"llm_set_part_b.safetensors\","
+              "\"fourth\":\"llm_set_part_b.safetensors\"}");
+
+  const SafeTensors set = SafeTensors::load_sharded(index);
+  LLM_CHECK_EQ(set.files().size(), static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(set.size(), static_cast<std::size_t>(4));
+  LLM_CHECK(set.has("left"));
+  LLM_CHECK(set.has("fourth"));
+  LLM_CHECK(!set.has("fifth"));
+
+  LLM_EXPECT_NEAR(set.read("left")(0), 1.0, 0.0);
+  LLM_EXPECT_NEAR(set.read("left")(1), 2.0, 0.0);
+  LLM_EXPECT_NEAR(set.read("right")(0), 3.0, 0.0);
+  // Тензор второй части лежит по тем же смещениям, что "left" в первой:
+  // чтение не из того файла дало бы здесь 1 и 2.
+  LLM_EXPECT_NEAR(set.read("third")(0), 10.0, 0.0);
+  LLM_EXPECT_NEAR(set.read("third")(1), 20.0, 0.0);
+  LLM_EXPECT_NEAR(set.read("fourth")(1), 40.0, 0.0);
+
+  std::remove(first.c_str());
+  std::remove(second.c_str());
+  std::remove(index.c_str());
+}
+
+LLM_TEST(Safetensors, RejectsIndexThatDisagreesWithTheFiles) {
+  const std::string first = shard_path("llm_bad_part_a.safetensors");
+  const std::string second = shard_path("llm_bad_part_b.safetensors");
+  const std::string index = shard_path("llm_bad.index.json");
+  write_file(first,
+             "{\"alpha\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[0,8]}}",
+             float_bytes({1.0f, 2.0f}));
+  write_file(second,
+             "{\"beta\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[0,8]}}",
+             float_bytes({3.0f, 4.0f}));
+
+  // Сторож непустоты: верный индекс обязан читаться, иначе отказы ниже
+  // срабатывали бы по любой причине.
+  write_index(index,
+              "{\"alpha\":\"llm_bad_part_a.safetensors\","
+              "\"beta\":\"llm_bad_part_b.safetensors\"}");
+  SafeTensors::load_sharded(index);
+
+  // Индекс врёт о том, в каком файле тензор. Самое опасное расхождение:
+  // имя нашлось бы, и прочитался бы не тот тензор.
+  write_index(index,
+              "{\"alpha\":\"llm_bad_part_b.safetensors\","
+              "\"beta\":\"llm_bad_part_a.safetensors\"}");
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+
+  // Индекс обещает тензор, которого нет ни в одном файле.
+  write_index(index,
+              "{\"alpha\":\"llm_bad_part_a.safetensors\","
+              "\"gamma\":\"llm_bad_part_b.safetensors\"}");
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+
+  // Имя файла с путём: нас заставляют открыть файл вне каталога модели.
+  //
+  // Путь выбран так, что он СУЩЕСТВУЕТ: "/tmp/" плюс "../tmp/..." ведёт к тому
+  // же файлу. Иначе отказ случился бы просто потому, что файла нет, и проверка
+  // имени оставалась бы непроверенной — первая версия этого теста ровно так и
+  // проходила, а снятие проверки имени ничего не роняло.
+  write_index(index, "{\"alpha\":\"../tmp/llm_bad_part_a.safetensors\"}");
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+
+  // Пустой weight_map и отсутствие weight_map вовсе.
+  write_index(index, "{}");
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+  {
+    std::ofstream file(index.c_str(), std::ios::binary);
+    const std::string text = "{\"metadata\":{}}";
+    file.write(text.data(), static_cast<std::streamsize>(text.size()));
+  }
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+
+  std::remove(first.c_str());
+  std::remove(second.c_str());
+  std::remove(index.c_str());
+}
+
+LLM_TEST(Safetensors, RejectsOneNameInTwoFiles) {
+  // Одно имя в двух частях — испорченный набор. Взять любое из двух значило бы
+  // молча решить, что считать весами, а разойтись они могут как угодно.
+  //
+  // Набор устроен так, чтобы неверен был ТОЛЬКО повтор: индекс согласован с
+  // файлами, каждый обещанный тензор лежит там, где обещан, и обе части
+  // открываются. Первая версия этого теста обещала индексом тензор, которого
+  // в файле не было, и падала на сверке индекса — то есть проверяла не то, и
+  // снятие проверки на повтор проходило молча.
+  const std::string first = shard_path("llm_dup_part_a.safetensors");
+  const std::string second = shard_path("llm_dup_part_b.safetensors");
+  const std::string index = shard_path("llm_dup.index.json");
+  write_file(first,
+             "{\"same\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[0,8]}}",
+             float_bytes({1.0f, 2.0f}));
+  // Во второй части то же имя И ещё одно, которым индекс её и затягивает.
+  write_file(second,
+             "{\"same\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[0,8]},"
+             "\"extra\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[8,16]}}",
+             float_bytes({3.0f, 4.0f, 5.0f, 6.0f}));
+  write_index(index,
+              "{\"same\":\"llm_dup_part_a.safetensors\","
+              "\"extra\":\"llm_dup_part_b.safetensors\"}");
+  LLM_EXPECT_THROWS(SafeTensors::load_sharded(index));
+
+  // Сторож непустоты: без повтора тот же набор читается. Иначе отказ выше мог
+  // бы случиться по любой другой причине.
+  write_file(second,
+             "{\"extra\":{\"dtype\":\"F32\",\"shape\":[2],"
+             "\"data_offsets\":[0,8]}}",
+             float_bytes({5.0f, 6.0f}));
+  const SafeTensors set = SafeTensors::load_sharded(index);
+  LLM_CHECK_EQ(set.size(), static_cast<std::size_t>(2));
+  LLM_EXPECT_NEAR(set.read("extra")(0), 5.0, 0.0);
+
+  std::remove(first.c_str());
+  std::remove(second.c_str());
+  std::remove(index.c_str());
+}
+
+LLM_TEST(Safetensors, HalfPrecisionLongerThanOneChunkReadsWhole) {
+  // Половинная точность читается из файла кусками, и граница куска — то
+  // место, где ошибка на единицу даёт тензор, у которого верна только
+  // середина. Длина взята больше одного куска, и проверяются именно края
+  // кусков, а не только начало с концом.
+  const int64_t chunk = 1 << 16;
+  const int64_t count = chunk + 1000;
+  std::vector<uint16_t> bits(static_cast<std::size_t>(count));
+  for (int64_t i = 0; i < count; ++i) {
+    // bfloat16 — старшие шестнадцать бит float32. Биты подобраны так, чтобы
+    // каждое значение отличалось от соседних: иначе перепутанные куски
+    // совпали бы.
+    float value = static_cast<float>(i) * 0.25f + 1.0f;
+    uint32_t wide;
+    std::memcpy(&wide, &value, sizeof(wide));
+    bits[static_cast<std::size_t>(i)] = static_cast<uint16_t>(wide >> 16);
+  }
+
+  const std::string path = temp_path(40);
+  std::ostringstream header;
+  header << "{\"big\":{\"dtype\":\"BF16\",\"shape\":[" << count
+         << "],\"data_offsets\":[0," << count * 2 << "]}}";
+  write_file(path, header.str(), u16_bytes(bits));
+
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::Tensor tensor = file.read("big");
+  LLM_CHECK_EQ(tensor.numel(), count);
+
+  const int64_t probes[] = {0,     1,         chunk - 2, chunk - 1,
+                            chunk, chunk + 1, count - 1};
+  for (std::size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
+    const int64_t at = probes[i];
+    const float expected =
+        llm::serialize::bf16_to_float(bits[static_cast<std::size_t>(at)]);
+    LLM_CHECK_MSG(tensor.data()[at] == expected,
+                  "значение " << at << " прочиталось как " << tensor.data()[at]
+                              << " вместо " << expected);
+  }
+  // И целиком, чтобы середина куска тоже была проверена.
+  for (int64_t i = 0; i < count; ++i) {
+    LLM_CHECK_MSG(tensor.data()[i] == llm::serialize::bf16_to_float(
+                                          bits[static_cast<std::size_t>(i)]),
+                  "значение " << i << " разошлось");
+  }
   std::remove(path.c_str());
 }

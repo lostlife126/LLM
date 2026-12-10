@@ -1369,3 +1369,74 @@ LLM_TEST(Hf, HybridModelWritesExactlyTheExpectedNames) {
         "записано \"" << written[i] << "\", а ждали \"" << expected[i] << "\"");
   }
 }
+
+LLM_TEST(Hf, ImportReadsWeightsSplitAcrossFiles) {
+  // Большие модели выкладывают несколькими файлами с индексом рядом. Проверка
+  // сквозная: тот же набор тензоров разрезается на две части, и логиты обязаны
+  // совпасть с исходными побитово.
+  //
+  // Граница проходит ПОСЕРЕДИНЕ набора, то есть внутри слоя. Так и бывает в
+  // настоящих выпусках, и заодно это проверяет, что перенос не опирается на
+  // предположение «слой целиком в одном файле».
+  const llm::nn::ModelConfig config = small_qwen();
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 606);
+
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+  LLM_CHECK(exported.size() > 4);
+  const std::size_t middle = exported.size() / 2;
+
+  const std::string first_name = "llm_hf_split_a.safetensors";
+  const std::string second_name = "llm_hf_split_b.safetensors";
+  const std::string directory = "/tmp/";
+  std::vector<NamedTensor> first(exported.begin(), exported.begin() + middle);
+  std::vector<NamedTensor> second(exported.begin() + middle, exported.end());
+  llm::serialize::write_safetensors(directory + first_name, first);
+  llm::serialize::write_safetensors(directory + second_name, second);
+
+  const std::string index_path = directory + "llm_hf_split.index.json";
+  {
+    std::ostringstream text;
+    text << "{\"metadata\":{\"total_parameters\":" << source.parameter_count()
+         << "},\"weight_map\":{";
+    for (std::size_t i = 0; i < exported.size(); ++i) {
+      text << (i == 0 ? "" : ",") << "\"" << exported[i].name << "\":\""
+           << (i < middle ? first_name : second_name) << "\"";
+    }
+    text << "}}";
+    std::ofstream file(index_path.c_str(), std::ios::binary);
+    const std::string body = text.str();
+    file.write(body.data(), static_cast<std::streamsize>(body.size()));
+  }
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::nn::Model restored(read.model, 1);
+
+  const SafeTensors file = SafeTensors::load_sharded(index_path);
+  LLM_CHECK_EQ(file.files().size(), static_cast<std::size_t>(2));
+  // Сторож непустоты: обе части обязаны содержать тензоры, иначе проверка
+  // свелась бы к обычному одиночному файлу.
+  LLM_CHECK(!first.empty() && !second.empty());
+
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+
+  std::remove((directory + first_name).c_str());
+  std::remove((directory + second_name).c_str());
+  std::remove(index_path.c_str());
+}

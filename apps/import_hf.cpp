@@ -87,15 +87,17 @@ int run(int argc, char** argv) {
                                          << " нет config.json — это не каталог "
                                             "модели HuggingFace");
 
+  // Веса лежат либо одним файлом, либо несколькими с индексом рядом. Если
+  // есть и то и другое, берётся одиночный файл: он полон сам по себе, а
+  // индекс в таком каталоге обычно остался от прежней раскладки.
   const std::string weights_path = join(directory, "model.safetensors");
-  if (!exists(weights_path)) {
-    const std::string index = join(directory, "model.safetensors.index.json");
-    LLM_CHECK_MSG(!exists(index),
-                  "модель разложена по нескольким файлам (есть "
-                      << index
-                      << "), а читать мы умеем пока один model.safetensors");
-    LLM_CHECK_MSG(false, "в " << directory << " нет model.safetensors");
-  }
+  const std::string index_path =
+      join(directory, "model.safetensors.index.json");
+  const bool single = exists(weights_path);
+  const bool sharded = !single && exists(index_path);
+  LLM_CHECK_MSG(single || sharded, "в " << directory
+                                        << " нет ни model.safetensors, ни "
+                                           "model.safetensors.index.json");
 
   const llm::serialize::HfConfig config =
       llm::serialize::read_hf_config(config_path, max_seq_len);
@@ -113,8 +115,12 @@ int run(int argc, char** argv) {
   std::fflush(stdout);
 
   const llm::serialize::SafeTensors file =
-      llm::serialize::SafeTensors::load(weights_path);
-  std::printf("тензоров в файле: %zu\n", file.size());
+      single ? llm::serialize::SafeTensors::load(weights_path)
+             : llm::serialize::SafeTensors::load_sharded(index_path);
+  if (file.files().size() > 1) {
+    std::printf("файлов весов: %zu\n", file.files().size());
+  }
+  std::printf("тензоров: %zu\n", file.size());
   for (std::size_t i = 0; i < file.metadata().size(); ++i) {
     std::printf("  %s: %s\n", file.metadata()[i].first.c_str(),
                 file.metadata()[i].second.c_str());
