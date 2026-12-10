@@ -245,6 +245,34 @@ Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
                       });
 }
 
+Var softplus(const Var& input) {
+  Tensor value = ops::softplus(input.value());
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const Tensor saved_input = input.value();
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "softplus", {node},
+      [node, saved_input](const Tensor& grad) {
+        node->accumulate(ops::softplus_backward(grad, saved_input));
+      });
+}
+
+Var l2_normalize(const Var& input, float eps) {
+  Tensor value = ops::l2_normalize(input.value(), eps);
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const Tensor saved_input = input.value();
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "l2_normalize", {node},
+      [node, saved_input, eps](const Tensor& grad) {
+        node->accumulate(ops::l2_normalize_backward(grad, saved_input, eps));
+      });
+}
+
 Var sigmoid(const Var& input) {
   Tensor value = ops::sigmoid(input.value());
   if (!tracking(input)) {

@@ -25,6 +25,11 @@ Var layer_norm(const Var& input, const Var& weight, const Var& bias, float eps);
 
 Var softmax(const Var& input);
 Var sigmoid(const Var& input);
+Var softplus(const Var& input);
+
+// Нормировка по L2 по последней оси; обучаемого веса у неё нет, поэтому и
+// второго аргумента Var нет. Отличия от RMSNorm разобраны в ops/nn.h.
+Var l2_normalize(const Var& input, float eps);
 
 // Причинная свёртка по времени, по каналам; разбор — в ops/causal_conv.h.
 // Состояние, как и у дельта-правила, передаётся тензором: оно из кэша, а через

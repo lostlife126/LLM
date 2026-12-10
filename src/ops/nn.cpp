@@ -509,6 +509,174 @@ Tensor silu(const Tensor& input) {
   return out;
 }
 
+namespace {
+
+// Натуральный логарифм положительного числа — свой, без libm.
+//
+// frexp разбирает представление точно: y = mantissa * 2^exponent, и округления
+// в этом нет. Остаётся логарифм мантиссы, приведённой к [1, 2); он берётся
+// рядом Гудермана: log(m) = 2 * atanh(t) при t = (m - 1) / (m + 1). На [1, 2)
+// получается t из [0, 1/3), где ряд сходится быстро — отброшенный член
+// t^15/15 не превышает 5e-9, то есть лежит далеко под точностью float.
+double own_log(double y) {
+  int exponent = 0;
+  double mantissa = std::frexp(y, &exponent);  // [0.5, 1)
+  mantissa *= 2.0;
+  exponent -= 1;  // теперь мантисса в [1, 2)
+
+  const double t = (mantissa - 1.0) / (mantissa + 1.0);
+  const double square = t * t;
+  double series = 1.0 / 13.0;
+  series = series * square + 1.0 / 11.0;
+  series = series * square + 1.0 / 9.0;
+  series = series * square + 1.0 / 7.0;
+  series = series * square + 1.0 / 5.0;
+  series = series * square + 1.0 / 3.0;
+  series = series * square + 1.0;
+  // Константа выписана с запасом разрядов: в double их двадцать с лишним, и
+  // обрезать её значило бы внести ошибку больше, чем у всего ряда.
+  const double kLn2 = 0.69314718055994530942;
+  return 2.0 * t * series + static_cast<double>(exponent) * kLn2;
+}
+
+// log(1 + u) для неотрицательного u, без потери точности при малом u.
+//
+// Прямое own_log(1.0 + u) годится только пока u сравнимо с единицей. При
+// малом u сложение съедает его относительную точность: шаг double около
+// единицы равен 2.2e-16, и при u порядка 1e-13 от самого u остаётся три
+// значащие цифры. Это не теоретическое опасение — первая версия так и была
+// написана, и замер показал относительное расхождение 1.2e-3 при x = -30,
+// причём виновата оказалась не экспонента (она точна до 3e-8), а именно это
+// сложение.
+//
+// Поэтому при малом u берётся ряд: log(1 + u) = u * (1 - u/2 + u^2/3 - ...).
+// Отброшенный член даёт относительную ошибку порядка u^3/4, то есть при
+// границе 1e-4 не более 2.5e-13.
+double own_log1p(double u) {
+  if (u < 1e-4) {
+    return u * (1.0 - u * (1.0 / 2.0 - u * (1.0 / 3.0)));
+  }
+  return own_log(1.0 + u);
+}
+
+// Граница, за которой softplus совпадает со своей асимптотой в пределах float.
+// При x = 30 поправка log(1 + exp(-x)) не превышает 1e-13, а шаг float около
+// тридцати — порядка 2e-6, то есть поправка теряется при округлении.
+const float kSoftplusLinear = 30.0f;
+
+}  // namespace
+
+Tensor softplus(const Tensor& input) {
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const float value = x[i];
+      if (value > kSoftplusLinear) {
+        y[i] = value;
+      } else {
+        // Нижней границы нет и не нужно: при малом u ряд в own_log1p сам
+        // переходит в u, то есть в exp(x), и делает это без разрыва.
+        const double u = static_cast<double>(exp_scalar(value));
+        y[i] = static_cast<float>(own_log1p(u));
+      }
+    }
+  });
+  return out;
+}
+
+Tensor softplus_backward(const Tensor& grad_output, const Tensor& input) {
+  Tensor grad_holder;
+  Tensor input_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* x = dense_data(input, &input_holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* dx = out.data();
+  // Производная softplus — сигмоида. Пишется прямо в результат, он всё равно
+  // будет перезаписан следующей строкой; тот же приём, что у silu рядом.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    sigmoid_array(x + begin, dx + begin, end - begin);
+    for (int64_t i = begin; i < end; ++i) {
+      dx[i] *= g[i];
+    }
+  });
+  return out;
+}
+
+Tensor l2_normalize(const Tensor& input, float eps) {
+  int64_t rows = 0;
+  int64_t width = 0;
+  row_layout(input, &rows, &width);
+  LLM_CHECK_MSG(eps > 0.0f, "eps нормировки по L2 " << eps
+                                                    << " должен быть "
+                                                       "положительным: при "
+                                                       "нуле нулевая строка "
+                                                       "даёт бесконечность");
+
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+
+  for_rows(rows, width, [&](int64_t row) {
+    const float* x_row = x + row * width;
+    float* y_row = y + row * width;
+    // Сумма квадратов, а не их среднее: шириной здесь не делят. Порядок задан
+    // обходом и от числа потоков не зависит — строка целиком достаётся одному.
+    double sum = 0.0;
+    for (int64_t i = 0; i < width; ++i) {
+      sum += static_cast<double>(x_row[i]) * static_cast<double>(x_row[i]);
+    }
+    const float scale =
+        static_cast<float>(1.0 / std::sqrt(sum + static_cast<double>(eps)));
+    for (int64_t i = 0; i < width; ++i) {
+      y_row[i] = x_row[i] * scale;
+    }
+  });
+  return out;
+}
+
+Tensor l2_normalize_backward(const Tensor& grad_output, const Tensor& input,
+                             float eps) {
+  int64_t rows = 0;
+  int64_t width = 0;
+  row_layout(input, &rows, &width);
+
+  Tensor grad_holder;
+  Tensor input_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* x = dense_data(input, &input_holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* dx = out.data();
+
+  for_rows(rows, width, [&](int64_t row) {
+    const float* x_row = x + row * width;
+    const float* g_row = g + row * width;
+    float* dx_row = dx + row * width;
+
+    double sum = 0.0;
+    double dot = 0.0;
+    for (int64_t i = 0; i < width; ++i) {
+      sum += static_cast<double>(x_row[i]) * static_cast<double>(x_row[i]);
+      dot += static_cast<double>(g_row[i]) * static_cast<double>(x_row[i]);
+    }
+    const double norm = std::sqrt(sum + static_cast<double>(eps));
+    const double inverse = 1.0 / norm;
+    // y = x / s, значит dx_i = g_i / s - x_i * (sum_j g_j x_j) / s^3. Второе
+    // слагаемое — через общий для строки множитель, как и у RMSNorm.
+    const double correction = dot * inverse * inverse * inverse;
+    for (int64_t i = 0; i < width; ++i) {
+      dx_row[i] =
+          static_cast<float>(static_cast<double>(g_row[i]) * inverse -
+                             static_cast<double>(x_row[i]) * correction);
+    }
+  });
+  return out;
+}
+
 Tensor sigmoid(const Tensor& input) {
   Tensor holder;
   const float* x = dense_data(input, &holder);

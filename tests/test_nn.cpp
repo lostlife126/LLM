@@ -267,6 +267,104 @@ LLM_TEST(Nn, RopeBackwardUndoesRotation) {
                        1e-5);
 }
 
+LLM_TEST(Nn, SoftplusMatchesLibraryWithinMeasuredTolerance) {
+  // Логарифм здесь свой, без libm, поэтому со std::log сверяется ЗАМЕРОМ, а не
+  // по вере. Допуск взят по нему: на двухстах тысячах точек отрезка [-40, 40]
+  // наибольшее относительное расхождение вышло 1.14e-07, то есть один разряд
+  // float (его эпсилон 1.19e-07). Допуск 1e-6 оставляет девятикратный запас.
+  //
+  // Первая версия давала здесь 1.2e-3, и виновата была не экспонента, а
+  // сложение 1.0 + u при малом u: разбор стоит в own_log1p.
+  const int64_t count = 801;
+  llm::Tensor input = llm::Tensor::uninitialized(llm::Shape({count}));
+  for (int64_t i = 0; i < count; ++i) {
+    input.data()[i] =
+        -40.0f + 80.0f * static_cast<float>(i) / static_cast<float>(count - 1);
+  }
+  const llm::Tensor out = llm::ops::softplus(input);
+
+  double worst = 0.0;
+  for (int64_t i = 0; i < count; ++i) {
+    const double x = static_cast<double>(input.data()[i]);
+    const double reference = x > 30.0 ? x : std::log1p(std::exp(x));
+    const double got = static_cast<double>(out.data()[i]);
+    const double relative =
+        std::fabs(got - reference) / std::max(std::fabs(reference), 1e-30);
+    if (relative > worst) {
+      worst = relative;
+    }
+  }
+  LLM_CHECK_MSG(worst < 1e-6, "softplus разошёлся со std на " << worst);
+
+  // Непустота допуска: без неё проверка прошла бы и у реализации, которая
+  // возвращает вход. Значение в нуле — log 2, и оно же показывает, что
+  // считается именно softplus.
+  const llm::Tensor zero = llm::Tensor::zeros(llm::Shape({1}));
+  LLM_EXPECT_NEAR(llm::ops::softplus(zero).data()[0], std::log(2.0), 1e-7);
+}
+
+LLM_TEST(Nn, SoftplusApproachesItsAsymptotes) {
+  // Слева softplus сливается с экспонентой, справа — с самим аргументом.
+  // Проверяются обе асимптоты: на них держатся границы в реализации.
+  llm::Tensor input =
+      llm::Tensor::from_values(llm::Shape({4}), {-35.0f, -12.0f, 12.0f, 35.0f});
+  const llm::Tensor out = llm::ops::softplus(input);
+  LLM_EXPECT_NEAR(out.data()[0], std::exp(-35.0), 1e-20);
+  LLM_EXPECT_NEAR(out.data()[1], std::exp(-12.0), 1e-10);
+  LLM_EXPECT_NEAR(out.data()[2], 12.0, 1e-4);
+  LLM_CHECK_MSG(out.data()[3] == 35.0f,
+                "справа от границы softplus обязан совпасть с аргументом "
+                "ровно, получено "
+                    << out.data()[3]);
+  // И всюду строго положителен: он гладкая замена max(0, x), а не он сам.
+  for (int64_t i = 0; i < 4; ++i) {
+    LLM_CHECK_MSG(out.data()[i] > 0.0f, "softplus не положителен");
+  }
+}
+
+LLM_TEST(Nn, L2NormalizeDividesBySumNotMean) {
+  // Отличие от RMSNorm, и оно в sqrt(ширина) раз. Строка из единиц ширины 4
+  // после L2 даёт по 0.5 на координату (норма единица), а RMSNorm оставила бы
+  // единицы. Перепутать их значило бы изменить масштаб запросов и ключей
+  // вдвое — модель заработала бы.
+  const llm::Tensor ones = llm::Tensor::full(llm::Shape({1, 4}), 1.0f);
+  const llm::Tensor normalized = llm::ops::l2_normalize(ones, 1e-12f);
+  for (int64_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(normalized(0, i), 0.5, 1e-6);
+  }
+
+  // Общий случай: длина строки обязана стать единицей.
+  const llm::Tensor input =
+      random_tensor(llm::Shape({3, 6}), 8301, -2.0f, 2.0f);
+  const llm::Tensor out = llm::ops::l2_normalize(input, 1e-12f);
+  for (int64_t row = 0; row < 3; ++row) {
+    double sum = 0.0;
+    for (int64_t i = 0; i < 6; ++i) {
+      sum += static_cast<double>(out(row, i)) * out(row, i);
+    }
+    LLM_EXPECT_NEAR(std::sqrt(sum), 1.0, 1e-6);
+  }
+
+  // Нулевой eps отвергается: нулевая строка дала бы бесконечность.
+  LLM_EXPECT_THROWS(llm::ops::l2_normalize(input, 0.0f));
+}
+
+LLM_TEST(Nn, GradSoftplus) {
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::softplus(v[0]), 8311);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 5}), 8312)}));
+}
+
+LLM_TEST(Nn, GradL2Normalize) {
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::l2_normalize(v[0], 1e-6f), 8321);
+  };
+  LLM_EXPECT_GRADCHECK(fn, std::vector<llm::Tensor>({random_tensor(
+                               llm::Shape({3, 5}), 8322, 0.3f, 1.5f)}));
+}
+
 LLM_TEST(Nn, ZeroCenteredNormShiftsWeightByOne) {
   // Соглашение с нулевым центром обязано считать то же, что обычное на
   // сдвинутом весе: множитель (1 + w) против множителя w'. Побитово, а не
