@@ -43,10 +43,19 @@ namespace serialize {
 // даёт работающую модель с неправильными ответами, и проверять его надо
 // отдельно от всего остального.
 //
-// Вход — матрица (heads * head_dim, in_features) в раскладке transformers,
+// Вход — матрица (heads * head_stride, in_features) в раскладке transformers,
 // то есть до транспонирования: переставляются строки, они же выходные каналы.
-Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_dim);
-Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_dim);
+//
+// head_stride — сколько строк на одну голову, rotary_dim — сколько первых из
+// них поворачивает RoPE. Прочие строки головы копируются как есть, и это одно
+// правило закрывает и частичный поворот, и вентиль во второй половине двойной
+// проекции запросов: вентиль не поворачивается, и порядок его каналов у нас и
+// у них совпадает. Полный поворот без вентиля — это head_stride, равный
+// rotary_dim.
+Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_stride,
+                       int64_t rotary_dim);
+Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_stride,
+                       int64_t rotary_dim);
 
 struct HfImportReport {
   int64_t tensors_used = 0;

@@ -152,7 +152,7 @@ LLM_TEST(Hf, ChannelPermutationMovesExactlyTheRightRows) {
       llm::Tensor::from_values(llm::Shape({heads * head_dim, 1}), values);
 
   const llm::Tensor ours =
-      llm::serialize::halves_to_pairs(input, heads, head_dim);
+      llm::serialize::halves_to_pairs(input, heads, head_dim, head_dim);
   // Голова 0: их 0,1,2,3 -> наши 0,2,1,3.
   LLM_EXPECT_NEAR(ours(0, 0), 0.0, 0.0);
   LLM_EXPECT_NEAR(ours(1, 0), 2.0, 0.0);
@@ -165,10 +165,131 @@ LLM_TEST(Hf, ChannelPermutationMovesExactlyTheRightRows) {
   LLM_EXPECT_NEAR(ours(7, 0), 7.0, 0.0);
 
   const llm::Tensor back =
-      llm::serialize::pairs_to_halves(ours, heads, head_dim);
+      llm::serialize::pairs_to_halves(ours, heads, head_dim, head_dim);
   for (int64_t row = 0; row < heads * head_dim; ++row) {
     LLM_EXPECT_NEAR(back(row, 0), static_cast<double>(row), 0.0);
   }
+}
+
+LLM_TEST(Hf, ChannelPermutationCopiesRowsBeyondRotaryDim) {
+  // Частичный поворот: переставляются только первые rotary_dim строк головы,
+  // остальные копируются как есть. Одно правило закрывает два случая, и здесь
+  // проверяются оба сразу — хвост непровёрнутых координат и вторая половина
+  // двойной проекции запросов, где лежит вентиль.
+  //
+  // Две головы по восемь строк, поворачиваются первые четыре. Значения равны
+  // номеру строки, поэтому ожидаемое выписывается руками.
+  const int64_t heads = 2;
+  const int64_t head_stride = 8;
+  const int64_t rotary_dim = 4;
+  std::vector<float> values;
+  for (int64_t row = 0; row < heads * head_stride; ++row) {
+    values.push_back(static_cast<float>(row));
+  }
+  const llm::Tensor input =
+      llm::Tensor::from_values(llm::Shape({heads * head_stride, 1}), values);
+
+  const llm::Tensor ours =
+      llm::serialize::halves_to_pairs(input, heads, head_stride, rotary_dim);
+
+  // Голова 0: их 0,1,2,3 -> наши 0,2,1,3; строки 4..7 на месте.
+  const double expected[16] = {0, 2,  1, 3,  4,  5,  6,  7,
+                               8, 10, 9, 11, 12, 13, 14, 15};
+  for (int64_t row = 0; row < heads * head_stride; ++row) {
+    LLM_EXPECT_NEAR(ours(row, 0), expected[row], 0.0);
+  }
+
+  // Обратимость: без копирования хвоста обратный проход вернул бы мусор, а не
+  // исходное.
+  const llm::Tensor back =
+      llm::serialize::pairs_to_halves(ours, heads, head_stride, rotary_dim);
+  for (int64_t row = 0; row < heads * head_stride; ++row) {
+    LLM_CHECK_EQ(back(row, 0), input(row, 0));
+  }
+}
+
+LLM_TEST(Hf, ChannelPermutationRefusesRotaryDimBeyondHeadStride) {
+  const llm::Tensor input = llm::Tensor::zeros(llm::Shape({8, 2}));
+  // Поворачивать больше, чем есть в голове, нечего.
+  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 2, 4, 6));
+  LLM_EXPECT_THROWS(llm::serialize::pairs_to_halves(input, 2, 4, 6));
+  // Нечётное число поворачиваемых — та же ловушка, что и у нечётной головы.
+  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 2, 4, 3));
+}
+
+LLM_TEST(Hf, ChannelPermutationMakesOurRopeAgreeWithSplitHalves) {
+  // Решающая проверка: ради чего перестановка вообще существует.
+  //
+  // У нас пары соседние, у transformers — (i, i + rd/2). Перестановка верна
+  // тогда и только тогда, когда наш поворот переставленного вектора совпадает
+  // с переставленным результатом ИХ поворота. Их соглашение здесь выписано
+  // независимо, по формуле, а не вызовом нашего же кода — иначе проверка
+  // сверяла бы реализацию с собой.
+  //
+  // Формула взята из modeling_qwen3_5.py: rotate_half делит первые rd каналов
+  // на половинки и даёт (-x2, x1), а косинус с синусом продублированы, то есть
+  // у каналов i и i + rd/2 угол один и тот же.
+  const int64_t head_dim = 8;
+  const int64_t rotary_dim = 4;
+  const int64_t position = 3;
+  const float theta = 10000.0f;
+  const int64_t half = rotary_dim / 2;
+
+  std::vector<float> source;
+  for (int64_t i = 0; i < head_dim; ++i) {
+    source.push_back(static_cast<float>(1 + i) * 0.37f - 1.1f);
+  }
+
+  // Их поворот, своими руками.
+  std::vector<float> theirs(static_cast<std::size_t>(head_dim));
+  for (int64_t i = 0; i < half; ++i) {
+    const double frequency = std::pow(
+        static_cast<double>(theta),
+        -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
+    const double angle = static_cast<double>(position) * frequency;
+    const double cosine = std::cos(angle);
+    const double sine = std::sin(angle);
+    const double x1 = source[static_cast<std::size_t>(i)];
+    const double x2 = source[static_cast<std::size_t>(i + half)];
+    theirs[static_cast<std::size_t>(i)] =
+        static_cast<float>(x1 * cosine - x2 * sine);
+    theirs[static_cast<std::size_t>(i + half)] =
+        static_cast<float>(x2 * cosine + x1 * sine);
+  }
+  for (int64_t i = rotary_dim; i < head_dim; ++i) {
+    theirs[static_cast<std::size_t>(i)] = source[static_cast<std::size_t>(i)];
+  }
+
+  // Переставляем вход и их результат в нашу раскладку.
+  const llm::Tensor source_column =
+      llm::Tensor::from_values(llm::Shape({head_dim, 1}), source);
+  const llm::Tensor theirs_column =
+      llm::Tensor::from_values(llm::Shape({head_dim, 1}), theirs);
+  const llm::Tensor ours_input =
+      llm::serialize::halves_to_pairs(source_column, 1, head_dim, rotary_dim);
+  const llm::Tensor expected =
+      llm::serialize::halves_to_pairs(theirs_column, 1, head_dim, rotary_dim);
+
+  // Наш поворот: форма (позиция, канал), одна позиция со сдвигом.
+  llm::Tensor query = llm::Tensor::uninitialized(llm::Shape({1, head_dim}));
+  for (int64_t i = 0; i < head_dim; ++i) {
+    query(0, i) = ours_input(i, 0);
+  }
+  const llm::Tensor rotated =
+      llm::ops::rope(query, position, theta, rotary_dim);
+
+  for (int64_t i = 0; i < head_dim; ++i) {
+    LLM_EXPECT_NEAR(rotated(0, i), expected(i, 0), 1e-6);
+  }
+
+  // Непустота: поворот обязан что-то изменить, иначе совпали бы два входа.
+  bool rotation_matters = false;
+  for (int64_t i = 0; i < rotary_dim; ++i) {
+    if (std::fabs(rotated(0, i) - ours_input(i, 0)) > 1e-4f) {
+      rotation_matters = true;
+    }
+  }
+  LLM_CHECK_MSG(rotation_matters, "поворот ничего не изменил — сверять нечего");
 }
 
 LLM_TEST(Hf, ReadsRealisticConfig) {
@@ -425,16 +546,16 @@ LLM_TEST(Hf, WrittenSafetensorsHeaderIsAligned) {
 // веса выглядят правдоподобно, а одна строка на голову — мусор.
 LLM_TEST(Hf, ChannelPermutationRefusesOddHeadDim) {
   llm::Tensor input = llm::Tensor::zeros(llm::Shape({6, 2}));
-  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 2, 3));
-  LLM_EXPECT_THROWS(llm::serialize::pairs_to_halves(input, 2, 3));
-  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 6, 1));
+  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 2, 3, 3));
+  LLM_EXPECT_THROWS(llm::serialize::pairs_to_halves(input, 2, 3, 3));
+  LLM_EXPECT_THROWS(llm::serialize::halves_to_pairs(input, 6, 1, 1));
 
   // Чётная проходит и остаётся обратимой.
   for (int64_t i = 0; i < input.numel(); ++i) {
     input.data()[i] = static_cast<float>(i);
   }
-  const llm::Tensor there = llm::serialize::halves_to_pairs(input, 3, 2);
-  const llm::Tensor back = llm::serialize::pairs_to_halves(there, 3, 2);
+  const llm::Tensor there = llm::serialize::halves_to_pairs(input, 3, 2, 2);
+  const llm::Tensor back = llm::serialize::pairs_to_halves(there, 3, 2, 2);
   for (int64_t i = 0; i < input.numel(); ++i) {
     LLM_CHECK_EQ(back.data()[i], input.data()[i]);
   }

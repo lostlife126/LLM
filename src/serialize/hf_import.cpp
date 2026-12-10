@@ -72,27 +72,52 @@ autograd::Var* find_parameter(std::vector<nn::NamedParameter>* parameters,
 
 }  // namespace
 
+// Проверка общая для обеих перестановок: что вообще можно переставлять.
+void check_permutation_shape(const Tensor& input, int64_t heads,
+                             int64_t head_stride, int64_t rotary_dim) {
+  LLM_CHECK_EQ(input.rank(), 2);
+  LLM_CHECK_EQ(input.dim(0), heads * head_stride);
+  // Нечётное число поворачиваемых каналов — не «почти то же самое». Половина
+  // при делении округлится вниз, последний канал не запишется ни разу, и в
+  // результате останется мусор из неинициализированной памяти: перестановка
+  // молча выдаст правдоподобные веса с одной испорченной строкой на голову.
+  LLM_CHECK_MSG(rotary_dim > 0 && rotary_dim % 2 == 0,
+                "поворачиваемых каналов " << rotary_dim
+                                          << " должно быть чётное "
+                                             "положительное число");
+  LLM_CHECK_MSG(rotary_dim <= head_stride,
+                "поворачиваемых каналов " << rotary_dim << " при шаге головы "
+                                          << head_stride);
+}
+
 // Перестановка каналов внутри каждой головы: половинки -> соседние пары.
 //
-// Вход — матрица (heads * head_dim, in_features) в раскладке transformers,
+// Вход — матрица (heads * head_stride, in_features) в раскладке transformers,
 // то есть до транспонирования. Строка — это выходной канал, и переставляются
 // именно строки.
-Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_dim) {
-  LLM_CHECK_EQ(input.rank(), 2);
-  LLM_CHECK_EQ(input.dim(0), heads * head_dim);
-  // Нечётная размерность головы — не «почти то же самое». Половина при делении
-  // округлится вниз, последний канал не запишется ни разу, и в результате
-  // останется мусор из неинициализированной памяти: перестановка молча выдаст
-  // правдоподобные веса с одной испорченной строкой на голову.
-  LLM_CHECK_MSG(head_dim > 0 && head_dim % 2 == 0,
-                "размерность головы " << head_dim
-                                      << " должна быть чётной и положительной");
+//
+// head_stride — сколько строк приходится на одну голову, а rotary_dim —
+// сколько первых из них поворачивает RoPE. Остальные строки головы копируются
+// как есть, и это одно правило закрывает сразу два случая:
+//
+//   * частичный поворот, где позицию несёт лишь часть координаты головы;
+//   * двойная проекция запросов, где за запросом головы идёт её вентиль —
+//     вентиль не поворачивается вовсе, и порядок его каналов у нас и у них
+//     один и тот же.
+//
+// Копирование обязательно, а не на всякий случай: результат создаётся через
+// uninitialized, и при head_stride больше rotary_dim незаписанные строки
+// вышли бы наружу мусором. Та же ловушка, что и у частичного поворота в
+// ops/rope.cpp, и тот же способ не попасться.
+Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_stride,
+                       int64_t rotary_dim) {
+  check_permutation_shape(input, heads, head_stride, rotary_dim);
   const int64_t width = input.dim(1);
-  const int64_t half = head_dim / 2;
+  const int64_t half = rotary_dim / 2;
 
   Tensor out = Tensor::uninitialized(input.shape());
   for (int64_t head = 0; head < heads; ++head) {
-    const int64_t base = head * head_dim;
+    const int64_t base = head * head_stride;
     for (int64_t pair = 0; pair < half; ++pair) {
       for (int64_t column = 0; column < width; ++column) {
         // Наш канал 2*pair — их канал pair; наш 2*pair+1 — их pair + half.
@@ -100,27 +125,35 @@ Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_dim) {
         out(base + 2 * pair + 1, column) = input(base + half + pair, column);
       }
     }
+    for (int64_t row = rotary_dim; row < head_stride; ++row) {
+      for (int64_t column = 0; column < width; ++column) {
+        out(base + row, column) = input(base + row, column);
+      }
+    }
   }
   return out;
 }
 
-// Обратная перестановка: соседние пары -> половинки.
-Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_dim) {
-  LLM_CHECK_EQ(input.rank(), 2);
-  LLM_CHECK_EQ(input.dim(0), heads * head_dim);
-  LLM_CHECK_MSG(head_dim > 0 && head_dim % 2 == 0,
-                "размерность головы " << head_dim
-                                      << " должна быть чётной и положительной");
+// Обратная перестановка: соседние пары -> половинки. Параметры те же, и
+// непровёрнутые строки головы так же копируются как есть.
+Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_stride,
+                       int64_t rotary_dim) {
+  check_permutation_shape(input, heads, head_stride, rotary_dim);
   const int64_t width = input.dim(1);
-  const int64_t half = head_dim / 2;
+  const int64_t half = rotary_dim / 2;
 
   Tensor out = Tensor::uninitialized(input.shape());
   for (int64_t head = 0; head < heads; ++head) {
-    const int64_t base = head * head_dim;
+    const int64_t base = head * head_stride;
     for (int64_t pair = 0; pair < half; ++pair) {
       for (int64_t column = 0; column < width; ++column) {
         out(base + pair, column) = input(base + 2 * pair, column);
         out(base + half + pair, column) = input(base + 2 * pair + 1, column);
+      }
+    }
+    for (int64_t row = rotary_dim; row < head_stride; ++row) {
+      for (int64_t column = 0; column < width; ++column) {
+        out(base + row, column) = input(base + row, column);
       }
     }
   }
@@ -189,18 +222,18 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // матрицы, то есть выходных каналов.
     {
       const Tensor query = file.read(source + "self_attn.q_proj.weight");
-      copy_into(
-          transpose_matrix(halves_to_pairs(query, shape.n_heads, head_dim)),
-          find_parameter(&parameters, target + "attention.query.weight"),
-          source + "self_attn.q_proj.weight", &report.values_copied);
+      copy_into(transpose_matrix(
+                    halves_to_pairs(query, shape.n_heads, head_dim, head_dim)),
+                find_parameter(&parameters, target + "attention.query.weight"),
+                source + "self_attn.q_proj.weight", &report.values_copied);
       used.push_back(source + "self_attn.q_proj.weight");
     }
     {
       const Tensor key = file.read(source + "self_attn.k_proj.weight");
-      copy_into(
-          transpose_matrix(halves_to_pairs(key, shape.n_kv_heads, head_dim)),
-          find_parameter(&parameters, target + "attention.key.weight"),
-          source + "self_attn.k_proj.weight", &report.values_copied);
+      copy_into(transpose_matrix(
+                    halves_to_pairs(key, shape.n_kv_heads, head_dim, head_dim)),
+                find_parameter(&parameters, target + "attention.key.weight"),
+                source + "self_attn.k_proj.weight", &report.values_copied);
       used.push_back(source + "self_attn.k_proj.weight");
     }
 
@@ -305,14 +338,14 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     query.name = destination + "self_attn.q_proj.weight";
     query.value = pairs_to_halves(
         transpose_matrix(take(source + "attention.query.weight")),
-        shape.n_heads, head_dim);
+        shape.n_heads, head_dim, head_dim);
     out.push_back(query);
 
     NamedTensor key;
     key.name = destination + "self_attn.k_proj.weight";
     key.value =
         pairs_to_halves(transpose_matrix(take(source + "attention.key.weight")),
-                        shape.n_kv_heads, head_dim);
+                        shape.n_kv_heads, head_dim, head_dim);
     out.push_back(key);
 
     NamedTensor value;
