@@ -5,7 +5,9 @@
 // прочитанная модель работает и выдаёт связный текст, просто не тот. Поэтому
 // каждое соглашение проверяется отдельно, а не только сквозным прогоном.
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -908,4 +910,462 @@ LLM_TEST(Hf, Qwen35DefaultsComeFromTheirClass) {
   LLM_EXPECT_NEAR(config.model.rope_theta, 10000.0, 1e-3);
   // Эмбеддинги у Qwen3.5 по умолчанию НЕ связаны.
   LLM_CHECK(!config.tie_embeddings);
+}
+
+namespace {
+
+// Маленькая модель в раскладке Qwen3.5: все три развилки семейства, гибридный
+// стек и частичный поворот сразу. Числа взяты малыми, но НЕ равными друг
+// другу: у голов значений линейного внимания своя размерность, у ключей своя,
+// и равные числа скрыли бы путаницу между ними.
+llm::nn::ModelConfig small_qwen() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;  // размерность головы 6
+  config.n_layers = 4;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.tie_embeddings = false;  // у Qwen3.5 эмбеддинги не связаны
+  config.qk_norm = true;
+  config.zero_centered_norm = true;
+  config.attention_output_gate = true;
+  config.full_attention_period = 2;
+  config.rope_rotary_dim = 4;
+  config.linear_key_heads = 2;
+  config.linear_value_heads = 4;
+  config.linear_key_head_dim = 4;
+  config.linear_value_head_dim = 6;
+  config.linear_conv_kernel = 4;
+  return config;
+}
+
+// Заполняет ВСЕ параметры разными числами.
+//
+// Без этого круговая проверка молчала бы на целом классе ошибок. У свежей
+// модели веса нормировок постоянны: нули у нормировки с нулевым центром,
+// единицы у вентильной, единицы у сдвига под softplus. Перестановка
+// постоянного вектора — он же сам, умножение на постоянный вес не зависит от
+// порядка каналов, и забытая перестановка веса нормировки запросов прошла бы
+// незамеченной.
+void scatter_parameters(llm::nn::Model* model, std::uint32_t seed) {
+  std::vector<llm::nn::NamedParameter> all = model->parameters();
+  std::uint32_t state = seed;
+  int64_t touched = 0;
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    llm::Tensor& value = all[i].value->value();
+    for (int64_t j = 0; j < value.numel(); ++j) {
+      state = state * 1664525u + 1013904223u;
+      value.data()[j] = static_cast<float>(state >> 8) / 16777216.0f - 0.5f;
+      ++touched;
+    }
+  }
+  LLM_CHECK_MSG(
+      touched == model->parameter_count(),
+      "заполнено " << touched << " весов из " << model->parameter_count());
+}
+
+}  // namespace
+
+LLM_TEST(Hf, GeneratedQwenConfigIsReadBack) {
+  // Наше описание модели в раскладке Qwen3.5 обязано читаться нашим же
+  // разбором, и читаться В ТУ ЖЕ конфигурацию целиком, а не по выбранным
+  // полям: сравнение целиком ловит и то поле, о котором забыли подумать.
+  const llm::nn::ModelConfig source = small_qwen();
+  const HfConfig parsed = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(source), "своё", source.max_seq_len);
+  LLM_CHECK(parsed.model == source);
+  LLM_CHECK(!parsed.tie_embeddings);
+  LLM_CHECK_EQ(parsed.architecture, std::string("Qwen3_5ForCausalLM"));
+
+  // Доля поворота записывается дробью и обязана вернуться тем же числом
+  // координат: 4 из 6 — это две трети, и шести значащих цифр для неё мало.
+  LLM_CHECK_EQ(parsed.model.rope_rotary_dim, static_cast<int64_t>(4));
+}
+
+LLM_TEST(Hf, QwenWeightsSurviveRoundTripThroughForeignLayout) {
+  // Сквозная проверка для гибридной модели: записывается в чужой раскладке со
+  // всеми преобразованиями, читается обратно и обязана дать те же логиты
+  // побитово.
+  //
+  // Перекладывание весов ничего не считает, поэтому допуска здесь нет: любое
+  // расхождение — ошибка, а не потеря точности.
+  const llm::nn::ModelConfig config = small_qwen();
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 90210);
+
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::string path = "/tmp/llm_hf_qwen_roundtrip.safetensors";
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+  llm::serialize::write_safetensors(path, exported);
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::nn::Model restored(read.model, 1);
+
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  // Ни одного тензора мимо: у гибридной модели два набора имён, и тензор,
+  // оставшийся неиспользованным, означал бы, что один из наборов неполон.
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  // Сторож непустоты: логиты постоянной моделью сверялись бы сами с собой.
+  float spread = 0.0f;
+  for (int64_t i = 1; i < before.numel(); ++i) {
+    spread = std::max(spread, std::fabs(before.data()[i] - before.data()[0]));
+  }
+  LLM_CHECK_MSG(spread > 1e-3f, "логиты почти одинаковы (" << spread
+                                                           << "): сверять "
+                                                              "нечего");
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, ForeignLayoutRefusesMixedBranches) {
+  // Три развилки семейства в чужом файле не записаны и следуют из model_type
+  // все сразу. Значит смесь записать нельзя: прочитав такой файл, мы получили
+  // бы не ту модель, которую записывали, и круговая проверка этого не
+  // заметила бы — она сверяет нашу запись с нашим же чтением.
+  llm::nn::ModelConfig mixed = small_qwen();
+  mixed.attention_output_gate = false;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(mixed));
+
+  llm::nn::ModelConfig no_qk = small_qwen();
+  no_qk.qk_norm = false;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(no_qk));
+
+  // Линейные слои без остальных развилок — тоже смесь: у Llama линейных
+  // слоёв не бывает вовсе.
+  llm::nn::ModelConfig only_linear = small_llama();
+  only_linear.full_attention_period = 2;
+  only_linear.linear_key_heads = 2;
+  only_linear.linear_value_heads = 4;
+  only_linear.linear_key_head_dim = 4;
+  only_linear.linear_value_head_dim = 6;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(only_linear));
+
+  // Сторож непустоты: сама по себе конфигурация Qwen3.5 обязана проходить,
+  // иначе отказы выше ничего не значили бы.
+  llm::serialize::hf_config_json(small_qwen());
+}
+
+LLM_TEST(Hf, ImportRefusesConfigOfAnotherShape) {
+  // Модель и описание обязаны совпадать не только размерами, но и развилками.
+  // Модель без вентиля и описание с вентилем совпадут по всем размерам, кроме
+  // ширины проекции запросов, — а именно её сверка размеров и не касается.
+  const llm::nn::ModelConfig config = small_qwen();
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+
+  llm::nn::ModelConfig other = config;
+  other.rope_rotary_dim = 0;  // полный поворот вместо частичного
+  llm::nn::Model wrong(other, 1);
+
+  const std::string path = "/tmp/llm_hf_qwen_shape.safetensors";
+  llm::nn::Model source(config, 4242);
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  const SafeTensors file = SafeTensors::load(path);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(file, read, &wrong));
+
+  // Сторож непустоты: та же модель с тем же описанием читается.
+  llm::nn::Model right(read.model, 1);
+  llm::serialize::import_hf_weights(file, read, &right);
+  std::remove(path.c_str());
+}
+
+namespace {
+
+llm::Tensor transposed_here(const llm::Tensor& input) {
+  LLM_CHECK_EQ(input.rank(), 2);
+  llm::Tensor out =
+      llm::Tensor::uninitialized(llm::Shape({input.dim(1), input.dim(0)}));
+  for (int64_t row = 0; row < input.dim(0); ++row) {
+    for (int64_t column = 0; column < input.dim(1); ++column) {
+      out(column, row) = input(row, column);
+    }
+  }
+  return out;
+}
+
+llm::Tensor parameter_by_name(llm::nn::Model* model, const std::string& name) {
+  std::vector<llm::nn::NamedParameter> all = model->parameters();
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    if (all[i].name == name) {
+      return all[i].value->value().contiguous();
+    }
+  }
+  LLM_CHECK_MSG(false, "в модели нет параметра " << name);
+  return llm::Tensor();
+}
+
+llm::Tensor tensor_by_name(const std::vector<NamedTensor>& tensors,
+                           const std::string& name) {
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (tensors[i].name == name) {
+      return tensors[i].value;
+    }
+  }
+  LLM_CHECK_MSG(false, "в записанном наборе нет тензора " << name);
+  return llm::Tensor();
+}
+
+bool same_bits(const llm::Tensor& a, const llm::Tensor& b) {
+  if (!(a.shape() == b.shape())) {
+    return false;
+  }
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    if (a.data()[i] != b.data()[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+LLM_TEST(Hf, RotaryWidthOfThePermutationIsThePartialOne) {
+  // Круговая проверка этого НЕ видит, и это выяснилось порчей: число
+  // поворачиваемых каналов берётся одним и тем же выражением при записи и при
+  // чтении, поэтому подмена «поворачивается вся голова» сокращалась и
+  // проходила все тесты до единого.
+  //
+  // Поэтому сверка идёт с ожидаемым, посчитанным здесь, и число 4 выписано в
+  // тесте, а не взято из конфигурации. Ошибка в этом месте даёт работающую
+  // модель с неправильными ответами: половина каналов повернулась бы, не
+  // будучи повёрнутой у исходной модели.
+  const llm::nn::ModelConfig config = small_qwen();
+  LLM_CHECK_EQ(config.head_dim(), static_cast<int64_t>(6));
+  LLM_CHECK_EQ(config.rope_rotary_dim, static_cast<int64_t>(4));
+  // Вентиль на выходе внимания: на голову приходится запрос и её вентиль.
+  const int64_t stride = 12;
+
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 31337);
+
+  // Слой 1 — полного внимания: период два, полным оказывается последний слой
+  // группы.
+  LLM_CHECK(config.layer_kind(1) == llm::nn::LayerKind::kAttention);
+  const llm::Tensor ours =
+      parameter_by_name(&source, "block.1.attention.query.weight");
+  const llm::Tensor theirs =
+      tensor_by_name(llm::serialize::export_hf_weights(&source),
+                     "model.layers.1.self_attn.q_proj.weight");
+
+  const llm::Tensor expected = llm::serialize::pairs_to_halves(
+      transposed_here(ours), config.n_heads, stride, 4);
+  LLM_CHECK_MSG(same_bits(theirs, expected),
+                "записанная проекция запросов не совпала с перестановкой "
+                "четырёх каналов на голову");
+
+  // Сторож непустоты и смысла проверки сразу: перестановка на всю голову
+  // обязана давать ДРУГУЮ матрицу. Совпади они — проверка не различала бы
+  // ровно того, ради чего написана.
+  const llm::Tensor whole = llm::serialize::pairs_to_halves(
+      transposed_here(ours), config.n_heads, stride, 6);
+  LLM_CHECK_MSG(!same_bits(expected, whole),
+                "перестановка четырёх и шести каналов дала одно и то же — "
+                "проверка ничего не различает");
+}
+
+LLM_TEST(Hf, ConvolutionWeightLosesOnlyTheUnitAxis) {
+  // Свёртка — единственное место, где форма не просто транспонируется: у них
+  // (каналы, 1, окно), у нас (каналы, окно). Порядок отводов при этом НЕ
+  // переворачивается, и круговая проверка этого тоже не видит — переворот в
+  // обе стороны сократился бы.
+  //
+  // Поэтому проверяется позиционно: элемент (канал, отвод) обязан остаться на
+  // своём месте. Само утверждение «переворачивать не надо» проверено чтением
+  // обеих сторон, и ссылки стоят в коде у conv_to_rows; тест закрепляет лишь
+  // то, что наш перенос ему соответствует.
+  const llm::nn::ModelConfig config = small_qwen();
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 5150);
+
+  LLM_CHECK(config.layer_kind(0) == llm::nn::LayerKind::kLinearAttention);
+  const llm::Tensor ours =
+      parameter_by_name(&source, "block.0.linear_attention.conv");
+  const llm::Tensor theirs =
+      tensor_by_name(llm::serialize::export_hf_weights(&source),
+                     "model.layers.0.linear_attn.conv1d.weight");
+
+  LLM_CHECK_EQ(theirs.rank(), 3);
+  LLM_CHECK_EQ(theirs.dim(0), config.linear_conv_dim());
+  LLM_CHECK_EQ(theirs.dim(1), static_cast<int64_t>(1));
+  LLM_CHECK_EQ(theirs.dim(2), config.linear_conv_kernel);
+
+  float spread = 0.0f;
+  for (int64_t channel = 0; channel < ours.dim(0); ++channel) {
+    for (int64_t tap = 0; tap < ours.dim(1); ++tap) {
+      LLM_CHECK_MSG(theirs(channel, 0, tap) == ours(channel, tap),
+                    "канал " << channel << ", отвод " << tap
+                             << " встал не на своё место");
+      spread =
+          std::max(spread, std::fabs(ours(channel, tap) - ours(channel, 0)));
+    }
+  }
+  // Сторож непустоты: при одинаковых отводах переворот был бы незаметен.
+  LLM_CHECK_MSG(spread > 1e-3f, "отводы почти одинаковы (" << spread
+                                                           << "): переворот "
+                                                              "был бы "
+                                                              "незаметен");
+}
+
+LLM_TEST(Hf, ForeignNamesMapToOursExactlyAsRead) {
+  // Таблица имён — запись того, что прочитано в их исходнике, и круговая
+  // проверка её НЕ проверяет: имена берутся из одной таблицы и при записи, и
+  // при чтении, поэтому подмена внутри таблицы сокращается. Порча это
+  // подтвердила: обмен in_proj_b и in_proj_a местами проходил все тесты до
+  // единого, а означает он, что beta станет распадом, а распад — beta.
+  //
+  // Поэтому соответствие выписано здесь буквально, вторым местом. Основания
+  // прочитаны в modeling_qwen3_5.py: b = in_proj_b(x) и beta = b.sigmoid()
+  // (622 и 650); a = in_proj_a(x) и g = -exp(A_log) * softplus(a + dt_bias)
+  // (623 и 651); z = in_proj_z(x) идёт в вентильную нормировку (619 и 208).
+  // То есть in_proj_b — это beta, in_proj_a — вход распада, in_proj_z —
+  // вентиль.
+  const llm::nn::ModelConfig config = small_qwen();
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 24601);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+
+  // Слой 0 линейный, слой 1 полного внимания: период два.
+  LLM_CHECK(config.layer_kind(0) == llm::nn::LayerKind::kLinearAttention);
+  LLM_CHECK(config.layer_kind(1) == llm::nn::LayerKind::kAttention);
+
+  const char* const transposed_pairs[][2] = {
+      {"model.layers.0.linear_attn.in_proj_qkv.weight",
+       "block.0.linear_attention.qkv.weight"},
+      {"model.layers.0.linear_attn.in_proj_z.weight",
+       "block.0.linear_attention.gate.weight"},
+      {"model.layers.0.linear_attn.in_proj_b.weight",
+       "block.0.linear_attention.beta.weight"},
+      {"model.layers.0.linear_attn.in_proj_a.weight",
+       "block.0.linear_attention.decay.weight"},
+      {"model.layers.0.linear_attn.out_proj.weight",
+       "block.0.linear_attention.output.weight"},
+      {"model.layers.1.self_attn.v_proj.weight",
+       "block.1.attention.value.weight"},
+      {"model.layers.1.self_attn.o_proj.weight",
+       "block.1.attention.output.weight"},
+      {"model.layers.1.mlp.gate_proj.weight", "block.1.mlp.gate.weight"},
+      {"model.layers.1.mlp.up_proj.weight", "block.1.mlp.up.weight"},
+      {"model.layers.1.mlp.down_proj.weight", "block.1.mlp.down.weight"},
+  };
+  for (std::size_t i = 0;
+       i < sizeof(transposed_pairs) / sizeof(transposed_pairs[0]); ++i) {
+    const llm::Tensor theirs = tensor_by_name(exported, transposed_pairs[i][0]);
+    const llm::Tensor ours = parameter_by_name(&source, transposed_pairs[i][1]);
+    LLM_CHECK_MSG(same_bits(theirs, transposed_here(ours)),
+                  std::string(transposed_pairs[i][0]) + " не равен "
+                      << transposed_pairs[i][1] << " в транспонированном виде");
+  }
+
+  const char* const plain_pairs[][2] = {
+      {"model.layers.0.linear_attn.dt_bias",
+       "block.0.linear_attention.decay_bias"},
+      {"model.layers.0.linear_attn.A_log",
+       "block.0.linear_attention.decay_log"},
+      {"model.layers.0.linear_attn.norm.weight",
+       "block.0.linear_attention.norm"},
+      {"model.layers.0.input_layernorm.weight",
+       "block.0.attention_norm.weight"},
+      {"model.layers.0.post_attention_layernorm.weight",
+       "block.0.mlp_norm.weight"},
+      {"model.embed_tokens.weight", "token_embedding"},
+      {"model.norm.weight", "final_norm.weight"},
+  };
+  for (std::size_t i = 0; i < sizeof(plain_pairs) / sizeof(plain_pairs[0]);
+       ++i) {
+    const llm::Tensor theirs = tensor_by_name(exported, plain_pairs[i][0]);
+    const llm::Tensor ours = parameter_by_name(&source, plain_pairs[i][1]);
+    LLM_CHECK_MSG(same_bits(theirs, ours), std::string(plain_pairs[i][0])
+                                               << " не равен "
+                                               << plain_pairs[i][1]);
+  }
+
+  // Сторож смысла проверки: пары одинаковой формы обязаны быть РАЗНЫМИ,
+  // иначе обмен их местами ничего не менял бы и сверка выше ничего не
+  // различала бы. Таких пар здесь две: beta с распадом (обе d_model x головы
+  // значений) и сдвиг под softplus с логарифмом распада (обе длины голов
+  // значений).
+  LLM_CHECK_MSG(
+      !same_bits(
+          parameter_by_name(&source, "block.0.linear_attention.beta.weight"),
+          parameter_by_name(&source, "block.0.linear_attention.decay.weight")),
+      "beta и распад совпали — обмен их местами был бы незаметен");
+  LLM_CHECK_MSG(
+      !same_bits(
+          parameter_by_name(&source, "block.0.linear_attention.decay_bias"),
+          parameter_by_name(&source, "block.0.linear_attention.decay_log")),
+      "сдвиг и логарифм распада совпали — обмен был бы незаметен");
+}
+
+LLM_TEST(Hf, HybridModelWritesExactlyTheExpectedNames) {
+  // Полный набор имён, выписанный здесь же. Ловит и переименование, и
+  // пропущенный тензор, и лишний: у гибридной модели два набора имён, и
+  // неполнота одного из них видна только сверкой набора целиком.
+  const llm::nn::ModelConfig config = small_qwen();
+  llm::nn::Model source(config, 4242);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+
+  std::vector<std::string> expected;
+  expected.push_back("model.embed_tokens.weight");
+  for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+    std::ostringstream prefix;
+    prefix << "model.layers." << layer << ".";
+    const std::string p = prefix.str();
+    expected.push_back(p + "input_layernorm.weight");
+    if (config.layer_kind(layer) == llm::nn::LayerKind::kLinearAttention) {
+      expected.push_back(p + "linear_attn.in_proj_qkv.weight");
+      expected.push_back(p + "linear_attn.in_proj_z.weight");
+      expected.push_back(p + "linear_attn.in_proj_b.weight");
+      expected.push_back(p + "linear_attn.in_proj_a.weight");
+      expected.push_back(p + "linear_attn.out_proj.weight");
+      expected.push_back(p + "linear_attn.dt_bias");
+      expected.push_back(p + "linear_attn.A_log");
+      expected.push_back(p + "linear_attn.norm.weight");
+      expected.push_back(p + "linear_attn.conv1d.weight");
+    } else {
+      expected.push_back(p + "self_attn.q_proj.weight");
+      expected.push_back(p + "self_attn.k_proj.weight");
+      expected.push_back(p + "self_attn.v_proj.weight");
+      expected.push_back(p + "self_attn.o_proj.weight");
+      expected.push_back(p + "self_attn.q_norm.weight");
+      expected.push_back(p + "self_attn.k_norm.weight");
+    }
+    expected.push_back(p + "post_attention_layernorm.weight");
+    expected.push_back(p + "mlp.gate_proj.weight");
+    expected.push_back(p + "mlp.up_proj.weight");
+    expected.push_back(p + "mlp.down_proj.weight");
+  }
+  expected.push_back("model.norm.weight");
+  expected.push_back("lm_head.weight");
+
+  std::vector<std::string> written;
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    written.push_back(exported[i].name);
+  }
+  std::sort(expected.begin(), expected.end());
+  std::sort(written.begin(), written.end());
+  LLM_CHECK_EQ(written.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    LLM_CHECK_MSG(
+        written[i] == expected[i],
+        "записано \"" << written[i] << "\", а ждали \"" << expected[i] << "\"");
+  }
 }

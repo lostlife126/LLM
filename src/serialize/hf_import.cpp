@@ -160,21 +160,128 @@ Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_stride,
   return out;
 }
 
+namespace {
+
+// Развилки, которые раскладка чужого файла вообще описывает, и семейство, в
+// котором она это делает.
+//
+// Проверка общая у чтения и записи. Разойдясь, они дали бы модель, которая
+// записывается одним набором имён, а читается другим, — и круговая проверка,
+// на которой здесь всё держится, перестала бы что-либо значить.
+enum class Layout { kLlama, kQwen35 };
+
+Layout check_layout(const nn::ModelConfig& shape, const char* what) {
+  LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
+                    shape.position == nn::PositionKind::kRope &&
+                    shape.ffn == nn::FfnKind::kSwiGlu && !shape.post_norm,
+                what << ": чужая раскладка описывает только RMS-нормировку, "
+                        "поворот позиций, SwiGLU и нормировку ПЕРЕД подслоем");
+
+  // Три развилки, которых в чужом config.json нет вовсе: они следуют из одного
+  // слова model_type и включаются все сразу. Поэтому смесь вида «нулевой центр
+  // есть, вентиля нет» записать в чужом формате нельзя — прочитав такой файл,
+  // мы получили бы не ту модель, которую записывали. Линейные слои сюда же:
+  // у Llama их не бывает.
+  const bool needs_qwen = shape.qk_norm || shape.zero_centered_norm ||
+                          shape.attention_output_gate ||
+                          shape.full_attention_period != 0;
+  if (!needs_qwen) {
+    return Layout::kLlama;
+  }
+  LLM_CHECK_MSG(
+      shape.qk_norm && shape.zero_centered_norm && shape.attention_output_gate,
+      what << ": нормировка запросов с ключами, нулевой центр веса нормировки "
+              "и вентиль на выходе внимания в чужом файле не записаны и "
+              "следуют из model_type все сразу. Здесь включены не все ("
+           << shape.qk_norm << ", " << shape.zero_centered_norm << ", "
+           << shape.attention_output_gate
+           << "), и такую смесь чужая раскладка не выражает");
+  return Layout::kQwen35;
+}
+
+// Сколько первых координат головы поворачивается. Ноль в поле означает всю
+// голову, и раскрыть его нужно здесь: перестановке нужно конкретное число.
+int64_t rotary_width(const nn::ModelConfig& shape) {
+  return shape.rope_rotary_dim != 0 ? shape.rope_rotary_dim : shape.head_dim();
+}
+
+// Сколько строк матрицы запросов приходится на одну голову. При вентиле на
+// выходе внимания за запросом головы идёт её вентиль, то есть вдвое больше.
+int64_t query_stride(const nn::ModelConfig& shape) {
+  return shape.head_dim() * (shape.attention_output_gate ? 2 : 1);
+}
+
+// Вес свёрстки по времени: у них Conv1d с группами по числу каналов, и вес
+// лежит как (каналы, 1, окно) — средняя ось это in_channels / groups, то есть
+// единица. У нас (каналы, окно).
+//
+// Порядок отводов при этом НЕ переворачивается, и это проверено чтением обеих
+// сторон: Conv1d в torch считает корреляцию, при padding = kernel - 1 и срезе
+// первых seq выходов позиция выходит t - (kernel - 1) + j, то есть последний
+// отвод умножает текущую позицию. У нас ровно та же формула
+// (ops/causal_conv.cpp:89).
+Tensor conv_to_rows(const Tensor& input, const std::string& name) {
+  LLM_CHECK_MSG(input.rank() == 3 && input.dim(1) == 1,
+                "у " << name << " форма " << input.shape()
+                     << ", а ждали (каналы, 1, окно)");
+  return input.contiguous().reshape(Shape({input.dim(0), input.dim(2)}));
+}
+
+Tensor rows_to_conv(const Tensor& input) {
+  LLM_CHECK_EQ(input.rank(), 2);
+  return input.contiguous().reshape(Shape({input.dim(0), 1, input.dim(1)}));
+}
+
+// Вес нормировки запросов или ключей переставляется ТАК ЖЕ, как строки самой
+// проекции, и это не перестраховка.
+//
+// Нормировка поэлементная: элемент веса с номером i умножает канал головы с
+// номером i. Строки проекции мы переставили, значит каналы нашего запроса
+// лежат в другом порядке, чем у них, — и неперестановленный вес умножал бы не
+// те каналы. Масштаб нормировки от перестановки при этом НЕ зависит (сумма
+// квадратов одна и та же), поэтому ошибка здесь ничего видимого не ломает:
+// модель работает и считает не то. Ровно тот случай, ради которого
+// перестановка вынесена в отдельную функцию и проверяется сама по себе.
+//
+// Шаг головы здесь head_dim, а не ширина проекции запросов: вес один на все
+// головы, и вентиля нормировка не касается — у них она стоит ПОСЛЕ разделения
+// на запрос и вентиль (modeling_qwen3_5.py:863-868).
+Tensor permute_norm_weight(const Tensor& input, int64_t rotary, bool to_pairs) {
+  LLM_CHECK_EQ(input.rank(), 1);
+  const int64_t width = input.dim(0);
+  const Tensor column = input.contiguous().reshape(Shape({width, 1}));
+  const Tensor moved = to_pairs ? halves_to_pairs(column, 1, width, rotary)
+                                : pairs_to_halves(column, 1, width, rotary);
+  return moved.contiguous().reshape(Shape({width}));
+}
+
+// Имена чужой стороны. Собраны в одном месте не ради краткости: приставка
+// слоя линейного внимания у них другая, чем у полного, и перепутать их значит
+// получить «нет такого тензора» в лучшем случае и чужой тензор в худшем.
+struct LinearNames {
+  const char* theirs;
+  const char* ours;
+};
+
+const LinearNames kLinearTransposed[] = {
+    {"in_proj_qkv.weight", "qkv.weight"}, {"in_proj_z.weight", "gate.weight"},
+    {"in_proj_b.weight", "beta.weight"},  {"in_proj_a.weight", "decay.weight"},
+    {"out_proj.weight", "output.weight"},
+};
+
+const LinearNames kLinearPlain[] = {
+    {"dt_bias", "decay_bias"},
+    {"A_log", "decay_log"},
+    {"norm.weight", "norm"},
+};
+
+}  // namespace
+
 HfImportReport import_hf_weights(const SafeTensors& file,
                                  const HfConfig& config, nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
-  // То же условие, что и у записи. Раскладка Llama описывает ровно один набор
-  // развилок, и перестановка каналов ниже осмысленна только при RoPE: модели с
-  // обучаемыми позициями она переставила бы запросы и ключи ни за чем, а
-  // таблицу позиций оставила бы случайной — и ни одна проверка размеров этого
-  // бы не заметила.
-  LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
-                    shape.position == nn::PositionKind::kRope &&
-                    shape.ffn == nn::FfnKind::kSwiGlu && !shape.post_norm &&
-                    !shape.qk_norm,
-                "из раскладки Llama читаются только модели без наших "
-                "дополнительных развилок");
+  check_layout(shape, "чтение весов");
   LLM_CHECK_MSG(shape.vocab_size == config.model.vocab_size &&
                     shape.d_model == config.model.d_model &&
                     shape.n_layers == config.model.n_layers &&
@@ -182,22 +289,63 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                     shape.n_kv_heads == config.model.n_kv_heads &&
                     shape.ffn_hidden == config.model.ffn_hidden,
                 "модель создана не по тому config.json");
+  // Развилки сверяются отдельно от размеров, и это не перестраховка. Модель,
+  // собранная без вентиля, и описание, в котором вентиль есть, совпадут по
+  // всем размерам, кроме ширины проекции запросов, — а она как раз и
+  // не сверяется выше.
+  LLM_CHECK_MSG(
+      shape.qk_norm == config.model.qk_norm &&
+          shape.zero_centered_norm == config.model.zero_centered_norm &&
+          shape.attention_output_gate == config.model.attention_output_gate &&
+          shape.full_attention_period == config.model.full_attention_period &&
+          shape.rope_rotary_dim == config.model.rope_rotary_dim,
+      "модель собрана с другими развилками, чем описано в "
+      "config.json");
+  if (shape.full_attention_period != 0) {
+    LLM_CHECK_MSG(
+        shape.linear_k_heads() == config.model.linear_k_heads() &&
+            shape.linear_v_heads() == config.model.linear_v_heads() &&
+            shape.linear_k_head_dim() == config.model.linear_k_head_dim() &&
+            shape.linear_v_head_dim() == config.model.linear_v_head_dim() &&
+            shape.linear_conv_kernel == config.model.linear_conv_kernel,
+        "размерности линейного внимания в модели и в config.json расходятся");
+  }
 
   std::vector<nn::NamedParameter> parameters = model->parameters();
   HfImportReport report;
   std::vector<std::string> used;
 
   const int64_t head_dim = shape.head_dim();
+  const int64_t rotary = rotary_width(shape);
+
+  // Два способа переноса, которыми описывается почти всё: с
+  // транспонированием (линейный слой) и как есть (вектор или таблица строк).
+  const auto transposed = [&](const std::string& from, const std::string& to) {
+    const Tensor value = file.read(from);
+    copy_into(transpose_matrix(value), find_parameter(&parameters, to), from,
+              &report.values_copied);
+    used.push_back(from);
+  };
+  const auto plain = [&](const std::string& from, const std::string& to) {
+    const Tensor value = file.read(from);
+    copy_into(value, find_parameter(&parameters, to), from,
+              &report.values_copied);
+    used.push_back(from);
+  };
+  // Перестановка каналов, потом транспонирование. Порядок важен: перестановка
+  // описана в терминах строк исходной матрицы, то есть выходных каналов.
+  const auto rotated = [&](const std::string& from, const std::string& to,
+                           int64_t heads, int64_t stride) {
+    const Tensor value = file.read(from);
+    copy_into(transpose_matrix(halves_to_pairs(value, heads, stride, rotary)),
+              find_parameter(&parameters, to), from, &report.values_copied);
+    used.push_back(from);
+  };
 
   // Эмбеддинги: (vocab, hidden) у них, (vocab, d_model) у нас — совпадает.
   // Это единственная матрица, которую не надо транспонировать: она не
   // линейный слой, а таблица строк.
-  {
-    const Tensor table = file.read("model.embed_tokens.weight");
-    copy_into(table, find_parameter(&parameters, "token_embedding"),
-              "model.embed_tokens.weight", &report.values_copied);
-    used.push_back("model.embed_tokens.weight");
-  }
+  plain("model.embed_tokens.weight", "token_embedding");
 
   for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
     const std::string source = layer_prefix(layer);
@@ -205,78 +353,67 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     ours << "block." << layer << ".";
     const std::string target = ours.str();
 
-    const std::string names[2][2] = {
-        {source + "input_layernorm.weight", target + "attention_norm.weight"},
-        {source + "post_attention_layernorm.weight",
-         target + "mlp_norm.weight"},
-    };
-    for (int i = 0; i < 2; ++i) {
-      const Tensor value = file.read(names[i][0]);
-      copy_into(value, find_parameter(&parameters, names[i][1]), names[i][0],
+    // Нормировки подслоёв стоят у слоя любого вида и зовутся одинаково.
+    plain(source + "input_layernorm.weight", target + "attention_norm.weight");
+
+    if (shape.layer_kind(layer) == nn::LayerKind::kLinearAttention) {
+      const std::string from = source + "linear_attn.";
+      const std::string to = target + "linear_attention.";
+      for (std::size_t i = 0;
+           i < sizeof(kLinearTransposed) / sizeof(kLinearTransposed[0]); ++i) {
+        transposed(from + kLinearTransposed[i].theirs,
+                   to + kLinearTransposed[i].ours);
+      }
+      for (std::size_t i = 0;
+           i < sizeof(kLinearPlain) / sizeof(kLinearPlain[0]); ++i) {
+        plain(from + kLinearPlain[i].theirs, to + kLinearPlain[i].ours);
+      }
+      // Свёртка по времени: единственное место, где форма не просто
+      // транспонируется.
+      const std::string conv = from + "conv1d.weight";
+      copy_into(conv_to_rows(file.read(conv), conv),
+                find_parameter(&parameters, to + "conv"), conv,
                 &report.values_copied);
-      used.push_back(names[i][0]);
+      used.push_back(conv);
+    } else {
+      const std::string from = source + "self_attn.";
+      const std::string to = target + "attention.";
+      // Запросы и ключи поворачиваются, значения и выходная проекция нет.
+      rotated(from + "q_proj.weight", to + "query.weight", shape.n_heads,
+              query_stride(shape));
+      rotated(from + "k_proj.weight", to + "key.weight", shape.n_kv_heads,
+              head_dim);
+      transposed(from + "v_proj.weight", to + "value.weight");
+      transposed(from + "o_proj.weight", to + "output.weight");
+      if (shape.qk_norm) {
+        // Веса нормировок — векторы длины head_dim, и переставляются они
+        // вместе со строками проекций; разбор стоит у permute_norm_weight.
+        const std::string norms[2][2] = {
+            {from + "q_norm.weight", to + "query_norm"},
+            {from + "k_norm.weight", to + "key_norm"},
+        };
+        for (int i = 0; i < 2; ++i) {
+          copy_into(permute_norm_weight(file.read(norms[i][0]), rotary, true),
+                    find_parameter(&parameters, norms[i][1]), norms[i][0],
+                    &report.values_copied);
+          used.push_back(norms[i][0]);
+        }
+      }
     }
 
-    // Запросы и ключи: перестановка каналов, потом транспонирование.
-    // Порядок важен — перестановка описана в терминах строк исходной
-    // матрицы, то есть выходных каналов.
-    {
-      const Tensor query = file.read(source + "self_attn.q_proj.weight");
-      copy_into(transpose_matrix(
-                    halves_to_pairs(query, shape.n_heads, head_dim, head_dim)),
-                find_parameter(&parameters, target + "attention.query.weight"),
-                source + "self_attn.q_proj.weight", &report.values_copied);
-      used.push_back(source + "self_attn.q_proj.weight");
-    }
-    {
-      const Tensor key = file.read(source + "self_attn.k_proj.weight");
-      copy_into(transpose_matrix(
-                    halves_to_pairs(key, shape.n_kv_heads, head_dim, head_dim)),
-                find_parameter(&parameters, target + "attention.key.weight"),
-                source + "self_attn.k_proj.weight", &report.values_copied);
-      used.push_back(source + "self_attn.k_proj.weight");
-    }
+    plain(source + "post_attention_layernorm.weight",
+          target + "mlp_norm.weight");
 
-    // Значения и выходная проекция не вращаются — только транспонирование.
-    const std::string plain[3][2] = {
-        {source + "self_attn.v_proj.weight", target + "attention.value.weight"},
-        {source + "self_attn.o_proj.weight",
-         target + "attention.output.weight"},
-        {source + "mlp.down_proj.weight", target + "mlp.down.weight"},
-    };
-    const std::string more[2][2] = {
-        {source + "mlp.gate_proj.weight", target + "mlp.gate.weight"},
-        {source + "mlp.up_proj.weight", target + "mlp.up.weight"},
-    };
-    for (int i = 0; i < 3; ++i) {
-      const Tensor value = file.read(plain[i][0]);
-      copy_into(transpose_matrix(value),
-                find_parameter(&parameters, plain[i][1]), plain[i][0],
-                &report.values_copied);
-      used.push_back(plain[i][0]);
-    }
-    for (int i = 0; i < 2; ++i) {
-      const Tensor value = file.read(more[i][0]);
-      copy_into(transpose_matrix(value),
-                find_parameter(&parameters, more[i][1]), more[i][0],
-                &report.values_copied);
-      used.push_back(more[i][0]);
-    }
+    // FFN одинаков у слоя любого вида.
+    transposed(source + "mlp.gate_proj.weight", target + "mlp.gate.weight");
+    transposed(source + "mlp.up_proj.weight", target + "mlp.up.weight");
+    transposed(source + "mlp.down_proj.weight", target + "mlp.down.weight");
   }
 
-  {
-    const Tensor value = file.read("model.norm.weight");
-    copy_into(value, find_parameter(&parameters, "final_norm.weight"),
-              "model.norm.weight", &report.values_copied);
-    used.push_back("model.norm.weight");
-  }
+  plain("model.norm.weight", "final_norm.weight");
 
   if (!config.tie_embeddings) {
-    const Tensor value = file.read("lm_head.weight");
-    copy_into(transpose_matrix(value),
-              find_parameter(&parameters, "lm_head.weight"), "lm_head.weight",
-              &report.values_copied);
-    used.push_back("lm_head.weight");
+    transposed("lm_head.weight", "lm_head.weight");
   }
 
   report.tensors_used = static_cast<int64_t>(used.size());
@@ -297,15 +434,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
-  LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
-                    shape.position == nn::PositionKind::kRope &&
-                    shape.ffn == nn::FfnKind::kSwiGlu && !shape.post_norm &&
-                    !shape.qk_norm,
-                "в раскладке Llama записываются только модели без наших "
-                "дополнительных развилок");
+  check_layout(shape, "запись весов");
 
   std::vector<nn::NamedParameter> parameters = model->parameters();
   const int64_t head_dim = shape.head_dim();
+  const int64_t rotary = rotary_width(shape);
   std::vector<NamedTensor> out;
 
   auto take = [&parameters](const std::string& name) -> Tensor {
@@ -318,10 +451,30 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     return Tensor();
   };
 
-  NamedTensor embedding;
-  embedding.name = "model.embed_tokens.weight";
-  embedding.value = take("token_embedding").contiguous();
-  out.push_back(embedding);
+  // Те же три способа, что при чтении, обращённые.
+  const auto transposed = [&](const std::string& ours,
+                              const std::string& theirs) {
+    NamedTensor item;
+    item.name = theirs;
+    item.value = transpose_matrix(take(ours));
+    out.push_back(item);
+  };
+  const auto plain = [&](const std::string& ours, const std::string& theirs) {
+    NamedTensor item;
+    item.name = theirs;
+    item.value = take(ours).contiguous();
+    out.push_back(item);
+  };
+  const auto rotated = [&](const std::string& ours, const std::string& theirs,
+                           int64_t heads, int64_t stride) {
+    NamedTensor item;
+    item.name = theirs;
+    item.value =
+        pairs_to_halves(transpose_matrix(take(ours)), heads, stride, rotary);
+    out.push_back(item);
+  };
+
+  plain("token_embedding", "model.embed_tokens.weight");
 
   for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
     const std::string destination = layer_prefix(layer);
@@ -329,66 +482,61 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     ours << "block." << layer << ".";
     const std::string source = ours.str();
 
-    NamedTensor input_norm;
-    input_norm.name = destination + "input_layernorm.weight";
-    input_norm.value = take(source + "attention_norm.weight").contiguous();
-    out.push_back(input_norm);
+    plain(source + "attention_norm.weight",
+          destination + "input_layernorm.weight");
 
-    NamedTensor query;
-    query.name = destination + "self_attn.q_proj.weight";
-    query.value = pairs_to_halves(
-        transpose_matrix(take(source + "attention.query.weight")),
-        shape.n_heads, head_dim, head_dim);
-    out.push_back(query);
+    if (shape.layer_kind(layer) == nn::LayerKind::kLinearAttention) {
+      const std::string from = source + "linear_attention.";
+      const std::string to = destination + "linear_attn.";
+      for (std::size_t i = 0;
+           i < sizeof(kLinearTransposed) / sizeof(kLinearTransposed[0]); ++i) {
+        transposed(from + kLinearTransposed[i].ours,
+                   to + kLinearTransposed[i].theirs);
+      }
+      for (std::size_t i = 0;
+           i < sizeof(kLinearPlain) / sizeof(kLinearPlain[0]); ++i) {
+        plain(from + kLinearPlain[i].ours, to + kLinearPlain[i].theirs);
+      }
+      NamedTensor conv;
+      conv.name = to + "conv1d.weight";
+      conv.value = rows_to_conv(take(from + "conv"));
+      out.push_back(conv);
+    } else {
+      const std::string from = source + "attention.";
+      const std::string to = destination + "self_attn.";
+      rotated(from + "query.weight", to + "q_proj.weight", shape.n_heads,
+              query_stride(shape));
+      rotated(from + "key.weight", to + "k_proj.weight", shape.n_kv_heads,
+              head_dim);
+      transposed(from + "value.weight", to + "v_proj.weight");
+      transposed(from + "output.weight", to + "o_proj.weight");
+      if (shape.qk_norm) {
+        const std::string norms[2][2] = {
+            {from + "query_norm", to + "q_norm.weight"},
+            {from + "key_norm", to + "k_norm.weight"},
+        };
+        for (int i = 0; i < 2; ++i) {
+          NamedTensor item;
+          item.name = norms[i][1];
+          item.value = permute_norm_weight(take(norms[i][0]), rotary, false);
+          out.push_back(item);
+        }
+      }
+    }
 
-    NamedTensor key;
-    key.name = destination + "self_attn.k_proj.weight";
-    key.value =
-        pairs_to_halves(transpose_matrix(take(source + "attention.key.weight")),
-                        shape.n_kv_heads, head_dim, head_dim);
-    out.push_back(key);
-
-    NamedTensor value;
-    value.name = destination + "self_attn.v_proj.weight";
-    value.value = transpose_matrix(take(source + "attention.value.weight"));
-    out.push_back(value);
-
-    NamedTensor output;
-    output.name = destination + "self_attn.o_proj.weight";
-    output.value = transpose_matrix(take(source + "attention.output.weight"));
-    out.push_back(output);
-
-    NamedTensor post_norm;
-    post_norm.name = destination + "post_attention_layernorm.weight";
-    post_norm.value = take(source + "mlp_norm.weight").contiguous();
-    out.push_back(post_norm);
-
-    NamedTensor gate;
-    gate.name = destination + "mlp.gate_proj.weight";
-    gate.value = transpose_matrix(take(source + "mlp.gate.weight"));
-    out.push_back(gate);
-
-    NamedTensor up;
-    up.name = destination + "mlp.up_proj.weight";
-    up.value = transpose_matrix(take(source + "mlp.up.weight"));
-    out.push_back(up);
-
-    NamedTensor down;
-    down.name = destination + "mlp.down_proj.weight";
-    down.value = transpose_matrix(take(source + "mlp.down.weight"));
-    out.push_back(down);
+    plain(source + "mlp_norm.weight",
+          destination + "post_attention_layernorm.weight");
+    transposed(source + "mlp.gate.weight",
+               destination + "mlp.gate_proj.weight");
+    transposed(source + "mlp.up.weight", destination + "mlp.up_proj.weight");
+    transposed(source + "mlp.down.weight",
+               destination + "mlp.down_proj.weight");
   }
 
-  NamedTensor final_norm;
-  final_norm.name = "model.norm.weight";
-  final_norm.value = take("final_norm.weight").contiguous();
-  out.push_back(final_norm);
+  plain("final_norm.weight", "model.norm.weight");
 
   if (!shape.tie_embeddings) {
-    NamedTensor head;
-    head.name = "lm_head.weight";
-    head.value = transpose_matrix(take("lm_head.weight"));
-    out.push_back(head);
+    transposed("lm_head.weight", "lm_head.weight");
   }
   return out;
 }
@@ -424,19 +572,66 @@ std::string exact_float(float value) {
 }  // namespace
 
 std::string hf_config_json(const nn::ModelConfig& config) {
+  // Семейство решается теми же развилками, что и при записи весов: имена
+  // тензоров и model_type обязаны описывать одну и ту же модель, иначе
+  // круговая проверка сверяла бы несопоставимое.
+  const Layout layout = check_layout(config, "описание модели");
+  const bool qwen = layout == Layout::kQwen35;
+
   std::ostringstream out;
   out << "{\n";
-  out << "  \"architectures\": [\"LlamaForCausalLM\"],\n";
+  out << "  \"architectures\": [\""
+      << (qwen ? "Qwen3_5ForCausalLM" : "LlamaForCausalLM") << "\"],\n";
   out << "  \"attention_bias\": false,\n";
+  if (qwen) {
+    // Их класс объявляет head_dim отдельным полем, а у нас он выводится
+    // делением. Записывается он затем, чтобы файл выглядел как настоящий;
+    // читается — со сверкой, что делением вышло то же.
+    out << "  \"head_dim\": " << config.head_dim() << ",\n";
+  }
   out << "  \"hidden_act\": \"silu\",\n";
   out << "  \"hidden_size\": " << config.d_model << ",\n";
   out << "  \"intermediate_size\": " << config.ffn_hidden << ",\n";
+  if (qwen) {
+    // Схема слоёв записывается списком по слоям: период — наша запись, и
+    // снаружи её никто не понимает. Правило то же, что у них: полным
+    // оказывается ПОСЛЕДНИЙ слой каждой группы.
+    out << "  \"layer_types\": [";
+    for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+      const bool full = config.layer_kind(layer) == nn::LayerKind::kAttention;
+      out << (layer == 0 ? "" : ", ") << "\""
+          << (full ? "full_attention" : "linear_attention") << "\"";
+    }
+    out << "],\n";
+    out << "  \"linear_conv_kernel_dim\": " << config.linear_conv_kernel
+        << ",\n";
+    out << "  \"linear_key_head_dim\": " << config.linear_k_head_dim() << ",\n";
+    out << "  \"linear_num_key_heads\": " << config.linear_k_heads() << ",\n";
+    out << "  \"linear_num_value_heads\": " << config.linear_v_heads() << ",\n";
+    out << "  \"linear_value_head_dim\": " << config.linear_v_head_dim()
+        << ",\n";
+  }
   out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
-  out << "  \"mlp_bias\": false,\n";
-  out << "  \"model_type\": \"llama\",\n";
+  if (!qwen) {
+    // mlp_bias их класс Qwen3_5TextConfig не объявляет вовсе
+    // (configuration_qwen3_5.py:81-104), а объявлен он как @strict. Чем
+    // @strict отвечает на лишнее поле, я не проверял — их исходник в этой
+    // части не читал, — поэтому поля, которого в их описании нет, здесь
+    // просто не появляется.
+    out << "  \"mlp_bias\": false,\n";
+  }
+  out << "  \"model_type\": \"" << (qwen ? "qwen3_5_text" : "llama") << "\",\n";
   out << "  \"num_attention_heads\": " << config.n_heads << ",\n";
   out << "  \"num_hidden_layers\": " << config.n_layers << ",\n";
   out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";
+  if (config.rope_rotary_dim != 0) {
+    // Доля, а не число координат: так это записано у них. Обратно она
+    // умножается на размерность головы, и exact_float следит за тем, чтобы
+    // напечатанное читалось тем же числом.
+    const float factor = static_cast<float>(config.rope_rotary_dim) /
+                         static_cast<float>(config.head_dim());
+    out << "  \"partial_rotary_factor\": " << exact_float(factor) << ",\n";
+  }
   out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
   out << "  \"rope_theta\": " << exact_float(config.rope_theta) << ",\n";
   out << "  \"tie_word_embeddings\": "
