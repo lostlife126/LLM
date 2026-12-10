@@ -1,6 +1,7 @@
 #include "serialize/hf_config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 
@@ -11,33 +12,35 @@ namespace llm {
 namespace serialize {
 namespace {
 
+// Семейство модели. Развилки задаются именно им, а не полями файла: в
+// config.json нет поля «нормировка с нулевым центром» или «вентиль на выходе
+// внимания» — это свойства семейства, и узнать их можно только по model_type.
+// Отсюда и цена ошибки в этом месте: веса встанут, модель заработает, а
+// считать будет не то.
+enum class Family { kLlama, kQwen35 };
+
 // Поля, которые ничего не меняют в вычислении: сведения о том, чем модель
 // выложена, что с ней делать дальше и как её обучали. Список явный, потому что
-// смысл проверки в обратном — всё, чего здесь нет, обязано быть разобрано или
+// смысл проверки в обратном — всё, чего здесь нет, обязано быть прочитано или
 // остановить загрузку.
+//
+// Поля, которые разбор читает или проверяет, здесь НЕ перечислены: они
+// отмечаются прочитанными по ходу. Разница важна. Семейства читают разное, и
+// поле линейного внимания у модели, объявившей себя Llama, означает, что она
+// не Llama, — попади оно в этот список, оно бы прошло молча.
 const char* const kHarmlessFields[] = {
-    "architectures",
     "attention_dropout",
-    "bos_token_id",
-    "eos_token_id",
     "pad_token_id",
     "unk_token_id",
     "initializer_range",  // только для обучения с нуля
     "pretraining_tp",  // разбиение при обучении, на веса не влияет
     "torch_dtype",  // тип в файле берётся из самого файла
+    "dtype",                 // новое имя того же поля
     "transformers_version",  //
     "use_cache",  // относится к реализации, не к модели
     "_name_or_path",            //
-    "model_type",               // проверяется отдельно
     "max_position_embeddings",  // окно задаём мы, см. заголовок
     "is_llama_config",          // помета SmolLM
-    "rope_interleaved",         // проверяется отдельно
-    "mlp_bias",                 // проверяется отдельно
-    "attention_bias",           // проверяется отдельно
-    "head_dim",                 // проверяется отдельно
-    "tie_word_embeddings",  //
-    "hidden_act",           // проверяется отдельно
-    "rope_scaling",         // проверяется отдельно
 };
 
 bool is_harmless(const std::string& name) {
@@ -52,7 +55,17 @@ bool is_harmless(const std::string& name) {
   return !name.empty() && name[0] == '_';
 }
 
+bool given(const JsonValue& value) {
+  return value.defined() && !value.is_null();
+}
+
+// И truthy, и given получают ручку поля, которого в файле может не быть.
+// Неопределённая ручка — это именно «поля нет», а не ошибка: отсутствующий
+// флаг означает выключенный флаг.
 bool truthy(const JsonValue& value) {
+  if (!given(value)) {
+    return false;
+  }
   if (value.is_bool()) {
     return value.boolean();
   }
@@ -60,6 +73,22 @@ bool truthy(const JsonValue& value) {
     return value.number() != 0.0;
   }
   return false;
+}
+
+// Поля поворота живут в двух местах: в новых конфигурациях внутри
+// rope_parameters, в старых — на верхнем уровне. Их собственный разбор
+// переносит верхние внутрь (standardize_rope_params в
+// transformers/modeling_rope_utils.py:823), то есть читать нужно оба вида, и
+// вложенное главнее.
+JsonValue rope_parameter(const JsonValue& root, const char* name) {
+  const JsonValue nested = root.find("rope_parameters");
+  if (nested.defined() && nested.is_object()) {
+    const JsonValue inner = nested.find(name);
+    if (given(inner)) {
+      return inner;
+    }
+  }
+  return root.find(name);
 }
 
 }  // namespace
@@ -73,103 +102,282 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   HfConfig result;
   nn::ModelConfig& model = result.model;
 
-  // --- то, что мы умеем ---
+  // Прочитанные поля собираются по ходу, а не выписаны списком в конце:
+  // список пришлось бы держать в согласии с чтением вручную, и расхождение
+  // прошло бы молча. Имя попадает сюда и тогда, когда поля в файле нет: это
+  // отметка «этому семейству такое поле известно».
+  std::vector<std::string> consumed;
+  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.find(name);
+  };
+  // Для обязательных полей — field, а не find: отсутствие обязано называть
+  // имя. «Обращение к неопределённому значению» вместо «нет поля
+  // hidden_size» отличается ровно тем, что по второму видно, что делать.
+  const auto require = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.field(name);
+  };
 
+  // --- семейство ---
+
+  const JsonValue type_field = take("model_type");
   const std::string model_type =
-      root.has("model_type") ? root.field("model_type").text() : std::string();
-  LLM_CHECK_MSG(model_type == "llama",
-                origin << ": model_type=\"" << model_type
-                       << "\", а прочитать мы умеем только \"llama\". Другие "
-                          "семейства отличаются не только именами весов: "
-                          "например, у Gemma нормировка умножает на (1 + вес), "
-                          "а у Qwen2 к проекциям внимания добавлены свободные "
-                          "члены");
+      type_field.defined() ? type_field.text() : std::string();
 
-  if (root.has("architectures")) {
-    const JsonValue architectures = root.field("architectures");
-    if (architectures.is_array() && architectures.size() > 0) {
-      result.architecture = architectures.at(0).text();
-    }
+  LLM_CHECK_MSG(
+      model_type != "qwen3_5",
+      origin << ": это описание многомодальной модели. Текстовая часть лежит "
+                "в поле text_config, а рядом с ней зрительная башня, которой "
+                "у нас нет вовсе; веса текстовой части названы с приставкой "
+                "model.language_model. (visual и language_model внутри "
+                "Qwen3_5Model, modeling_qwen3_5.py:1383), и этим импортом их "
+                "не прочитать. Нужен текстовый выпуск модели, у него "
+                "model_type=\"qwen3_5_text\"");
+
+  Family family = Family::kLlama;
+  if (model_type == "llama") {
+    family = Family::kLlama;
+  } else if (model_type == "qwen3_5_text") {
+    family = Family::kQwen35;
+  } else {
+    LLM_CHECK_MSG(false,
+                  origin << ": model_type=\"" << model_type
+                         << "\", а прочитать мы умеем \"llama\" и "
+                            "\"qwen3_5_text\". Другие семейства отличаются не "
+                            "только именами весов: например, у Gemma "
+                            "нормировка умножает на (1 + вес), а у Qwen2 к "
+                            "проекциям внимания добавлены свободные члены");
   }
 
-  model.vocab_size = root.field("vocab_size").integer();
-  model.d_model = root.field("hidden_size").integer();
-  model.n_layers = root.field("num_hidden_layers").integer();
-  model.n_heads = root.field("num_attention_heads").integer();
-  model.n_kv_heads = root.has("num_key_value_heads")
-                         ? root.field("num_key_value_heads").integer()
-                         : model.n_heads;
-  model.ffn_hidden = root.field("intermediate_size").integer();
+  const JsonValue architectures = take("architectures");
+  if (architectures.defined() && architectures.is_array() &&
+      architectures.size() > 0) {
+    result.architecture = architectures.at(0).text();
+  }
 
-  model.norm_eps = static_cast<float>(root.field("rms_norm_eps").number());
-  model.rope_theta = root.has("rope_theta")
-                         ? static_cast<float>(root.field("rope_theta").number())
-                         : 10000.0f;
+  // --- общая форма ---
 
-  result.tie_embeddings = root.has("tie_word_embeddings") &&
-                          truthy(root.field("tie_word_embeddings"));
+  model.vocab_size = require("vocab_size").integer();
+  model.d_model = require("hidden_size").integer();
+  model.n_layers = require("num_hidden_layers").integer();
+  model.n_heads = require("num_attention_heads").integer();
+  const JsonValue kv_heads = take("num_key_value_heads");
+  model.n_kv_heads = given(kv_heads) ? kv_heads.integer() : model.n_heads;
+  model.ffn_hidden = require("intermediate_size").integer();
+  model.norm_eps = static_cast<float>(require("rms_norm_eps").number());
+
+  const JsonValue tied = take("tie_word_embeddings");
+  result.tie_embeddings = truthy(tied);
   model.tie_embeddings = result.tie_embeddings;
 
-  if (root.has("bos_token_id") && root.field("bos_token_id").is_number()) {
-    result.bos_token_id = root.field("bos_token_id").integer();
+  const JsonValue bos = take("bos_token_id");
+  if (bos.defined() && bos.is_number()) {
+    result.bos_token_id = bos.integer();
   }
-  if (root.has("eos_token_id") && root.field("eos_token_id").is_number()) {
-    result.eos_token_id = root.field("eos_token_id").integer();
+  const JsonValue eos = take("eos_token_id");
+  if (eos.defined() && eos.is_number()) {
+    result.eos_token_id = eos.integer();
   }
 
-  // Развилки архитектуры у Llama зафиксированы, и менять их нам не нужно —
-  // но записать стоит явно, чтобы было видно, с чем именно сверяемся.
+  // Развилки, общие у обоих семейств. Записаны явно, чтобы было видно, с чем
+  // именно сверяется импорт весов.
   model.norm = nn::NormKind::kRmsNorm;
   model.position = nn::PositionKind::kRope;
   model.ffn = nn::FfnKind::kSwiGlu;
   model.post_norm = false;
-  model.qk_norm = false;
   model.z_loss_coef = 0.0f;
 
   LLM_CHECK_MSG(max_seq_len > 0, "окно должно быть положительным");
   model.max_seq_len = max_seq_len;
 
+  // --- развилки семейства ---
+
+  // Нормировка запросов и ключей, нулевой центр веса нормировки и вентиль на
+  // выходе внимания — свойства Qwen3.5, которых в файле нет. Все три прочитаны
+  // в их исходнике: Qwen3_5RMSNorm умножает на (1 + weight) при весе от нуля
+  // (modeling_qwen3_5.py:921 и 930), Qwen3_5Attention держит q_norm и k_norm
+  // на размерности головы (848) и умножает выход на sigmoid(gate) ДО o_proj
+  // (894).
+  model.qk_norm = family == Family::kQwen35;
+  model.zero_centered_norm = family == Family::kQwen35;
+  model.attention_output_gate = family == Family::kQwen35;
+
+  if (family == Family::kQwen35) {
+    // Схема слоёв. В файле она списком по слоям, у нас периодом, и перевод
+    // здесь не из удобства: период обязан описывать ровно тот же набор слоёв,
+    // иначе линейные и полные слои поменяются местами, веса встанут на чужие
+    // слои и модель заработает, считая не то.
+    const JsonValue types = take("layer_types");
+    const JsonValue interval = take("full_attention_interval");
+    const std::string kFull = "full_attention";
+    const std::string kLinear = "linear_attention";
+    if (given(types)) {
+      LLM_CHECK_MSG(types.is_array(), origin << ": layer_types не массив");
+      LLM_CHECK_MSG(static_cast<int64_t>(types.size()) == model.n_layers,
+                    origin << ": в layer_types " << types.size()
+                           << " слоёв, а объявлено " << model.n_layers);
+      int64_t linear_count = 0;
+      for (std::size_t i = 0; i < types.size(); ++i) {
+        const std::string kind = types.at(i).text();
+        LLM_CHECK_MSG(kind == kFull || kind == kLinear,
+                      origin << ": слой " << i << " объявлен как \"" << kind
+                             << "\", а такого вида смешивания позиций у нас "
+                                "нет");
+        if (kind == kLinear) {
+          ++linear_count;
+        }
+      }
+      if (linear_count == 0) {
+        model.full_attention_period = 0;
+      } else {
+        // Полным у нас выбирается ПОСЛЕДНИЙ слой группы, поэтому период равен
+        // номеру первого полного слоя плюс один.
+        int64_t period = 0;
+        for (std::size_t i = 0; i < types.size() && period == 0; ++i) {
+          if (types.at(i).text() == kFull) {
+            period = static_cast<int64_t>(i) + 1;
+          }
+        }
+        LLM_CHECK_MSG(period != 0,
+                      origin << ": в layer_types нет ни одного слоя полного "
+                                "внимания, а наша схема period такого не "
+                                "выражает — полным у нас всегда оказывается "
+                                "последний слой группы");
+        for (int64_t layer = 0; layer < model.n_layers; ++layer) {
+          const bool full_here = (layer + 1) % period == 0;
+          const std::string kind =
+              types.at(static_cast<std::size_t>(layer)).text();
+          LLM_CHECK_MSG(full_here == (kind == kFull),
+                        origin << ": layer_types не описывается периодом. При "
+                                  "периоде "
+                               << period << " слой " << layer << " должен был "
+                               << (full_here ? "быть полным" : "быть линейным")
+                               << ", а объявлен как \"" << kind
+                               << "\". Схема вида «последний слой "
+                                  "принудительно полный» одним периодом не "
+                                  "выражается, и подогнать её молча нельзя");
+        }
+        model.full_attention_period = period;
+      }
+    } else if (given(interval)) {
+      model.full_attention_period = interval.integer();
+    } else {
+      // Их значение по умолчанию: __post_init__ берёт
+      // full_attention_interval = 4, если layer_types не задан
+      // (configuration_qwen3_5.py:112). Это не догадка, а то же число.
+      model.full_attention_period = 4;
+    }
+
+    // Размерности линейного внимания. Значения по умолчанию взяты из их же
+    // класса (configuration_qwen3_5.py:100-104): полагаться на них приходится
+    // только для файла, где поля опущены, а веса в таком случае всё равно не
+    // сойдутся по форме — то есть ошибка будет видна.
+    const JsonValue k_heads = take("linear_num_key_heads");
+    const JsonValue v_heads = take("linear_num_value_heads");
+    const JsonValue k_head_dim = take("linear_key_head_dim");
+    const JsonValue v_head_dim = take("linear_value_head_dim");
+    const JsonValue conv_kernel = take("linear_conv_kernel_dim");
+    model.linear_key_heads = given(k_heads) ? k_heads.integer() : 16;
+    model.linear_value_heads = given(v_heads) ? v_heads.integer() : 32;
+    model.linear_key_head_dim = given(k_head_dim) ? k_head_dim.integer() : 128;
+    model.linear_value_head_dim =
+        given(v_head_dim) ? v_head_dim.integer() : 128;
+    model.linear_conv_kernel = given(conv_kernel) ? conv_kernel.integer() : 4;
+  }
+
+  // --- поворот ---
+
+  const JsonValue parameters = take("rope_parameters");
+  consumed.push_back("rope_theta");
+  consumed.push_back("partial_rotary_factor");
+  if (given(parameters)) {
+    LLM_CHECK_MSG(parameters.is_object(),
+                  origin << ": rope_parameters не объект");
+    // Внутри rope_parameters порядок тот же, что снаружи: всё, чего мы не
+    // разбираем, останавливает загрузку. Растяжение позиций живёт именно
+    // здесь, и пропустить его молча значило бы получить модель, которая на
+    // длинном входе ведёт себя не так, как задумана.
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const std::string name = parameters.key_at(i);
+      LLM_CHECK_MSG(name == "rope_theta" || name == "rope_type" ||
+                        name == "partial_rotary_factor",
+                    origin << ": в rope_parameters поле \"" << name
+                           << "\", которого мы не разбираем. Если это "
+                              "растяжение позиций, то без него модель на "
+                              "длинных входах поведёт себя не так, как "
+                              "задумано");
+    }
+    const JsonValue rope_type = parameters.find("rope_type");
+    if (given(rope_type)) {
+      LLM_CHECK_MSG(rope_type.text() == "default",
+                    origin << ": rope_type=\"" << rope_type.text()
+                           << "\", а у нас только обычный поворот");
+    }
+  }
+
+  const JsonValue theta = rope_parameter(root, "rope_theta");
+  model.rope_theta =
+      given(theta) ? static_cast<float>(theta.number()) : 10000.0f;
+
+  // Частичный поворот: позицию несёт лишь часть координат головы. Знаменатель
+  // лестницы частот у нас — число ПОВОРАЧИВАЕМЫХ координат, а не размерность
+  // головы (ops/rope.cpp), и это то место, где ошибка даёт работающую модель
+  // с неправильными ответами.
+  const JsonValue partial = rope_parameter(root, "partial_rotary_factor");
+  // Их значение по умолчанию для Qwen3.5 — четверть
+  // (configuration_qwen3_5.py:110, setdefault в __post_init__).
+  double factor = family == Family::kQwen35 ? 0.25 : 1.0;
+  if (given(partial)) {
+    factor = partial.number();
+  }
+  LLM_CHECK_MSG(
+      factor > 0.0 && factor <= 1.0,
+      origin << ": partial_rotary_factor=" << factor << " вне (0, 1]");
+
   // --- то, чего мы не умеем: отказ с указанием поля ---
 
-  const std::string activation = root.has("hidden_act")
-                                     ? root.field("hidden_act").text()
-                                     : std::string("silu");
+  const JsonValue activation_field = take("hidden_act");
+  const std::string activation =
+      given(activation_field) ? activation_field.text() : std::string("silu");
   LLM_CHECK_MSG(
       activation == "silu" || activation == "swish",
       origin << ": hidden_act=\"" << activation << "\", а у нас SwiGLU с silu");
 
+  const JsonValue attention_bias = take("attention_bias");
+  LLM_CHECK_MSG(!truthy(attention_bias),
+                origin << ": attention_bias=true. Свободные члены у проекций "
+                          "внимания у нас не предусмотрены, и без них веса "
+                          "останутся правильными, а ответы — нет");
+  const JsonValue mlp_bias = take("mlp_bias");
   LLM_CHECK_MSG(
-      !root.has("attention_bias") || !truthy(root.field("attention_bias")),
-      origin << ": attention_bias=true. Свободные члены у проекций "
-                "внимания у нас не предусмотрены, и без них веса "
-                "останутся правильными, а ответы — нет");
-  LLM_CHECK_MSG(
-      !root.has("mlp_bias") || !truthy(root.field("mlp_bias")),
+      !truthy(mlp_bias),
       origin << ": mlp_bias=true, а у нас линейные слои без свободных членов");
 
-  LLM_CHECK_MSG(
-      !root.has("rope_scaling") || root.field("rope_scaling").is_null(),
-      origin << ": задано rope_scaling. Это растяжение позиций ради "
-                "длинного контекста, и без него модель на длинных "
-                "входах поведёт себя не так, как задумано");
+  const JsonValue scaling = take("rope_scaling");
+  LLM_CHECK_MSG(!given(scaling),
+                origin << ": задано rope_scaling. Это растяжение позиций ради "
+                          "длинного контекста, и без него модель на длинных "
+                          "входах поведёт себя не так, как задумано");
 
   // rope_interleaved — то самое различие в раскладке каналов, из-за которого
   // веса запросов и ключей приходится переставлять. Llama в transformers
   // считает половинками; если модель объявляет чередование, перестановка не
   // нужна, и наш импорт дал бы неверный результат.
-  LLM_CHECK_MSG(
-      !root.has("rope_interleaved") || !truthy(root.field("rope_interleaved")),
-      origin << ": rope_interleaved=true — такая модель хранит "
-                "каналы головы уже в нашем порядке, и перестановка "
-                "при импорте её испортит");
+  const JsonValue interleaved = take("rope_interleaved");
+  LLM_CHECK_MSG(!truthy(interleaved),
+                origin << ": rope_interleaved=true — такая модель хранит "
+                          "каналы головы уже в нашем порядке, и перестановка "
+                          "при импорте её испортит");
 
   // У нас размерность головы выводится делением, представить иную нельзя.
   LLM_CHECK_MSG(model.n_heads > 0 && model.d_model % model.n_heads == 0,
                 origin << ": hidden_size " << model.d_model
                        << " не делится на num_attention_heads "
                        << model.n_heads);
-  if (root.has("head_dim") && root.field("head_dim").is_number()) {
-    const int64_t declared = root.field("head_dim").integer();
+  const JsonValue head_dim = take("head_dim");
+  if (head_dim.defined() && head_dim.is_number()) {
+    const int64_t declared = head_dim.integer();
     LLM_CHECK_MSG(declared == model.head_dim(),
                   origin << ": head_dim=" << declared
                          << ", а у нас он выводится делением и равен "
@@ -183,14 +391,27 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 origin << ": размерность головы " << model.head_dim()
                        << " нечётна, RoPE так не работает");
 
+  // Доля считается от размерности головы, поэтому проверяется после неё.
+  const double rotated = factor * static_cast<double>(model.head_dim());
+  const int64_t rotary = static_cast<int64_t>(rotated + 0.5);
+  LLM_CHECK_MSG(std::fabs(rotated - static_cast<double>(rotary)) < 1e-6,
+                origin << ": partial_rotary_factor=" << factor
+                       << " при размерности головы " << model.head_dim()
+                       << " не даёт целого числа поворачиваемых координат ("
+                       << rotated << ")");
+  LLM_CHECK_MSG(rotary % 2 == 0, origin << ": поворачиваемых координат "
+                                        << rotary
+                                        << " нечётно, а поворот идёт парами");
+  // Полный поворот записывается нулём, а не числом координат: у поля одно
+  // сигнальное значение для «всей головы», и два написания одного и того же
+  // расходились бы молча — например, при сравнении конфигураций.
+  model.rope_rotary_dim = rotary == model.head_dim() ? 0 : rotary;
+
   // --- всё остальное ---
 
   for (std::size_t i = 0; i < root.size(); ++i) {
     const std::string name = root.key_at(i);
-    if (name == "vocab_size" || name == "hidden_size" ||
-        name == "num_hidden_layers" || name == "num_attention_heads" ||
-        name == "num_key_value_heads" || name == "intermediate_size" ||
-        name == "rms_norm_eps" || name == "rope_theta") {
+    if (std::find(consumed.begin(), consumed.end(), name) != consumed.end()) {
       continue;
     }
     if (is_harmless(name)) {

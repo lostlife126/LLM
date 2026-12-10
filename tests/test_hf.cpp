@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -595,4 +596,316 @@ LLM_TEST(Hf, ImportRefusesModelsWithOurOwnBranches) {
       llm::serialize::import_hf_weights(file, read, &restored);
   LLM_CHECK(report.unused.empty());
   std::remove(path.c_str());
+}
+
+namespace {
+
+// Список видов слоёв в их записи. Собирается здесь, а не выписывается
+// строкой: у Qwen3.5 слоёв тридцать два, и выписанный список читать нельзя.
+//
+// Правило взято из их __post_init__ (configuration_qwen3_5.py:113):
+// "linear_attention" if bool((i + 1) % interval) else "full_attention" — то
+// есть полным оказывается последний слой каждой группы.
+std::string layer_types_json(int64_t layers, int64_t interval) {
+  std::string out = "[";
+  for (int64_t i = 0; i < layers; ++i) {
+    const bool full = (i + 1) % interval == 0;
+    out += i == 0 ? "" : ",";
+    out += full ? "\"full_attention\"" : "\"linear_attention\"";
+  }
+  return out + "]";
+}
+
+// Конфигурация Qwen3.5 по их же значениям по умолчанию
+// (configuration_qwen3_5.py:81-104). Числа настоящие: на них видно, что
+// размерности линейного внимания со размерностями обычного никак не связаны.
+std::string qwen_config_with_types(const std::string& types, int64_t layers,
+                                   const std::string& extra) {
+  std::string out = std::string("{") +
+                    "\"architectures\":[\"Qwen3_5ForCausalLM\"],"
+                    "\"model_type\":\"qwen3_5_text\","
+                    "\"vocab_size\":248320,"
+                    "\"hidden_size\":4096,"
+                    "\"intermediate_size\":12288,"
+                    "\"num_attention_heads\":16,"
+                    "\"num_key_value_heads\":4,"
+                    "\"head_dim\":256,"
+                    "\"hidden_act\":\"silu\","
+                    "\"rms_norm_eps\":1e-06,"
+                    "\"attention_bias\":false,"
+                    "\"tie_word_embeddings\":false,"
+                    "\"linear_conv_kernel_dim\":4,"
+                    "\"linear_key_head_dim\":128,"
+                    "\"linear_value_head_dim\":128,"
+                    "\"linear_num_key_heads\":16,"
+                    "\"linear_num_value_heads\":32,"
+                    "\"rope_parameters\":{\"rope_type\":\"default\","
+                    "\"rope_theta\":10000000.0,"
+                    "\"partial_rotary_factor\":0.25},";
+  std::ostringstream tail;
+  tail << "\"num_hidden_layers\":" << layers << ","
+       << "\"layer_types\":" << types;
+  return out + tail.str() + extra + "}";
+}
+
+// Тот же файл с периодической схемой слоёв. Отдельно от предыдущего, потому
+// что подставить второй layer_types нельзя: ключ в объекте окажется дважды, и
+// разбор возьмёт первый — первая версия этого теста так и прошла молча.
+std::string qwen_config(const std::string& extra, int64_t layers = 32,
+                        int64_t interval = 4) {
+  return qwen_config_with_types(layer_types_json(layers, interval), layers,
+                                extra);
+}
+
+}  // namespace
+
+LLM_TEST(Hf, ReadsQwen35Config) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(qwen_config(""), "Qwen3.5", 4096);
+
+  LLM_CHECK_EQ(config.model.vocab_size, static_cast<int64_t>(248320));
+  LLM_CHECK_EQ(config.model.d_model, static_cast<int64_t>(4096));
+  LLM_CHECK_EQ(config.model.n_layers, static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.model.n_heads, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.model.n_kv_heads, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.model.head_dim(), static_cast<int64_t>(256));
+  LLM_CHECK(!config.tie_embeddings);
+  LLM_EXPECT_NEAR(config.model.rope_theta, 10000000.0, 1.0);
+
+  // Развилки, которых в файле нет вовсе: они следуют из семейства.
+  LLM_CHECK(config.model.qk_norm);
+  LLM_CHECK(config.model.zero_centered_norm);
+  LLM_CHECK(config.model.attention_output_gate);
+
+  // Частичный поворот: четверть от 256 — это 64 координаты.
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(64));
+
+  // Схема слоёв: период четыре.
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(4));
+
+  // Размерности линейного внимания свои и к обычным не сводятся: голов
+  // значений вдвое больше голов ключей, а размерность головы вдвое меньше,
+  // чем у полного внимания.
+  LLM_CHECK_EQ(config.model.linear_k_heads(), static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.model.linear_v_heads(), static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.model.linear_k_head_dim(), static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.model.linear_v_head_dim(), static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.model.linear_conv_kernel, static_cast<int64_t>(4));
+
+  // Прочитанная конфигурация обязана быть пригодной: проверка формы — это
+  // ровно то, что отличает «разобрали поля» от «получили модель».
+  config.model.validate();
+}
+
+LLM_TEST(Hf, Qwen35LayerSchemeAgreesWithTheirListLayerByLayer) {
+  // Главная проверка схемы. Их запись — список по слоям, наша — период, и
+  // перевод обязан совпадать на КАЖДОМ слое. Ошибка здесь не падает: линейные
+  // и полные слои поменяются местами, веса встанут на чужие слои, и модель
+  // заработает, считая не то.
+  //
+  // Периоды берутся разные, в том числе такие, где последняя группа неполная.
+  const int64_t schemes[][2] = {{32, 4}, {12, 3}, {10, 2}, {7, 3}, {9, 4}};
+  for (std::size_t s = 0; s < sizeof(schemes) / sizeof(schemes[0]); ++s) {
+    const int64_t layers = schemes[s][0];
+    const int64_t interval = schemes[s][1];
+    std::ostringstream where;
+    where << "слоёв " << layers << ", период " << interval;
+    const HfConfig config = llm::serialize::parse_hf_config(
+        qwen_config("", layers, interval), where.str(), 1024);
+    LLM_CHECK_EQ(config.model.full_attention_period, interval);
+
+    int64_t linear_seen = 0;
+    for (int64_t layer = 0; layer < layers; ++layer) {
+      const bool full_theirs = (layer + 1) % interval == 0;
+      const bool full_ours =
+          config.model.layer_kind(layer) == llm::nn::LayerKind::kAttention;
+      LLM_CHECK_MSG(full_theirs == full_ours,
+                    where.str() << ": слой " << layer << " у них "
+                                << (full_theirs ? "полный" : "линейный")
+                                << ", а у нас наоборот");
+      if (!full_ours) {
+        ++linear_seen;
+      }
+    }
+    // Сторож непустоты: схема без линейных слоёв сверяла бы только полные.
+    LLM_CHECK_MSG(linear_seen > 0, where.str() << ": линейных слоёв не вышло");
+  }
+}
+
+LLM_TEST(Hf, Qwen35RefusesLayerSchemeThatIsNotAPeriod) {
+  // Схема «последний слой принудительно полный» (так у Gemma 4) одним
+  // периодом не выражается. Подогнать её молча нельзя: период описал бы
+  // другой набор слоёв.
+  const auto with_types = [](const std::string& types, int64_t layers) {
+    return qwen_config_with_types(types, layers, "");
+  };
+
+  // Этот список периоду РОВНО соответствует — он и должен читаться. Это же
+  // сторож непустоты: без него все отказы ниже могли бы срабатывать по любой
+  // причине, в том числе по ошибке в самом помощнике.
+  const std::string periodic =
+      "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+      "\"full_attention\",\"linear_attention\",\"linear_attention\","
+      "\"linear_attention\",\"full_attention\"]";
+  llm::serialize::parse_hf_config(with_types(periodic, 8), "п", 512);
+
+  // А этот нет: полный слой стоит ещё и предпоследним.
+  const std::string forced =
+      "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+      "\"full_attention\",\"linear_attention\",\"linear_attention\","
+      "\"full_attention\",\"full_attention\"]";
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_types(forced, 8), "п", 512));
+
+  // Длина списка обязана совпадать с числом слоёв.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      with_types("[\"linear_attention\",\"full_attention\"]", 8), "п", 512));
+
+  // Незнакомый вид слоя: у нас их всего два.
+  const std::string alien =
+      "[\"linear_attention\",\"linear_attention\",\"sliding_attention\","
+      "\"full_attention\"]";
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_types(alien, 4), "п", 512));
+
+  // Все слои полные — это «линейных нет», то есть период ноль.
+  const HfConfig all_full = llm::serialize::parse_hf_config(
+      with_types("[\"full_attention\",\"full_attention\"]", 2), "п", 512);
+  LLM_CHECK_EQ(all_full.model.full_attention_period, static_cast<int64_t>(0));
+
+  // Все слои линейные наша схема не выражает: полным у нас всегда оказывается
+  // последний слой группы.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      with_types("[\"linear_attention\",\"linear_attention\"]", 2), "п", 512));
+}
+
+LLM_TEST(Hf, RefusesMultimodalQwen) {
+  // Многомодальный выпуск: текстовая часть лежит в text_config, веса названы
+  // с приставкой model.language_model., и рядом зрительная башня, которой у
+  // нас нет. Прочитать такое молча значило бы выдать за модель её половину.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      "{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":"
+      "\"qwen3_5_text\"},\"vision_config\":{}}",
+      "п", 512));
+}
+
+LLM_TEST(Hf, RopeParametersAreReadWhereverTheyLie) {
+  // Их разбор переносит верхние rope_theta и partial_rotary_factor внутрь
+  // rope_parameters (modeling_rope_utils.py:823), поэтому в файлах
+  // встречаются оба вида записи, и читаться должны оба одинаково.
+  const std::string nested =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":8,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+      "\"rms_norm_eps\":1e-5,\"rope_parameters\":{\"rope_theta\":500000.0}}";
+  const std::string flat =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":8,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0}";
+  const HfConfig from_nested =
+      llm::serialize::parse_hf_config(nested, "вложенный", 64);
+  const HfConfig from_flat =
+      llm::serialize::parse_hf_config(flat, "плоский", 64);
+  LLM_CHECK(from_nested.model.rope_theta == from_flat.model.rope_theta);
+  // Сторож непустоты: сверка значений по умолчанию друг с другом прошла бы
+  // при любой поломке чтения.
+  LLM_EXPECT_NEAR(from_nested.model.rope_theta, 500000.0, 1.0);
+
+  // Внутри rope_parameters порядок тот же, что снаружи: незнакомое поле
+  // останавливает загрузку. Растяжение позиций живёт именно здесь.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":8,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+      "\"rms_norm_eps\":1e-5,\"rope_parameters\":{\"rope_theta\":1e4,"
+      "\"factor\":8.0}}",
+      "п", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":8,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+      "\"rms_norm_eps\":1e-5,\"rope_parameters\":{\"rope_type\":\"yarn\"}}",
+      "п", 64));
+}
+
+LLM_TEST(Hf, PartialRotaryFactorMustGiveAnEvenWholeCount) {
+  const auto with_factor = [](const char* factor) {
+    return std::string(
+               "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":"
+               "32,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+               "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+               "\"rms_norm_eps\":1e-5,\"partial_rotary_factor\":") +
+           factor + "}";
+  };
+  // Размерность головы 16. Четверть — это 4 координаты.
+  const HfConfig quarter =
+      llm::serialize::parse_hf_config(with_factor("0.25"), "п", 64);
+  LLM_CHECK_EQ(quarter.model.rope_rotary_dim, static_cast<int64_t>(4));
+
+  // Полный поворот записывается нулём, а не числом координат: у поля одно
+  // сигнальное значение для «всей головы».
+  const HfConfig whole =
+      llm::serialize::parse_hf_config(with_factor("1.0"), "п", 64);
+  LLM_CHECK_EQ(whole.model.rope_rotary_dim, static_cast<int64_t>(0));
+
+  // Нечётное число координат: поворот идёт парами, и половина при делении
+  // округлилась бы вниз.
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_factor("0.1875"), "п", 64));
+  // Нецелое число координат.
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_factor("0.3"), "п", 64));
+  // Вне (0, 1].
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_factor("0.0"), "п", 64));
+  LLM_EXPECT_THROWS(
+      llm::serialize::parse_hf_config(with_factor("1.5"), "п", 64));
+}
+
+LLM_TEST(Hf, LlamaConfigRefusesFieldsOfAnotherFamily) {
+  // Поля линейного внимания у модели, объявившей себя Llama, означают, что
+  // она не Llama. Отметка «поле прочитано» ставится по ходу и зависит от
+  // семейства — ровно затем, чтобы такое не прошло молча.
+  const std::string alien =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":8,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":16,"
+      "\"rms_norm_eps\":1e-5,\"linear_num_key_heads\":4}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(alien, "п", 64));
+
+  // И наоборот: у Qwen3.5 эти поля читаются, то есть дело именно в семействе,
+  // а не в самом имени поля.
+  llm::serialize::parse_hf_config(qwen_config("", 8, 4), "п", 512);
+}
+
+LLM_TEST(Hf, Qwen35DefaultsComeFromTheirClass) {
+  // Файл, где опущено всё, что у них имеет значение по умолчанию. Такие поля
+  // приходится подставлять, и подставляются ИХ числа, прочитанные в их
+  // исходнике, а не придуманные: период четыре и доля поворота четверть из
+  // __post_init__ (configuration_qwen3_5.py:110 и 113), размерности линейного
+  // внимания из объявления класса (100-104).
+  //
+  // Проверка нужна именно потому, что эти значения нигде больше не всплывают:
+  // в файле их нет, и ошибка в них прошла бы молча.
+  const HfConfig config = llm::serialize::parse_hf_config(
+      "{\"model_type\":\"qwen3_5_text\",\"vocab_size\":1024,"
+      "\"hidden_size\":512,\"num_hidden_layers\":8,"
+      "\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+      "\"intermediate_size\":1024,\"rms_norm_eps\":1e-6}",
+      "без значений по умолчанию", 512);
+
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(4));
+  // Размерность головы 128, четверть от неё — 32.
+  LLM_CHECK_EQ(config.model.head_dim(), static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.model.linear_k_heads(), static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.model.linear_v_heads(), static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.model.linear_k_head_dim(), static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.model.linear_v_head_dim(), static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.model.linear_conv_kernel, static_cast<int64_t>(4));
+  // Основание поворота: у Llama и Qwen3.5 одно и то же значение по умолчанию.
+  LLM_EXPECT_NEAR(config.model.rope_theta, 10000.0, 1e-3);
+  // Эмбеддинги у Qwen3.5 по умолчанию НЕ связаны.
+  LLM_CHECK(!config.tie_embeddings);
 }
