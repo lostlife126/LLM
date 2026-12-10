@@ -262,7 +262,10 @@ class Mlp {
 class Block {
  public:
   Block() {}
-  Block(const ModelConfig& config, Rng* rng);
+  // kind — чем слой смешивает позиции. Передаётся отдельно от конфигурации,
+  // потому что это свойство СЛОЯ, а не модели: в гибридном стеке слои разные,
+  // а конфигурация одна.
+  Block(const ModelConfig& config, LayerKind kind, Rng* rng);
 
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
@@ -278,6 +281,7 @@ class Block {
 
  private:
   ModelConfig config_;
+  LayerKind kind_ = LayerKind::kAttention;
   Norm attention_norm_;
   Norm mlp_norm_;
   Attention attention_;

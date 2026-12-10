@@ -387,6 +387,83 @@ llm::Tensor* find_weight(std::vector<llm::nn::NamedParameter>* parameters,
   return nullptr;
 }
 
+LLM_TEST(Variants, FullAttentionPeriodPicksLastLayerOfEachGroup) {
+  // Полным выбирается ПОСЛЕДНИЙ слой группы: (layer + 1) % period == 0.
+  //
+  // Это и есть содержательная часть разнородного стека, которую можно
+  // проверить до появления самого линейного внимания. Развилка решается
+  // арифметикой, а ошибка в ней — выбор первого слоя группы вместо последнего
+  // — поставила бы веса чужих слоёв на свои места: модель собралась бы и
+  // заработала.
+  ModelConfig config = base_config();
+  config.n_layers = 8;
+  config.full_attention_period = 4;
+
+  // Ожидаемое выписано руками: линейные везде, кроме слоёв 3 и 7.
+  const bool full[8] = {false, false, false, true, false, false, false, true};
+  for (int64_t layer = 0; layer < 8; ++layer) {
+    const bool is_full =
+        config.layer_kind(layer) == llm::nn::LayerKind::kAttention;
+    LLM_CHECK_MSG(is_full == full[layer],
+                  "слой " << layer << ": ожидалось "
+                          << (full[layer] ? "полное" : "линейное")
+                          << " внимание");
+  }
+
+  // Ноль означает, что все слои обычные, — поведение по умолчанию.
+  ModelConfig uniform = base_config();
+  uniform.n_layers = 8;
+  for (int64_t layer = 0; layer < 8; ++layer) {
+    LLM_CHECK(uniform.layer_kind(layer) == llm::nn::LayerKind::kAttention);
+  }
+}
+
+LLM_TEST(Variants, FullAttentionPeriodRefusesImpossibleSchemes) {
+  // Единица означала бы то же, что ноль: (layer + 1) % 1 == 0 верно всегда.
+  // Два написания одного и того же расходятся молча — например, в сравнении
+  // конфигураций.
+  {
+    ModelConfig config = base_config();
+    config.full_attention_period = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    ModelConfig config = base_config();
+    config.full_attention_period = -2;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Период больше числа слоёв не оставил бы ни одного слоя обычного
+    // внимания.
+    ModelConfig config = base_config();
+    config.n_layers = 2;
+    config.full_attention_period = 4;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // И пока линейного внимания нет, любая схема отвергается целиком. Это
+    // лучше, чем собрать модель, где слои молча остались обычными, а описание
+    // утверждает обратное. Проверка снимается вместе с реализацией.
+    ModelConfig config = base_config();
+    config.n_layers = 4;
+    config.full_attention_period = 2;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+}
+
+LLM_TEST(Variants, FullAttentionPeriodIsPartOfConfigIdentity) {
+  // Период меняет устройство стека целиком, поэтому выпадение его из сравнения
+  // конфигураций означало бы, что load_checkpoint принимает снимок с другой
+  // архитектурой. Здесь, в отличие от признаков-bool, сторож sizeof сработал:
+  // поле целое, и размер структуры изменился.
+  ModelConfig uniform = base_config();
+  uniform.n_layers = 4;
+  ModelConfig hybrid = uniform;
+  hybrid.full_attention_period = 2;
+  LLM_CHECK(!(uniform == hybrid));
+  LLM_CHECK(uniform != hybrid);
+}
+
 LLM_TEST(Variants, AttentionGateCountsExtraQueryHalf) {
   // Вентиль удваивает проекцию запросов и больше ничего к числу параметров не
   // добавляет: ровно d_model * n_heads * head_dim на слой.

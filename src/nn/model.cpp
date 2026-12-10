@@ -516,12 +516,20 @@ void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   down_.collect(prefix + ".down", out, prepared);
 }
 
-Block::Block(const ModelConfig& config, Rng* rng)
+Block::Block(const ModelConfig& config, LayerKind kind, Rng* rng)
     : config_(config),
+      kind_(kind),
       attention_norm_(config, rng),
       mlp_norm_(config, rng),
       attention_(config, rng),
-      mlp_(config, rng) {}
+      mlp_(config, rng) {
+  // Здесь встанет развилка по виду слоя, когда линейное внимание появится.
+  // Пока вид один, и отказ стоит на месте будущей развилки, а не вместо неё:
+  // слой, собранный с неизвестным видом, был бы обычным вниманием и ничем бы
+  // этого не выдал.
+  LLM_CHECK_MSG(kind_ == LayerKind::kAttention,
+                "линейное внимание пока не реализовано");
+}
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats) const {
@@ -609,7 +617,7 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
   }
 
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-    blocks_.push_back(Block(config, &rng));
+    blocks_.push_back(Block(config, config.layer_kind(layer), &rng));
   }
 
   final_norm_ = Norm(config, &rng);

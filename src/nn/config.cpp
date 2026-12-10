@@ -50,6 +50,33 @@ void ModelConfig::validate() const {
                                        << rope_theta
                                        << " должно быть положительным");
 
+  // Период полного внимания.
+  //
+  // Единица отвергается не из придирчивости: (layer + 1) % 1 == 0 верно всегда,
+  // то есть единица означала бы то же, что ноль. Два написания одного и того же
+  // расходятся молча — например, в сравнении конфигураций.
+  LLM_CHECK_MSG(full_attention_period != 1,
+                "период полного внимания 1 означает то же, что 0 — все слои "
+                "обычные; оставьте 0, чтобы это было написано однозначно");
+  LLM_CHECK_MSG(full_attention_period >= 0, "период полного внимания "
+                                                << full_attention_period
+                                                << " отрицателен");
+  if (full_attention_period != 0) {
+    LLM_CHECK_MSG(full_attention_period <= n_layers,
+                  "период полного внимания "
+                      << full_attention_period << " больше числа слоёв "
+                      << n_layers
+                      << ": ни одного слоя обычного внимания не "
+                         "осталось бы");
+    // Линейного внимания ещё нет. Отказ стоит здесь, а не в слое: лучше
+    // отвергнуть описание целиком, чем собрать модель, где часть слоёв молча
+    // оказалась обычным вниманием. Снимается это вместе с реализацией.
+    LLM_CHECK_MSG(false,
+                  "период полного внимания задан, но линейное внимание пока "
+                  "не реализовано — слои остались бы обычными, а описание "
+                  "утверждало бы обратное");
+  }
+
   // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
   // и так, и признак там не делал бы ничего — то есть молча ничего.
   LLM_CHECK_MSG(!zero_centered_norm || norm == NormKind::kRmsNorm,
@@ -167,6 +194,9 @@ std::string ModelConfig::to_string() const {
   if (attention_output_gate) {
     oss << " attn_gate";
   }
+  if (full_attention_period != 0) {
+    oss << " full_every=" << full_attention_period;
+  }
   if (qk_norm) {
     oss << " qk_norm";
   }
@@ -246,7 +276,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.post_norm == rhs.post_norm && lhs.qk_norm == rhs.qk_norm &&
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
-         lhs.attention_output_gate == rhs.attention_output_gate;
+         lhs.attention_output_gate == rhs.attention_output_gate &&
+         lhs.full_attention_period == rhs.full_attention_period;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {
