@@ -5,6 +5,7 @@
 // обычного линейного внимания, и ошибка, превращающая одно в другое, видна
 // только ей.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -254,4 +255,131 @@ LLM_TEST(DeltaRule, GradFlowsThroughLongerSequence) {
                random_tensor(llm::Shape({1, 1, 8, 2}), 9044, -1.0f, 1.0f),
                random_tensor(llm::Shape({1, 1, 8}), 9045, 0.3f, 0.8f),
                random_tensor(llm::Shape({1, 1, 8}), 9046, 0.3f, 0.8f)}));
+}
+
+// Градиенты при заданном размере куска. Шесть тензоров сразу, потому что
+// сверять их нужно все: кусками восстанавливаются состояния, а через
+// состояния идут все шесть.
+namespace {
+
+struct Grads {
+  llm::Tensor query;
+  llm::Tensor key;
+  llm::Tensor value;
+  llm::Tensor decay;
+  llm::Tensor beta;
+  llm::Tensor state;
+};
+
+Grads backward_with_chunk(const llm::Tensor& grad_output,
+                          const llm::Tensor& query, const llm::Tensor& key,
+                          const llm::Tensor& value, const llm::Tensor& decay,
+                          const llm::Tensor& beta, const llm::Tensor& state,
+                          int64_t chunk) {
+  Grads g;
+  llm::ops::gated_delta_rule_backward(grad_output, query, key, value, decay,
+                                      beta, state, &g.query, &g.key, &g.value,
+                                      &g.decay, &g.beta, &g.state, chunk);
+  return g;
+}
+
+void expect_same_bits(const llm::Tensor& got, const llm::Tensor& want,
+                      const char* what, int64_t chunk) {
+  LLM_CHECK_MSG(got.shape() == want.shape(),
+                what << " при куске " << chunk << ": форма " << got.shape()
+                     << " вместо " << want.shape());
+  for (int64_t i = 0; i < want.numel(); ++i) {
+    LLM_CHECK_MSG(got.data()[i] == want.data()[i],
+                  what << " при куске " << chunk << ": элемент " << i << " дал "
+                       << got.data()[i] << " вместо " << want.data()[i]);
+  }
+}
+
+}  // namespace
+
+LLM_TEST(DeltaRule, ChunkSizeDoesNotChangeGradientsBitForBit) {
+  // Обратный проход хранит не все состояния, а каждое chunk-е, и внутри куска
+  // разворачивает их заново тем же шагом прямого прохода. Значит от chunk не
+  // должно зависеть ничего — и проверяется это побитово, а не с допуском.
+  //
+  // Требование строгое по той же причине, что и у деления работы по потокам:
+  // с допуском проверялось бы только отсутствие грубой ошибки, а нужно
+  // большее. Если размер куска будет менять последний бит, то повторяемость
+  // обучения начнёт зависеть от того, какой кусок выбран внутри, — а он
+  // выбирается по длине последовательности и может меняться молча.
+  //
+  // Длина 11 взята непростой: при кусках 2, 3 и 4 последний кусок выходит
+  // короче остальных, и ошибка в его границах видна только так.
+  const int64_t batch = 2;
+  const int64_t heads = 2;
+  const int64_t seq = 11;
+  const int64_t k_dim = 3;
+  const int64_t v_dim = 4;
+  const llm::Shape qk({batch, heads, seq, k_dim});
+  const llm::Shape vs({batch, heads, seq, v_dim});
+  const llm::Shape scalars({batch, heads, seq});
+
+  const llm::Tensor query = random_tensor(qk, 9101, -1.0f, 1.0f);
+  const llm::Tensor key = random_tensor(qk, 9102, -1.0f, 1.0f);
+  const llm::Tensor value = random_tensor(vs, 9103, -1.0f, 1.0f);
+  const llm::Tensor decay = random_tensor(scalars, 9104, 0.3f, 0.9f);
+  const llm::Tensor beta = random_tensor(scalars, 9105, 0.2f, 0.9f);
+  // Начальное состояние ненулевое: иначе первый кусок начинался бы с нулей, и
+  // ошибка в чтении опорного состояния на нём не проявилась бы.
+  const llm::Tensor state = random_tensor(
+      llm::Shape({batch, heads, k_dim, v_dim}), 9106, -1.0f, 1.0f);
+  const llm::Tensor grad_output = random_tensor(vs, 9107, -1.0f, 1.0f);
+
+  // Опорный ответ — кусок во всю длину, то есть все состояния в памяти.
+  const Grads want = backward_with_chunk(grad_output, query, key, value, decay,
+                                         beta, state, seq);
+
+  // Сторож непустоты: сверка нулей с нулями прошла бы при любой поломке.
+  // Проверяются все шесть, потому что сверяются тоже все шесть.
+  const llm::Tensor* const parts[] = {&want.query, &want.key,  &want.value,
+                                      &want.decay, &want.beta, &want.state};
+  const char* const part_names[] = {"градиент запроса",  "градиент ключа",
+                                    "градиент значения", "градиент распада",
+                                    "градиент beta",     "градиент состояния"};
+  for (std::size_t p = 0; p < sizeof(parts) / sizeof(parts[0]); ++p) {
+    float largest = 0.0f;
+    for (int64_t i = 0; i < parts[p]->numel(); ++i) {
+      largest = std::max(largest, std::fabs(parts[p]->data()[i]));
+    }
+    LLM_CHECK_MSG(largest > 1e-3f, part_names[p] << " вышел почти нулевым ("
+                                                 << largest
+                                                 << "): сверять нечего");
+  }
+
+  // Ноль — выбор по умолчанию; 100 длиннее прохода, и это тоже один кусок.
+  const int64_t sizes[] = {1, 2, 3, 4, 5, 10, 11, 100, 0};
+  for (std::size_t c = 0; c < sizeof(sizes) / sizeof(sizes[0]); ++c) {
+    const Grads got = backward_with_chunk(grad_output, query, key, value, decay,
+                                          beta, state, sizes[c]);
+    expect_same_bits(got.query, want.query, "градиент запроса", sizes[c]);
+    expect_same_bits(got.key, want.key, "градиент ключа", sizes[c]);
+    expect_same_bits(got.value, want.value, "градиент значения", sizes[c]);
+    expect_same_bits(got.decay, want.decay, "градиент распада", sizes[c]);
+    expect_same_bits(got.beta, want.beta, "градиент beta", sizes[c]);
+    expect_same_bits(got.state, want.state, "градиент состояния", sizes[c]);
+  }
+}
+
+LLM_TEST(DeltaRule, GradFlowsWithSeveralChunks) {
+  // Численная проверка на длине, которая при выборе куска по умолчанию
+  // гарантированно даёт больше одного куска: корень из 20 — это 5, то есть
+  // четыре куска. Побитовая сверка выше говорит лишь, что от chunk результат
+  // не зависит; если бы чанковый путь был неверен одинаково при всех chunk,
+  // она бы это пропустила, а эта проверка — нет.
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(
+        llm::autograd::gated_delta_rule(v[0], v[1], v[2], v[3], v[4]), 9111);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>(
+              {random_tensor(llm::Shape({1, 1, 20, 2}), 9112, -1.0f, 1.0f),
+               random_tensor(llm::Shape({1, 1, 20, 2}), 9113, -1.0f, 1.0f),
+               random_tensor(llm::Shape({1, 1, 20, 2}), 9114, -1.0f, 1.0f),
+               random_tensor(llm::Shape({1, 1, 20}), 9115, 0.3f, 0.8f),
+               random_tensor(llm::Shape({1, 1, 20}), 9116, 0.3f, 0.8f)}));
 }
