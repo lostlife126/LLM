@@ -21,9 +21,17 @@ void ModelConfig::validate() const {
                                         << " должна быть в [0, 1); единица "
                                            "занулила бы оба подслоя целиком");
 
-  LLM_CHECK_MSG(
-      d_model % n_heads == 0,
-      "d_model " << d_model << " не делится на число голов " << n_heads);
+  // Делимость нужна только там, где размерность головы выводится делением.
+  // При заданной явно она ни на что не влияет: голов может быть столько, что
+  // n_heads * head_dim не совпадёт с d_model вовсе, и это законно.
+  LLM_CHECK_MSG(attention_head_dim >= 0,
+                "размерность головы " << attention_head_dim << " отрицательна");
+  if (attention_head_dim == 0) {
+    LLM_CHECK_MSG(d_model % n_heads == 0,
+                  "d_model "
+                      << d_model << " не делится на число голов " << n_heads
+                      << "; задайте attention_head_dim, если так и задумано");
+  }
   LLM_CHECK_MSG(n_heads % n_kv_heads == 0,
                 "голов запросов " << n_heads
                                   << " должно быть кратно числу голов ключей "
@@ -167,9 +175,9 @@ int64_t ModelConfig::parameter_count() const {
   }
 
   const int64_t attention = d_model * query_width()  // Q, при вентиле двойная
-                            + d_model * kv_dim()  // K
-                            + d_model * kv_dim()  // V
-                            + d_model * d_model;  // O
+                            + d_model * kv_dim()          // K
+                            + d_model * kv_dim()          // V
+                            + attention_dim() * d_model;  // O
   // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
   // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
   // этого обучаемых весов не бывает.
@@ -340,6 +348,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
   return lhs.vocab_size == rhs.vocab_size && lhs.d_model == rhs.d_model &&
          lhs.n_layers == rhs.n_layers && lhs.n_heads == rhs.n_heads &&
          lhs.n_kv_heads == rhs.n_kv_heads &&
+         lhs.attention_head_dim == rhs.attention_head_dim &&
          lhs.max_seq_len == rhs.max_seq_len &&
          lhs.ffn_hidden == rhs.ffn_hidden && lhs.rope_theta == rhs.rope_theta &&
          lhs.rope_rotary_dim == rhs.rope_rotary_dim &&

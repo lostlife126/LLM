@@ -429,18 +429,27 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                           "каналы головы уже в нашем порядке, и перестановка "
                           "при импорте её испортит");
 
-  // У нас размерность головы выводится делением, представить иную нельзя.
-  LLM_CHECK_MSG(model.n_heads > 0 && model.d_model % model.n_heads == 0,
-                origin << ": hidden_size " << model.d_model
-                       << " не делится на num_attention_heads "
-                       << model.n_heads);
+  // Размерность головы. У Llama её в файле обычно нет, и тогда она выводится
+  // делением; у Qwen3 и дальше это самостоятельное поле
+  // (configuration_qwen3.py:67), и совпадения с делением там может не быть.
+  LLM_CHECK_MSG(model.n_heads > 0, origin << ": num_attention_heads "
+                                          << model.n_heads
+                                          << " должно быть положительным");
   const JsonValue head_dim = take("head_dim");
   if (head_dim.defined() && head_dim.is_number()) {
     const int64_t declared = head_dim.integer();
-    LLM_CHECK_MSG(declared == model.head_dim(),
-                  origin << ": head_dim=" << declared
-                         << ", а у нас он выводится делением и равен "
-                         << model.head_dim());
+    LLM_CHECK_MSG(declared > 0, origin << ": head_dim=" << declared);
+    // Если объявленное совпадает с делением, поле остаётся нулевым: у него
+    // одно сигнальное значение для «вывести делением», и два написания одного
+    // и того же расходились бы молча.
+    const bool same_as_division = model.d_model % model.n_heads == 0 &&
+                                  declared == model.d_model / model.n_heads;
+    model.attention_head_dim = same_as_division ? 0 : declared;
+  } else {
+    LLM_CHECK_MSG(model.d_model % model.n_heads == 0,
+                  origin << ": hidden_size " << model.d_model
+                         << " не делится на num_attention_heads "
+                         << model.n_heads << ", а head_dim в файле не задан");
   }
   LLM_CHECK_MSG(model.n_kv_heads > 0 && model.n_heads % model.n_kv_heads == 0,
                 origin << ": num_attention_heads " << model.n_heads

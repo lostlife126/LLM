@@ -364,8 +364,20 @@ LLM_TEST(Hf, RejectsWhatWeCannotRepresent) {
       "\"num_key_value_heads\":1,\"intermediate_size\":16,"
       "\"rms_norm_eps\":1e-5}",
       "п", 8));
-  LLM_EXPECT_THROWS(
-      llm::serialize::parse_hf_config(with(",\"head_dim\":16"), "п", 8));
+  // head_dim, не равный делению, теперь ЧИТАЕТСЯ: у них это самостоятельное
+  // поле, и у Llama тоже (configuration_llama.py:83, 86-87). Прежде здесь
+  // стоял отказ — он был верен, пока размерность головы выводилась делением и
+  // представить иную было нечем.
+  const HfConfig wide =
+      llm::serialize::parse_hf_config(with(",\"head_dim\":16"), "п", 8);
+  LLM_CHECK_EQ(wide.model.head_dim(), static_cast<int64_t>(16));
+  LLM_CHECK_EQ(wide.model.attention_head_dim, static_cast<int64_t>(16));
+  // А совпадающий с делением оставляет поле нулевым: у него одно сигнальное
+  // значение для «вывести делением».
+  const HfConfig plain =
+      llm::serialize::parse_hf_config(with(",\"head_dim\":4"), "п", 8);
+  LLM_CHECK_EQ(plain.model.head_dim(), static_cast<int64_t>(4));
+  LLM_CHECK_EQ(plain.model.attention_head_dim, static_cast<int64_t>(0));
 }
 
 LLM_TEST(Hf, GeneratedConfigIsReadBack) {
@@ -1665,4 +1677,84 @@ LLM_TEST(Hf, OnlyThreeSetsOfBranchesAreExpressible) {
   qk_and_linear.linear_key_head_dim = 4;
   qk_and_linear.linear_value_head_dim = 6;
   LLM_EXPECT_THROWS(llm::serialize::hf_config_json(qk_and_linear));
+}
+
+LLM_TEST(Hf, ExplicitHeadDimSurvivesRoundTripThroughForeignLayout) {
+  // Явная размерность головы обязана дойти до чужого файла и вернуться. Без
+  // неё в файле чтение вывело бы её делением — другое число, — и формы весов
+  // разошлись бы; а при совпадении числа с делением ошибка молчала бы.
+  //
+  // Поэтому проверка на модели, у которой n_heads * head_dim НЕ равно
+  // d_model: 4 головы по 8 каналов при d_model 24.
+  llm::nn::ModelConfig config = small_llama();
+  config.attention_head_dim = 8;
+  config.validate();
+  LLM_CHECK(config.attention_dim() != config.d_model);
+
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 2718);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::string text = llm::serialize::hf_config_json(config);
+  // Поле обязано появиться в файле: без него чтение не узнает размерность.
+  LLM_CHECK_MSG(text.find("\"head_dim\": 8") != std::string::npos,
+                "в описании нет head_dim:\n" + text);
+
+  const HfConfig read =
+      llm::serialize::parse_hf_config(text, "своё", config.max_seq_len);
+  LLM_CHECK(read.model == config);
+
+  const std::string path = "/tmp/llm_hf_head_dim.safetensors";
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, QwenWithIndependentHeadDimRoundTrips) {
+  // То же для Qwen3.5, где к этому добавляются вентиль (двойная ширина
+  // проекции запросов) и частичный поворот. Перестановка каналов считает от
+  // размерности головы, и если бы она бралась делением, переставились бы не те
+  // строки — при этом формы совпали бы, а числа нет.
+  llm::nn::ModelConfig config = small_qwen();
+  config.attention_head_dim = 8;  // делением вышло бы 6
+  config.rope_rotary_dim = 4;
+  config.validate();
+  LLM_CHECK_EQ(config.head_dim(), static_cast<int64_t>(8));
+
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 1618);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  LLM_CHECK(read.model == config);
+
+  const std::string path = "/tmp/llm_hf_qwen_head_dim.safetensors";
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  llm::serialize::import_hf_weights(file, read, &restored);
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся");
+  }
+  std::remove(path.c_str());
 }

@@ -222,7 +222,10 @@ Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
   query_ = Linear(d_model, config.query_width(), config.init_std, rng);
   key_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
   value_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
-  output_ = Linear(d_model, d_model, residual_init_std(config), rng);
+  // Вход выходной проекции — то, что отдаёт внимание, а не d_model. У Llama
+  // это одно и то же, а при самостоятельной размерности головы — нет.
+  output_ =
+      Linear(config.attention_dim(), d_model, residual_init_std(config), rng);
 
   if (config.qk_norm) {
     // Масштабы начинаются с тождественного преобразования: на старте

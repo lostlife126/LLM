@@ -95,6 +95,21 @@ std::vector<ModelConfig> all_variants() {
   ModelConfig attn_gate = base_config();
   attn_gate.attention_output_gate = true;
   variants.push_back(attn_gate);
+
+  // Самостоятельная размерность головы, в обе стороны от деления. У базовой
+  // конфигурации d_model 16 на 4 головы, то есть делением выходит 4.
+  //
+  // Нужны оба направления. При большей размерности внимание отдаёт БОЛЬШЕ
+  // каналов, чем d_model, при меньшей — меньше, и выходная проекция
+  // перестаёт быть квадратной в обе стороны. Ошибка в её форме при
+  // квадратной матрице молчит, а здесь обязана проявиться.
+  ModelConfig wide_head = base_config();
+  wide_head.attention_head_dim = 8;
+  variants.push_back(wide_head);
+
+  ModelConfig narrow_head = base_config();
+  narrow_head.attention_head_dim = 2;
+  variants.push_back(narrow_head);
   return variants;
 }
 
@@ -1133,4 +1148,96 @@ LLM_TEST(Variants, QwenPresetIsComparableToTinyAndKeepsTheirRatios) {
     LLM_CHECK_MSG(std::isfinite(logits.data()[i]),
                   "логит " << i << " не конечен");
   }
+}
+
+LLM_TEST(Variants, HeadDimIsIndependentOfModelWidth) {
+  // Размерность головы задаётся самостоятельно, и тогда n_heads * head_dim не
+  // совпадает с d_model. Проверяется именно это следствие: выходная проекция
+  // внимания перестаёт быть КВАДРАТНОЙ — вход у неё n_heads * head_dim, выход
+  // d_model.
+  //
+  // Это и есть место, где ошибка молчит при совпадении: у Llama обе стороны
+  // равны d_model, и перепутать вход с выходом нельзя. Стоит их развести — и
+  // проверка размеров заговорит, но только если перепутали; а если взяли
+  // d_model с обеих сторон, модель просто не соберётся. Поэтому здесь
+  // проверяется не отказ, а ЧИСЛО параметров: оно единственное отличает
+  // «посчитали по n_heads * head_dim» от «посчитали по d_model».
+  ModelConfig derived = base_config();  // d_model 16, 4 головы, то есть 4
+  LLM_CHECK_EQ(derived.head_dim(), static_cast<int64_t>(4));
+  LLM_CHECK_EQ(derived.attention_dim(), derived.d_model);
+
+  ModelConfig wide = derived;
+  wide.attention_head_dim = 8;
+  wide.validate();
+  LLM_CHECK_EQ(wide.head_dim(), static_cast<int64_t>(8));
+  LLM_CHECK_EQ(wide.attention_dim(), static_cast<int64_t>(32));
+  LLM_CHECK(wide.attention_dim() != wide.d_model);
+
+  // Подсчёт по конфигурации обязан совпасть с настоящим числом весов. Если бы
+  // выходная проекция осталась d_model x d_model, разошлись бы именно здесь.
+  Model wide_model(wide, 11);
+  LLM_CHECK_EQ(wide_model.parameter_count(), wide.parameter_count());
+
+  Model derived_model(derived, 11);
+  LLM_CHECK_EQ(derived_model.parameter_count(), derived.parameter_count());
+
+  // Прирост считается руками: на каждый слой проекции Q, K, V и O становятся
+  // шире вдвое, потому что размерность головы вдвое больше.
+  const int64_t d = derived.d_model;
+  const int64_t grew =
+      derived.n_layers * (d * (wide.attention_dim() - derived.attention_dim()) +
+                          2 * d * (wide.kv_dim() - derived.kv_dim()) +
+                          d * (wide.attention_dim() - derived.attention_dim()));
+  LLM_CHECK_EQ(wide_model.parameter_count() - derived_model.parameter_count(),
+               grew);
+
+  // И в другую сторону: меньше деления.
+  ModelConfig narrow = derived;
+  narrow.attention_head_dim = 2;
+  narrow.validate();
+  LLM_CHECK_EQ(narrow.attention_dim(), static_cast<int64_t>(8));
+  Model narrow_model(narrow, 11);
+  LLM_CHECK_EQ(narrow_model.parameter_count(), narrow.parameter_count());
+  LLM_CHECK(narrow_model.parameter_count() < derived_model.parameter_count());
+}
+
+LLM_TEST(Variants, HeadDimIsPartOfConfigIdentity) {
+  // Размерность головы меняет формы всех проекций внимания, поэтому выпадение
+  // её из сравнения конфигураций означало бы, что load_checkpoint примет
+  // снимок с другой архитектурой. Сторож sizeof здесь сработал — поле целое.
+  ModelConfig derived = base_config();
+  ModelConfig explicit_same = derived;
+  // То же число, но записанное явно. Сравнение обязано их РАЗЛИЧАТЬ: иначе
+  // сигнальный ноль перестал бы быть единственным написанием, и два равных по
+  // смыслу описания молча разошлись бы в сериализации.
+  explicit_same.attention_head_dim = derived.head_dim();
+  LLM_CHECK(!(derived == explicit_same));
+
+  ModelConfig other = derived;
+  other.attention_head_dim = 8;
+  LLM_CHECK(!(derived == other));
+  LLM_CHECK(derived != other);
+}
+
+LLM_TEST(Variants, HeadDimRefusesWhatCannotWork) {
+  // Нечётная размерность головы: RoPE поворачивает пары координат.
+  ModelConfig odd = base_config();
+  odd.attention_head_dim = 3;
+  LLM_EXPECT_THROWS(odd.validate());
+
+  ModelConfig negative = base_config();
+  negative.attention_head_dim = -4;
+  LLM_EXPECT_THROWS(negative.validate());
+
+  // А вот d_model, не делящийся на число голов, при явной размерности головы
+  // законен: деление там больше ни при чём. Прежде это отвергалось, и
+  // правильно отвергалось — пока размерность головы выводилась делением.
+  ModelConfig indivisible = base_config();
+  indivisible.d_model = 18;
+  indivisible.ffn_hidden = 24;
+  LLM_EXPECT_THROWS(indivisible.validate());  // без явной размерности — отказ
+  indivisible.attention_head_dim = 4;
+  indivisible.validate();  // с ней — работает
+  Model model(indivisible, 5);
+  LLM_CHECK_EQ(model.parameter_count(), indivisible.parameter_count());
 }
