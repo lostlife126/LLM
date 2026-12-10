@@ -495,7 +495,8 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   // поворачиваемых координат, версия 6 — байт нулевого центра нормировки,
   // версия 7 — байт вентиля на выходе внимания, версия 8 — период полного
   // внимания, версия 9 — пять размерностей линейного внимания, версия 10 —
-  // самостоятельная размерность головы.
+  // самостоятельная размерность головы, версия 11 — байт свободных членов у
+  // проекций запроса, ключа и значения.
   const std::size_t v2_fields = 4;
   const std::size_t v3_fields = 1 + 4;
   const std::size_t v4_fields = 4;
@@ -505,9 +506,10 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   const std::size_t v8_fields = 8;
   const std::size_t v9_fields = 5 * 8;
   const std::size_t v10_fields = 8;
+  const std::size_t v11_fields = 1;
   const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
                             v6_fields + v7_fields + v8_fields + v9_fields +
-                            v10_fields;
+                            v10_fields + v11_fields;
   LLM_CHECK_GT(bytes.size(), after_v1 + added);
   bytes[4] = 1;  // версия 1
   bytes[5] = 0;

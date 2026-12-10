@@ -349,9 +349,11 @@ LLM_TEST(Hf, RejectsWhatWeCannotRepresent) {
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
       with(",\"sliding_window\":4096"), "п", 8));
 
-  // Не Llama.
+  // Незнакомое семейство. Прежде здесь стоял qwen2 — он теперь читается,
+  // поэтому взято другое: у Gemma нормировка умножает на (1 + вес), и
+  // прочитать её как Llama значило бы получить связный мусор.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
-      "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":8,"
+      "{\"model_type\":\"gemma2\",\"vocab_size\":32,\"hidden_size\":8,"
       "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
       "\"num_key_value_heads\":1,\"intermediate_size\":16,"
       "\"rms_norm_eps\":1e-5}",
@@ -1757,4 +1759,258 @@ LLM_TEST(Hf, QwenWithIndependentHeadDimRoundTrips) {
                   "логит " << i << " разошёлся");
   }
   std::remove(path.c_str());
+}
+
+namespace {
+
+// Маленькая модель в раскладке Qwen2 (она же Qwen2.5). От Llama её отличает
+// ровно одно: свободные члены у проекций запроса, ключа и значения.
+llm::nn::ModelConfig small_qwen2() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;
+  config.n_layers = 2;
+  config.n_heads = 4;  // размерность головы 6
+  config.n_kv_heads = 2;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.tie_embeddings = false;
+  config.attention_qkv_bias = true;
+  return config;
+}
+
+std::string qwen2_config(const std::string& extra) {
+  return std::string("{") +
+         "\"architectures\":[\"Qwen2ForCausalLM\"],"
+         "\"model_type\":\"qwen2\","
+         "\"vocab_size\":1024,"
+         "\"hidden_size\":256,"
+         "\"intermediate_size\":768,"
+         "\"num_hidden_layers\":4,"
+         "\"num_attention_heads\":8,"
+         "\"num_key_value_heads\":2,"
+         "\"hidden_act\":\"silu\","
+         "\"rms_norm_eps\":1e-06,"
+         "\"tie_word_embeddings\":false,"
+         "\"use_sliding_window\":false,"
+         "\"max_window_layers\":28,"
+         "\"rope_parameters\":{\"rope_type\":\"default\","
+         "\"rope_theta\":1000000.0}" +
+         extra + "}";
+}
+
+// Перестановка вектора, индексированного выходным каналом, посчитанная ЗДЕСЬ
+// через открытую примитивную функцию. Нужна затем, чтобы ожидаемое в тесте не
+// зависело от того, какие числа выбрал импорт.
+llm::Tensor permuted_vector_here(const llm::Tensor& input, int64_t heads,
+                                 int64_t head_stride, int64_t rotary) {
+  const int64_t width = input.dim(0);
+  llm::Tensor column = llm::Tensor::uninitialized(llm::Shape({width, 1}));
+  for (int64_t i = 0; i < width; ++i) {
+    column(i, 0) = input.data()[i];
+  }
+  const llm::Tensor moved =
+      llm::serialize::pairs_to_halves(column, heads, head_stride, rotary);
+  llm::Tensor out = llm::Tensor::uninitialized(llm::Shape({width}));
+  for (int64_t i = 0; i < width; ++i) {
+    out.data()[i] = moved(i, 0);
+  }
+  return out;
+}
+
+}  // namespace
+
+LLM_TEST(Hf, ReadsQwen2Config) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(qwen2_config(""), "Qwen2", 1024);
+
+  LLM_CHECK_EQ(config.model.d_model, static_cast<int64_t>(256));
+  LLM_CHECK_EQ(config.architecture, std::string("Qwen2ForCausalLM"));
+  LLM_EXPECT_NEAR(config.model.rope_theta, 1000000.0, 1.0);
+
+  // Единственная развилка семейства — и её в файле нет: у Qwen2 свободные
+  // члены зашиты в код (modeling_qwen2.py:181-183), поля для них не
+  // существует.
+  LLM_CHECK(config.model.attention_qkv_bias);
+  // И ничего из того, что есть у Qwen3 и Qwen3.5.
+  LLM_CHECK(!config.model.qk_norm);
+  LLM_CHECK(!config.model.zero_centered_norm);
+  LLM_CHECK(!config.model.attention_output_gate);
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(0));
+  config.model.validate();
+
+  // Скользящее окно отвергается так же, как у Qwen3: поля те же.
+  const std::string sliding_on =
+      "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":4096,\"max_window_layers\":1}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(sliding_on, "п", 64));
+
+  // Поля линейного внимания и список со скользящими слоями — тоже.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen2_config(",\"linear_num_key_heads\":4"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen2_config(",\"layer_types\":[\"full_attention\",\"full_attention\","
+                   "\"sliding_attention\",\"sliding_attention\"]"),
+      "п", 512));
+}
+
+LLM_TEST(Hf, LlamaAttentionBiasIsStillRefused) {
+  // У Llama и Qwen3 поле attention_bias включает свободные члены у ВСЕХ
+  // четырёх проекций, выходную включительно (modeling_llama.py:219-228). У нас
+  // есть только набор Qwen2 — у трёх. Это другое устройство, и принять его за
+  // своё значило бы считать выходную проекцию со сдвигом, которого у неё быть
+  // не должно.
+  const std::string with_bias =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"attention_bias\":true}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(with_bias, "п", 64));
+
+  // Сторож непустоты: то же без флага читается, и свободных членов там нет.
+  const std::string without =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"attention_bias\":false}";
+  const HfConfig plain = llm::serialize::parse_hf_config(without, "п", 64);
+  LLM_CHECK(!plain.model.attention_qkv_bias);
+}
+
+LLM_TEST(Hf, GeneratedQwen2ConfigIsReadBack) {
+  const llm::nn::ModelConfig source = small_qwen2();
+  const std::string text = llm::serialize::hf_config_json(source);
+  // Поля attention_bias в описании Qwen2 быть не должно: их класс его не
+  // объявляет, а свободные члены следуют из семейства.
+  LLM_CHECK_MSG(text.find("attention_bias") == std::string::npos,
+                "в описании Qwen2 оказалось поле attention_bias:\n" + text);
+  LLM_CHECK_MSG(text.find("\"model_type\": \"qwen2\"") != std::string::npos,
+                text);
+
+  const HfConfig parsed =
+      llm::serialize::parse_hf_config(text, "своё", source.max_seq_len);
+  LLM_CHECK(parsed.model == source);
+  LLM_CHECK_EQ(parsed.architecture, std::string("Qwen2ForCausalLM"));
+}
+
+LLM_TEST(Hf, Qwen2WeightsSurviveRoundTripThroughForeignLayout) {
+  const llm::nn::ModelConfig config = small_qwen2();
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 1234567);
+
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::string path = "/tmp/llm_hf_qwen2_roundtrip.safetensors";
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+  llm::serialize::write_safetensors(path, exported);
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  // Ни одного тензора мимо: свободных членов три на слой, и пропущенный
+  // остался бы в неиспользованных.
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+
+  // И выходной проекции свободного члена быть не должно — ни у нас, ни в файле.
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    LLM_CHECK_MSG(
+        exported[i].name.find("o_proj.bias") == std::string::npos,
+        "записан свободный член выходной проекции: " << exported[i].name);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, QkvBiasIsPermutedLikeItsRows) {
+  // Свободный член прибавляется к выходному каналу с тем же номером, а каналы
+  // мы переставляем — значит и его надо переставлять. Круговая проверка этого
+  // НЕ видит: перестановка идёт одной функцией при записи и при чтении, и её
+  // пропуск сокращается. Та же слепота, что у числа поворачиваемых каналов и у
+  // таблицы имён.
+  //
+  // Поэтому сверка с ожидаемым, посчитанным здесь, и числа выписаны в тесте.
+  llm::nn::ModelConfig config = small_qwen2();
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.validate();
+  const int64_t head_dim = config.head_dim();  // 24 / 4 = 6
+  LLM_CHECK_EQ(head_dim, static_cast<int64_t>(6));
+
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 987654);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+
+  // Запрос: четыре головы по шесть каналов, поворот полный.
+  const llm::Tensor ours_q =
+      parameter_by_name(&source, "block.0.attention.query.bias");
+  const llm::Tensor theirs_q =
+      tensor_by_name(exported, "model.layers.0.self_attn.q_proj.bias");
+  LLM_CHECK(same_bits(theirs_q, permuted_vector_here(ours_q, 4, 6, 6)));
+
+  // Ключ: голов ключей две.
+  const llm::Tensor ours_k =
+      parameter_by_name(&source, "block.0.attention.key.bias");
+  const llm::Tensor theirs_k =
+      tensor_by_name(exported, "model.layers.0.self_attn.k_proj.bias");
+  LLM_CHECK(same_bits(theirs_k, permuted_vector_here(ours_k, 2, 6, 6)));
+
+  // А значение НЕ переставляется: значения не вращаются вовсе, и
+  // перестановка там испортила бы веса.
+  const llm::Tensor ours_v =
+      parameter_by_name(&source, "block.0.attention.value.bias");
+  const llm::Tensor theirs_v =
+      tensor_by_name(exported, "model.layers.0.self_attn.v_proj.bias");
+  LLM_CHECK_MSG(same_bits(theirs_v, ours_v),
+                "свободный член значений переставлен, а не должен");
+
+  // Сторож смысла проверки: перестановка обязана что-то МЕНЯТЬ. Совпади она с
+  // тождественной — проверки выше не различали бы ровно того, ради чего
+  // написаны.
+  LLM_CHECK_MSG(!same_bits(theirs_q, ours_q),
+                "перестановка свободного члена запроса ничего не изменила — "
+                "проверка ничего не различает");
+  LLM_CHECK_MSG(!same_bits(theirs_k, ours_k),
+                "перестановка свободного члена ключа ничего не изменила");
+}
+
+LLM_TEST(Hf, QkvBiasDoesNotMixWithOtherFamilies) {
+  // Свободные члены — признак только Qwen2: у Qwen3 и Qwen3.5 их нет вовсе
+  // (configuration_qwen3.py:75). Сочетания невыразимы.
+  llm::serialize::hf_config_json(small_qwen2());  // сторож непустоты
+
+  llm::nn::ModelConfig with_qk = small_qwen2();
+  with_qk.qk_norm = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(with_qk));
+
+  llm::nn::ModelConfig with_gate = small_qwen2();
+  with_gate.zero_centered_norm = true;
+  with_gate.attention_output_gate = true;
+  with_gate.qk_norm = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(with_gate));
+
+  llm::nn::ModelConfig with_linear = small_qwen2();
+  with_linear.n_layers = 4;
+  with_linear.full_attention_period = 2;
+  with_linear.linear_key_heads = 2;
+  with_linear.linear_value_heads = 4;
+  with_linear.linear_key_head_dim = 4;
+  with_linear.linear_value_head_dim = 6;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(with_linear));
 }

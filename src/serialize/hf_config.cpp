@@ -17,7 +17,7 @@ namespace {
 // внимания» — это свойства семейства, и узнать их можно только по model_type.
 // Отсюда и цена ошибки в этом месте: веса встанут, модель заработает, а
 // считать будет не то.
-enum class Family { kLlama, kQwen3, kQwen35 };
+enum class Family { kLlama, kQwen2, kQwen3, kQwen35 };
 
 // Поля, которые ничего не меняют в вычислении: сведения о том, чем модель
 // выложена, что с ней делать дальше и как её обучали. Список явный, потому что
@@ -138,6 +138,10 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   Family family = Family::kLlama;
   if (model_type == "llama") {
     family = Family::kLlama;
+  } else if (model_type == "qwen2") {
+    // Qwen2.5 — это те же классы: отдельного model_type у неё нет, и каталога
+    // qwen2_5 в transformers нет вовсе для текстовой модели.
+    family = Family::kQwen2;
   } else if (model_type == "qwen3") {
     family = Family::kQwen3;
   } else if (model_type == "qwen3_5_text") {
@@ -145,12 +149,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   } else {
     LLM_CHECK_MSG(false,
                   origin << ": model_type=\"" << model_type
-                         << "\", а прочитать мы умеем \"llama\", \"qwen3\" и "
+                         << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
+                            "(это же и Qwen2.5), \"qwen3\" и "
                             "\"qwen3_5_text\". Другие семейства отличаются не "
                             "только именами весов: например, у Gemma "
-                            "нормировка умножает на (1 + вес), а у Qwen2 к "
-                            "проекциям внимания добавлены свободные члены, "
-                            "которых у нас нет вовсе");
+                            "нормировка умножает на (1 + вес)");
   }
 
   const JsonValue architectures = take("architectures");
@@ -213,9 +216,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   //
   // Вентиль на выходе внимания — тоже только у Qwen3.5 (894): у Qwen3
   // проекция запросов обычной ширины.
-  model.qk_norm = family != Family::kLlama;
+  model.qk_norm = family == Family::kQwen3 || family == Family::kQwen35;
   model.zero_centered_norm = family == Family::kQwen35;
   model.attention_output_gate = family == Family::kQwen35;
+
+  // Свободные члены у проекций запроса, ключа и значения. У Qwen2 они зашиты
+  // в код (modeling_qwen2.py:181-183), поля конфигурации для них нет вовсе —
+  // отсюда и признак по семейству. Выходной проекции это не касается: там
+  // bias=False (184).
+  model.attention_qkv_bias = family == Family::kQwen2;
 
   if (family != Family::kLlama) {
     // Скользящее окно внимания есть у обоих семейств как возможность, и мы
@@ -404,10 +413,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       origin << ": hidden_act=\"" << activation << "\", а у нас SwiGLU с silu");
 
   const JsonValue attention_bias = take("attention_bias");
-  LLM_CHECK_MSG(!truthy(attention_bias),
-                origin << ": attention_bias=true. Свободные члены у проекций "
-                          "внимания у нас не предусмотрены, и без них веса "
-                          "останутся правильными, а ответы — нет");
+  LLM_CHECK_MSG(
+      !truthy(attention_bias),
+      origin << ": attention_bias=true. Это поле у Llama и Qwen3 включает "
+                "свободные члены у ВСЕХ ЧЕТЫРЁХ проекций внимания, выходную "
+                "включительно (modeling_llama.py:219-228), а у нас есть "
+                "только набор Qwen2 — у запроса, ключа и значения. Два разных "
+                "набора одним признаком не выражаются: модель собралась бы, "
+                "веса встали бы, а выходная проекция считала бы со сдвигом, "
+                "которого у неё быть не должно");
   const JsonValue mlp_bias = take("mlp_bias");
   LLM_CHECK_MSG(
       !truthy(mlp_bias),

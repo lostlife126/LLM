@@ -79,10 +79,21 @@ class Norm {
   autograd::Var bias_;  // существует только у LayerNorm
 };
 
-// Линейный слой без свободного члена.
+// Линейный слой, по умолчанию без свободного члена.
 //
 // Веса хранятся как (вход, выход), а не (выход, вход), как в PyTorch. Тогда
 // прямой проход — это просто x * W, без транспонирования на каждом вызове.
+//
+// Свободный член заводится по требованию и нужен ровно одному семейству:
+// у Qwen2 и Qwen2.5 он стоит у проекций запроса, ключа и значения
+// (modeling_qwen2.py:181-183), причём зашит в код, а не включается полем
+// конфигурации. У выходной проекции его там нет, у FFN тоже. По умолчанию
+// его нет и здесь: так устроены Llama, Qwen3 и Qwen3.5, и лишний нулевой
+// вектор на каждую проекцию был бы и памятью, и лишним узлом в ленте.
+//
+// Форма свободного члена — (выход,), и складывается он размножением по
+// ведущим осям: правила совместимости форм выравнивают справа
+// (core/shape.cpp:67).
 //
 // Умеет нести низкоранговый адаптер (LoRA). Идея: вместо того чтобы двигать
 // всю матрицу весов, к ней прибавляется произведение двух узких матриц
@@ -93,7 +104,10 @@ class Norm {
 class Linear {
  public:
   Linear() {}
-  Linear(int64_t in_features, int64_t out_features, float init_std, Rng* rng);
+  Linear(int64_t in_features, int64_t out_features, float init_std, Rng* rng,
+         bool with_bias = false);
+
+  bool has_bias() const { return has_bias_; }
 
   autograd::Var forward(const autograd::Var& input) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
@@ -160,10 +174,12 @@ class Linear {
 
  private:
   autograd::Var weight_;
+  autograd::Var bias_;
   autograd::Var lora_a_;
   autograd::Var lora_b_;
   float lora_scale_ = 0.0f;
   bool has_lora_ = false;
+  bool has_bias_ = false;
   std::vector<Half> half_;
 };
 

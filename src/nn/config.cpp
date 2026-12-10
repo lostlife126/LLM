@@ -174,10 +174,13 @@ int64_t ModelConfig::parameter_count() const {
     total += max_seq_len * d_model;  // таблица позиций
   }
 
-  const int64_t attention = d_model * query_width()  // Q, при вентиле двойная
-                            + d_model * kv_dim()          // K
-                            + d_model * kv_dim()          // V
-                            + attention_dim() * d_model;  // O
+  const int64_t attention =
+      d_model * query_width()      // Q, при вентиле двойная
+      + d_model * kv_dim()         // K
+      + d_model * kv_dim()         // V
+      + attention_dim() * d_model  // O
+      // Свободные члены — только у первых трёх, у выходной проекции их нет.
+      + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0);
   // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
   // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
   // этого обучаемых весов не бывает.
@@ -242,6 +245,9 @@ std::string ModelConfig::to_string() const {
   }
   if (qk_norm) {
     oss << " qk_norm";
+  }
+  if (attention_qkv_bias) {
+    oss << " qkv_bias";
   }
   if (z_loss_coef > 0.0f) {
     oss << " z_loss=" << z_loss_coef;
@@ -359,6 +365,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
+         lhs.attention_qkv_bias == rhs.attention_qkv_bias &&
          lhs.full_attention_period == rhs.full_attention_period &&
          lhs.linear_key_heads == rhs.linear_key_heads &&
          lhs.linear_value_heads == rhs.linear_value_heads &&

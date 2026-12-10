@@ -110,6 +110,10 @@ std::vector<ModelConfig> all_variants() {
   ModelConfig narrow_head = base_config();
   narrow_head.attention_head_dim = 2;
   variants.push_back(narrow_head);
+
+  ModelConfig qkv_bias = base_config();
+  qkv_bias.attention_qkv_bias = true;
+  variants.push_back(qkv_bias);
   return variants;
 }
 
@@ -1240,4 +1244,155 @@ LLM_TEST(Variants, HeadDimRefusesWhatCannotWork) {
   indivisible.validate();  // с ней — работает
   Model model(indivisible, 5);
   LLM_CHECK_EQ(model.parameter_count(), indivisible.parameter_count());
+}
+
+LLM_TEST(Variants, QkvBiasAddsExactlyThreeVectorsPerLayer) {
+  // Свободные члены стоят у запроса, ключа и значения — и только у них.
+  // Выходная проекция и FFN без них: так устроены Qwen2 и Qwen2.5
+  // (modeling_qwen2.py:181-184, у o_proj там bias=False).
+  //
+  // Проверяется числом параметров: прирост обязан быть ровно
+  // query_width() + 2 * kv_dim() на каждый слой внимания. Попади свободный
+  // член ещё и к выходной проекции, прирост вышел бы больше на d_model.
+  ModelConfig plain = base_config();
+  ModelConfig biased = plain;
+  biased.attention_qkv_bias = true;
+
+  Model plain_model(plain, 61);
+  Model biased_model(biased, 61);
+
+  const int64_t extra =
+      plain.n_layers * (plain.query_width() + 2 * plain.kv_dim());
+  LLM_CHECK_EQ(biased_model.parameter_count() - plain_model.parameter_count(),
+               extra);
+  // Подсчёт по конфигурации обязан совпасть с настоящим числом весов.
+  LLM_CHECK_EQ(biased_model.parameter_count(), biased.parameter_count());
+
+  // И с вентилем на выходе внимания: проекция запросов двойная, значит и
+  // свободный член у неё двойной.
+  ModelConfig gated = biased;
+  gated.attention_output_gate = true;
+  Model gated_model(gated, 61);
+  LLM_CHECK_EQ(gated_model.parameter_count(), gated.parameter_count());
+  LLM_CHECK_EQ(gated.query_width(), 2 * plain.query_width());
+}
+
+LLM_TEST(Variants, QkvBiasDoesNotTouchTheRandomStream) {
+  // Свободные члены начинаются нулями и случайных чисел не тратят. Это не
+  // мелочь: иначе включение признака сдвинуло бы поток rng, и ВСЕ прочие веса
+  // модели оказались бы другими — сравнение двух вариантов перестало бы
+  // отвечать на вопрос о признаке.
+  ModelConfig plain = base_config();
+  ModelConfig biased = plain;
+  biased.attention_qkv_bias = true;
+
+  Model plain_model(plain, 777);
+  Model biased_model(biased, 777);
+
+  std::vector<llm::nn::NamedParameter> plain_params = plain_model.parameters();
+  std::vector<llm::nn::NamedParameter> biased_params =
+      biased_model.parameters();
+
+  int64_t compared = 0;
+  int64_t biases = 0;
+  for (std::size_t i = 0; i < biased_params.size(); ++i) {
+    const std::string& name = biased_params[i].name;
+    if (name.size() > 5 && name.compare(name.size() - 5, 5, ".bias") == 0) {
+      // Свободные члены — нулевые.
+      const llm::Tensor& value = biased_params[i].value->value();
+      for (int64_t j = 0; j < value.numel(); ++j) {
+        LLM_CHECK_MSG(value.data()[j] == 0.0f, name << " начинается не с нуля");
+      }
+      ++biases;
+      continue;
+    }
+    // Прочие веса обязаны совпасть ПОБИТОВО с моделью без свободных членов.
+    bool found = false;
+    for (std::size_t j = 0; j < plain_params.size(); ++j) {
+      if (plain_params[j].name != name) {
+        continue;
+      }
+      found = true;
+      const llm::Tensor& a = plain_params[j].value->value();
+      const llm::Tensor& b = biased_params[i].value->value();
+      LLM_CHECK_EQ(a.numel(), b.numel());
+      for (int64_t k = 0; k < a.numel(); ++k) {
+        LLM_CHECK_MSG(a.data()[k] == b.data()[k],
+                      name << ": вес " << k
+                           << " разошёлся, значит поток "
+                              "случайных чисел сдвинулся");
+      }
+      ++compared;
+      break;
+    }
+    LLM_CHECK_MSG(found,
+                  "в модели без свободных членов нет параметра " << name);
+  }
+  // Сторожи непустоты: сверять было что, и свободные члены действительно
+  // появились.
+  LLM_CHECK_MSG(compared > 5, "сверено всего " << compared << " параметров");
+  LLM_CHECK_EQ(biases, 3 * base_config().n_layers);
+}
+
+LLM_TEST(Variants, QkvBiasIsPartOfConfigIdentity) {
+  // Свободные члены меняют набор весов, поэтому выпадение признака из
+  // сравнения конфигураций означало бы, что load_checkpoint примет снимок с
+  // другим набором. Сторож sizeof здесь сработал — на этом признаке зазор
+  // выравнивания кончился, и размер структуры изменился.
+  ModelConfig plain = base_config();
+  ModelConfig biased = plain;
+  biased.attention_qkv_bias = true;
+  LLM_CHECK(!(plain == biased));
+  LLM_CHECK(plain != biased);
+}
+
+LLM_TEST(Variants, QkvBiasShiftsTheOutput) {
+  // Свободный член обязан РАБОТАТЬ, а не просто лежать в параметрах. Проверка
+  // прямая: с нулевыми членами модель считает в точности как модель без них, а
+  // стоит одному из них стать ненулевым — выход меняется.
+  ModelConfig plain = base_config();
+  ModelConfig biased = plain;
+  biased.attention_qkv_bias = true;
+
+  Model plain_model(plain, 909);
+  Model biased_model(biased, 909);
+  const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8};
+
+  const llm::Tensor before =
+      plain_model.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor zeroed =
+      biased_model.forward(ids, 1, 8).value().contiguous();
+  // Нулевые свободные члены ничего не меняют, и побитово: прибавление нуля
+  // точно в плавающей арифметике.
+  LLM_CHECK_EQ(before.numel(), zeroed.numel());
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == zeroed.data()[i],
+                  "нулевой свободный член изменил логит " << i);
+  }
+
+  // Теперь ненулевой — выход обязан измениться.
+  std::vector<llm::nn::NamedParameter> params = biased_model.parameters();
+  bool touched = false;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name == "block.0.attention.value.bias") {
+      llm::Tensor& value = params[i].value->value();
+      LLM_CHECK(value.numel() > 0);
+      value.data()[0] = 0.5f;
+      touched = true;
+    }
+  }
+  LLM_CHECK_MSG(touched, "не нашлось свободного члена проекции значений");
+
+  const llm::Tensor after =
+      biased_model.forward(ids, 1, 8).value().contiguous();
+  float largest = 0.0f;
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    largest = std::max(largest, std::fabs(after.data()[i] - before.data()[i]));
+  }
+  LLM_CHECK_MSG(largest > 1e-4f,
+                "ненулевой свободный член не изменил выход (наибольшее "
+                "расхождение "
+                    << largest
+                    << ") — значит он не участвует в "
+                       "вычислении");
 }

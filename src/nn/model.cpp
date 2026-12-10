@@ -91,10 +91,23 @@ void Norm::collect(const std::string& prefix,
 }
 
 Linear::Linear(int64_t in_features, int64_t out_features, float init_std,
-               Rng* rng)
+               Rng* rng, bool with_bias)
     : weight_(Var::leaf(
           normal_tensor(Shape({in_features, out_features}), init_std, rng),
-          true, "linear.weight")) {}
+          true, "linear.weight")),
+      has_bias_(with_bias) {
+  if (has_bias_) {
+    // Нулями, а не случайно. У torch.nn.Linear свободный член разыгрывается
+    // равномерно, но здесь он либо перезапишется чужими весами при импорте,
+    // либо обучается с нуля — и во втором случае нулевой старт означает, что
+    // слой начинается ровно линейным, без произвольного сдвига. Заодно это
+    // НЕ ТРАТИТ случайных чисел: поток rng остаётся тем же, что у слоя без
+    // свободного члена, и веса модели от появления этого признака не
+    // меняются.
+    bias_ =
+        Var::leaf(Tensor::zeros(Shape({out_features})), true, "linear.bias");
+  }
+}
 
 void Linear::drop_half() {
   // shrink_to_fit, а не только clear: у крупной модели копия занимает
@@ -120,9 +133,16 @@ Var Linear::forward(const Var& input) const {
     matrix.values = half_.data();
     matrix.rows = weight_.shape().dim(0);
     matrix.columns = weight_.shape().dim(1);
-    return Var::constant(ops::matmul_half(input.value(), matrix));
+    const Var half_result =
+        Var::constant(ops::matmul_half(input.value(), matrix));
+    return has_bias_ ? autograd::add(half_result, bias_) : half_result;
   }
-  const Var base = autograd::matmul(input, weight_);
+  // Порядок сложений задан и существен: сначала свободный член, потом
+  // адаптер. Складываются три числа, а в плавающей арифметике (a + b) + c и
+  // (a + c) + b — разные результаты, и разойдись здесь порядок между версиями,
+  // вес чекпоинта остался бы прежним, а ответы изменились бы.
+  const Var plain = autograd::matmul(input, weight_);
+  const Var base = has_bias_ ? autograd::add(plain, bias_) : plain;
   if (!has_lora_) {
     return base;
   }
@@ -139,6 +159,9 @@ void Linear::freeze() {
   // Значение остаётся, узел графа исчезает: градиент до веса больше не
   // доходит, и оптимизатор его не увидит.
   weight_ = Var::constant(weight_.value());
+  if (has_bias_) {
+    bias_ = Var::constant(bias_.value());
+  }
 }
 
 void Linear::enable_lora(int64_t rank, float alpha, Rng* rng) {
@@ -204,6 +227,13 @@ void Linear::collect(const std::string& prefix,
   parameter.value = &weight_;
   out->push_back(parameter);
 
+  if (has_bias_) {
+    NamedParameter bias;
+    bias.name = prefix + ".bias";
+    bias.value = &bias_;
+    out->push_back(bias);
+  }
+
   if (has_lora_) {
     NamedParameter a;
     a.name = prefix + ".lora_a";
@@ -219,9 +249,11 @@ void Linear::collect(const std::string& prefix,
 
 Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
   const int64_t d_model = config.d_model;
-  query_ = Linear(d_model, config.query_width(), config.init_std, rng);
-  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
-  value_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
+  // Свободные члены — у этих трёх и только у них; разбор в ModelConfig.
+  const bool bias = config.attention_qkv_bias;
+  query_ = Linear(d_model, config.query_width(), config.init_std, rng, bias);
+  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias);
+  value_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias);
   // Вход выходной проекции — то, что отдаёт внимание, а не d_model. У Llama
   // это одно и то же, а при самостоятельной размерности головы — нет.
   output_ =

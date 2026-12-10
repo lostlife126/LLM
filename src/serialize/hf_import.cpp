@@ -168,7 +168,7 @@ namespace {
 // Проверка общая у чтения и записи. Разойдясь, они дали бы модель, которая
 // записывается одним набором имён, а читается другим, — и круговая проверка,
 // на которой здесь всё держится, перестала бы что-либо значить.
-enum class Layout { kLlama, kQwen3, kQwen35 };
+enum class Layout { kLlama, kQwen2, kQwen3, kQwen35 };
 
 // Развилки, которых в чужом config.json нет вовсе, выбираются одним словом
 // model_type — то есть набором, а не по отдельности. Поэтому раскладка
@@ -188,6 +188,20 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                         "поворот позиций, SwiGLU и нормировку ПЕРЕД подслоем");
 
   const bool linear = shape.full_attention_period != 0;
+
+  // Свободные члены у проекций — признак только Qwen2 и Qwen2.5, и ни с чем
+  // другим он не сочетается: у Qwen3 и Qwen3.5 их нет вовсе
+  // (configuration_qwen3.py:75, attention_bias = False).
+  if (shape.attention_qkv_bias) {
+    LLM_CHECK_MSG(!shape.qk_norm && !shape.zero_centered_norm &&
+                      !shape.attention_output_gate && !linear,
+                  what << ": свободные члены у проекций бывают у Qwen2 и "
+                          "Qwen2.5, а там нет ни нормировки запросов с "
+                          "ключами, ни нулевого центра веса, ни вентиля на "
+                          "выходе внимания, ни линейных слоёв. Такого "
+                          "сочетания чужая раскладка не выражает");
+    return Layout::kQwen2;
+  }
 
   // Llama: ни одного из признаков и никаких линейных слоёв.
   if (!shape.qk_norm && !shape.zero_centered_norm &&
@@ -218,10 +232,11 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
            << (shape.attention_output_gate ? "есть" : "нет")
            << ", линейные слои " << (linear ? "есть" : "нет")
            << ". Эти признаки в чужом файле не записаны и следуют из одного "
-              "слова model_type, то есть наборами: пусто — llama, одна "
-              "нормировка запросов — qwen3, все три — qwen3_5_text. Прочие "
-              "наборы записать нечем, и прочитав такой файл, мы получили бы "
-              "не ту модель, которую записывали");
+              "слова model_type, то есть наборами: пусто — llama, свободные "
+              "члены у проекций — qwen2, одна нормировка запросов — qwen3, "
+              "все три — qwen3_5_text. Прочие наборы записать нечем, и "
+              "прочитав такой файл, мы получили бы не ту модель, которую "
+              "записывали");
   return Layout::kLlama;
 }
 
@@ -258,27 +273,41 @@ Tensor rows_to_conv(const Tensor& input) {
   return input.contiguous().reshape(Shape({input.dim(0), 1, input.dim(1)}));
 }
 
-// Вес нормировки запросов или ключей переставляется ТАК ЖЕ, как строки самой
-// проекции, и это не перестраховка.
+// Вектор, индексированный выходным каналом, переставляется ТАК ЖЕ, как строки
+// самой проекции. Это не перестраховка, и таких векторов два вида.
 //
-// Нормировка поэлементная: элемент веса с номером i умножает канал головы с
-// номером i. Строки проекции мы переставили, значит каналы нашего запроса
-// лежат в другом порядке, чем у них, — и неперестановленный вес умножал бы не
-// те каналы. Масштаб нормировки от перестановки при этом НЕ зависит (сумма
-// квадратов одна и та же), поэтому ошибка здесь ничего видимого не ломает:
-// модель работает и считает не то. Ровно тот случай, ради которого
-// перестановка вынесена в отдельную функцию и проверяется сама по себе.
+// Вес нормировки запросов или ключей: нормировка поэлементная, элемент веса с
+// номером i умножает канал головы с номером i. Строки проекции мы
+// переставили, значит каналы нашего запроса лежат в другом порядке, чем у
+// них, — и неперестановленный вес умножал бы не те каналы. Масштаб нормировки
+// от перестановки при этом НЕ зависит (сумма квадратов одна и та же), поэтому
+// ошибка здесь ничего видимого не ломает: модель работает и считает не то.
 //
-// Шаг головы здесь head_dim, а не ширина проекции запросов: вес один на все
-// головы, и вентиля нормировка не касается — у них она стоит ПОСЛЕ разделения
-// на запрос и вентиль (modeling_qwen3_5.py:863-868).
-Tensor permute_norm_weight(const Tensor& input, int64_t rotary, bool to_pairs) {
+// Свободный член проекции: он прибавляется к выходному каналу с тем же
+// номером, то есть ровно так же зависит от порядка каналов. Ловушка тут та же
+// и столь же тихая: формы сойдутся при любой перестановке.
+//
+// И тот и другой случай круговая проверка НЕ ловит: перестановка идёт одной и
+// той же функцией при записи и при чтении, и её пропуск сокращается. Поэтому
+// на оба стоят отдельные проверки против ожидаемого, выписанного в тесте.
+Tensor permute_channel_vector(const Tensor& input, int64_t heads,
+                              int64_t head_stride, int64_t rotary,
+                              bool to_pairs) {
   LLM_CHECK_EQ(input.rank(), 1);
   const int64_t width = input.dim(0);
+  LLM_CHECK_EQ(width, heads * head_stride);
   const Tensor column = input.contiguous().reshape(Shape({width, 1}));
-  const Tensor moved = to_pairs ? halves_to_pairs(column, 1, width, rotary)
-                                : pairs_to_halves(column, 1, width, rotary);
+  const Tensor moved =
+      to_pairs ? halves_to_pairs(column, heads, head_stride, rotary)
+               : pairs_to_halves(column, heads, head_stride, rotary);
   return moved.contiguous().reshape(Shape({width}));
+}
+
+// Вес нормировки: он один на все головы и вентиля не касается — у них
+// нормировка стоит ПОСЛЕ разделения на запрос и вентиль
+// (modeling_qwen3_5.py:863-868). Отсюда одна голова шагом во всю длину.
+Tensor permute_norm_weight(const Tensor& input, int64_t rotary, bool to_pairs) {
+  return permute_channel_vector(input, 1, input.dim(0), rotary, to_pairs);
 }
 
 // Имена чужой стороны. Собраны в одном месте не ради краткости: приставка
@@ -324,7 +353,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.zero_centered_norm == config.model.zero_centered_norm &&
           shape.attention_output_gate == config.model.attention_output_gate &&
           shape.full_attention_period == config.model.full_attention_period &&
-          shape.rope_rotary_dim == config.model.rope_rotary_dim,
+          shape.rope_rotary_dim == config.model.rope_rotary_dim &&
+          shape.attention_qkv_bias == config.model.attention_qkv_bias,
       "модель собрана с другими развилками, чем описано в "
       "config.json");
   if (shape.full_attention_period != 0) {
@@ -411,6 +441,26 @@ HfImportReport import_hf_weights(const SafeTensors& file,
               head_dim);
       transposed(from + "v_proj.weight", to + "value.weight");
       transposed(from + "o_proj.weight", to + "output.weight");
+      if (shape.attention_qkv_bias) {
+        // Свободные члены запроса и ключа переставляются вместе со своими
+        // строками, а у значения — нет: значения не вращаются вовсе, и
+        // перестановка там испортила бы веса.
+        const std::string q_bias = from + "q_proj.bias";
+        copy_into(permute_channel_vector(file.read(q_bias), shape.n_heads,
+                                         query_stride(shape), rotary, true),
+                  find_parameter(&parameters, to + "query.bias"), q_bias,
+                  &report.values_copied);
+        used.push_back(q_bias);
+
+        const std::string k_bias = from + "k_proj.bias";
+        copy_into(permute_channel_vector(file.read(k_bias), shape.n_kv_heads,
+                                         head_dim, rotary, true),
+                  find_parameter(&parameters, to + "key.bias"), k_bias,
+                  &report.values_copied);
+        used.push_back(k_bias);
+
+        plain(from + "v_proj.bias", to + "value.bias");
+      }
       if (shape.qk_norm) {
         // Веса нормировок — векторы длины head_dim, и переставляются они
         // вместе со строками проекций; разбор стоит у permute_norm_weight.
@@ -536,6 +586,22 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
               head_dim);
       transposed(from + "value.weight", to + "v_proj.weight");
       transposed(from + "output.weight", to + "o_proj.weight");
+      if (shape.attention_qkv_bias) {
+        NamedTensor q_bias;
+        q_bias.name = to + "q_proj.bias";
+        q_bias.value =
+            permute_channel_vector(take(from + "query.bias"), shape.n_heads,
+                                   query_stride(shape), rotary, false);
+        out.push_back(q_bias);
+
+        NamedTensor k_bias;
+        k_bias.name = to + "k_proj.bias";
+        k_bias.value = permute_channel_vector(
+            take(from + "key.bias"), shape.n_kv_heads, head_dim, rotary, false);
+        out.push_back(k_bias);
+
+        plain(from + "value.bias", to + "v_proj.bias");
+      }
       if (shape.qk_norm) {
         const std::string norms[2][2] = {
             {from + "query_norm", to + "q_norm.weight"},
@@ -610,7 +676,10 @@ std::string hf_config_json(const nn::ModelConfig& config) {
 
   const char* architecture = "LlamaForCausalLM";
   const char* type_name = "llama";
-  if (layout == Layout::kQwen3) {
+  if (layout == Layout::kQwen2) {
+    architecture = "Qwen2ForCausalLM";
+    type_name = "qwen2";
+  } else if (layout == Layout::kQwen3) {
     architecture = "Qwen3ForCausalLM";
     type_name = "qwen3";
   } else if (layout == Layout::kQwen35) {
@@ -621,7 +690,13 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   std::ostringstream out;
   out << "{\n";
   out << "  \"architectures\": [\"" << architecture << "\"],\n";
-  out << "  \"attention_bias\": false,\n";
+  if (layout != Layout::kQwen2) {
+    // Поля attention_bias класс Qwen2Config не объявляет вовсе
+    // (configuration_qwen2.py:60-80): свободные члены там зашиты в код, а не
+    // включаются полем. По той же причине, что и с mlp_bias, поля, которого
+    // нет в их описании, здесь не появляется.
+    out << "  \"attention_bias\": false,\n";
+  }
   if (qwen || config.attention_head_dim != 0) {
     // Их классы Qwen объявляют head_dim отдельным полем — для них он
     // записывается всегда, чтобы файл выглядел как настоящий. А если
