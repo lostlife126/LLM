@@ -1054,3 +1054,83 @@ LLM_TEST(Variants, LayerNormCentersAndScales) {
     LLM_EXPECT_NEAR(sum_squares / 16.0, 1.0, 1e-5);
   }
 }
+
+LLM_TEST(Variants, QwenPresetIsComparableToTinyAndKeepsTheirRatios) {
+  // Пресет в архитектуре Qwen3.5. Проверяется два разных утверждения, и оба
+  // важны.
+  //
+  // Первое: он сравним с tiny. Если размеры разойдутся, сравнение двух
+  // прогонов начнёт отвечать сразу на два вопроса — что даёт архитектура и
+  // что даёт размер, — и разделить их будет нечем.
+  //
+  // Второе: соотношения размерностей линейного внимания воспроизводят их, а
+  // не переписаны числами. У Qwen3.5 при d_model 4096 стоит 16 голов ключей
+  // по 128 и 32 головы значений по 128 (configuration_qwen3_5.py:100-104),
+  // то есть голов ключей столько же, сколько голов внимания, голов значений
+  // вдвое больше, размерность головы вдвое меньше, k_dim это половина
+  // d_model, а v_dim — целое d_model. Проверка записана соотношениями именно
+  // поэтому: по ней видно, откуда взялись числа.
+  const ModelConfig qwen = ModelConfig::by_name("qwen");
+  const ModelConfig tiny = ModelConfig::tiny();
+  qwen.validate();
+
+  LLM_CHECK(qwen == ModelConfig::qwen());
+
+  // Сравнимость: всё, кроме ширины FFN, совпадает.
+  LLM_CHECK_EQ(qwen.vocab_size, tiny.vocab_size);
+  LLM_CHECK_EQ(qwen.d_model, tiny.d_model);
+  LLM_CHECK_EQ(qwen.n_layers, tiny.n_layers);
+  LLM_CHECK_EQ(qwen.n_heads, tiny.n_heads);
+  LLM_CHECK_EQ(qwen.n_kv_heads, tiny.n_kv_heads);
+  LLM_CHECK_EQ(qwen.max_seq_len, tiny.max_seq_len);
+  LLM_CHECK_EQ(qwen.tie_embeddings, tiny.tie_embeddings);
+
+  const int64_t difference = qwen.parameter_count() - tiny.parameter_count();
+  const double relative =
+      static_cast<double>(difference < 0 ? -difference : difference) /
+      static_cast<double>(tiny.parameter_count());
+  LLM_CHECK_MSG(relative < 0.01, "параметров у qwen "
+                                     << qwen.parameter_count() << ", у tiny "
+                                     << tiny.parameter_count()
+                                     << " — расхождение " << relative * 100.0
+                                     << "%, сравнивать нельзя");
+  // Сторож непустоты: ширина FFN обязана ОТЛИЧАТЬСЯ, иначе совпадение числа
+  // параметров означало бы, что линейные слои ничего лишнего не стоят, — то
+  // есть что развилки не включены.
+  LLM_CHECK_MSG(qwen.ffn_hidden != tiny.ffn_hidden,
+                "ширина FFN совпала с tiny: лишняя стоимость линейных слоёв "
+                "ничем не оплачена");
+
+  // Развилки семейства.
+  LLM_CHECK(qwen.qk_norm);
+  LLM_CHECK(qwen.zero_centered_norm);
+  LLM_CHECK(qwen.attention_output_gate);
+  LLM_CHECK_EQ(qwen.full_attention_period, static_cast<int64_t>(4));
+
+  // Схема слоёв: полным оказывается последний слой группы.
+  LLM_CHECK(qwen.layer_kind(0) == llm::nn::LayerKind::kLinearAttention);
+  LLM_CHECK(qwen.layer_kind(1) == llm::nn::LayerKind::kLinearAttention);
+  LLM_CHECK(qwen.layer_kind(2) == llm::nn::LayerKind::kLinearAttention);
+  LLM_CHECK(qwen.layer_kind(3) == llm::nn::LayerKind::kAttention);
+
+  // Соотношения, прочитанные у них.
+  LLM_CHECK_EQ(qwen.linear_k_heads(), qwen.n_heads);
+  LLM_CHECK_EQ(qwen.linear_v_heads(), 2 * qwen.n_heads);
+  LLM_CHECK_EQ(qwen.linear_k_head_dim(), qwen.head_dim() / 2);
+  LLM_CHECK_EQ(qwen.linear_v_head_dim(), qwen.head_dim() / 2);
+  LLM_CHECK_EQ(qwen.linear_k_dim(), qwen.d_model / 2);
+  LLM_CHECK_EQ(qwen.linear_v_dim(), qwen.d_model);
+  // Четверть размерности головы — их partial_rotary_factor.
+  LLM_CHECK_EQ(qwen.rope_rotary_dim, qwen.head_dim() / 4);
+  LLM_CHECK_EQ(qwen.linear_conv_kernel, static_cast<int64_t>(4));
+
+  // И он работает: прямой проход даёт конечные логиты нужной формы.
+  Model model(qwen, 4242);
+  const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8};
+  const llm::Tensor logits = model.forward(ids, 2, 4).value();
+  LLM_CHECK(logits.shape() == llm::Shape({2, 4, qwen.vocab_size}));
+  for (int64_t i = 0; i < logits.numel(); ++i) {
+    LLM_CHECK_MSG(std::isfinite(logits.data()[i]),
+                  "логит " << i << " не конечен");
+  }
+}

@@ -285,6 +285,44 @@ ModelConfig ModelConfig::tiny() {
   return config;
 }
 
+ModelConfig ModelConfig::qwen() {
+  ModelConfig config;
+  // Всё до развилок — как у tiny, чтобы сравнение отвечало на один вопрос.
+  config.vocab_size = 4096;
+  config.d_model = 256;
+  config.n_layers = 4;
+  config.n_heads = 8;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 128;
+  // Единственное отличие в размерах: ширина FFN. Ею оплачена лишняя
+  // стоимость линейных слоёв, см. разбор в заголовке.
+  config.ffn_hidden = 576;
+
+  config.qk_norm = true;
+  config.zero_centered_norm = true;
+  config.attention_output_gate = true;
+  // Каждый четвёртый слой — полного внимания, как у них. При четырёх слоях
+  // это один полный и три линейных.
+  config.full_attention_period = 4;
+  // Четверть размерности головы, как у них (partial_rotary_factor = 0.25).
+  config.rope_rotary_dim = 8;
+
+  // Соотношения размерностей линейного внимания воспроизводят их, а не
+  // переписывают числа. У Qwen3.5 при d_model 4096 выходит 16 голов ключей по
+  // 128 и 32 головы значений по 128, то есть k_dim = d_model / 2 и
+  // v_dim = d_model, а голов ключей столько же, сколько голов внимания.
+  // Здесь то же: 8 голов ключей и 16 голов значений по 16 каналов, k_dim 128
+  // при d_model 256.
+  config.linear_key_heads = 8;
+  config.linear_value_heads = 16;
+  config.linear_key_head_dim = 16;
+  config.linear_value_head_dim = 16;
+  config.linear_conv_kernel = 4;
+
+  config.validate();
+  return config;
+}
+
 ModelConfig ModelConfig::small() {
   ModelConfig config;
   config.vocab_size = 8192;
@@ -337,9 +375,13 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
   if (name == "small") {
     return small();
   }
+  if (name == "qwen") {
+    return qwen();
+  }
   LLM_CHECK_MSG(false, "неизвестный пресет '"
                            << name
-                           << "', доступны: ablation, nano, tiny, small");
+                           << "', доступны: ablation, nano, tiny, small, "
+                              "qwen");
   return nano();
 }
 
