@@ -449,3 +449,48 @@ LLM_TEST(Pretokenize, EveryWhiteSpaceCodePointCountsAsSpace) {
   llm::append_utf8(0x200Bu, &zero_width);
   expect_split("a" + zero_width + "b", kGpt2, {"a", zero_width, "b"});
 }
+
+LLM_TEST(Pretokenize, QwenPatternIsNotOneOfOurs) {
+  // Образец Qwen3.5 — ТРЕТИЙ, и ни на один из двух известных он не похож
+  // настолько, чтобы их перепутать. Выписан он дословно из их исходника
+  // (tokenization_qwen3_5.py:25, PRETOKENIZE_REGEX).
+  //
+  // Отличий от образца GPT-4 три, и каждое меняет номера токенов:
+  //
+  //   * [\p{L}\p{M}]+ вместо \p{L}+ — комбинирующие знаки идут с буквой, а
+  //     не отдельным куском;
+  //   * \p{N} вместо \p{N}{1,3} — КАЖДАЯ цифра отдельным куском, то есть
+  //     «1234567» это семь кусков, а не три;
+  //   * [^\s\p{L}\p{M}\p{N}]+ вместо [^\s\p{L}\p{N}]+ — то же про знаки, с
+  //     другой стороны.
+  //
+  // Проверка нужна именно затем, чтобы этот образец никогда не оказался
+  // опознан как GPT-4. Ошибка была бы ровно того вида, о котором сказано в
+  // заголовке: модель получает не тот текст и отвечает связно и мимо.
+  const std::string qwen =
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
+      "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|"
+      "\\s+";
+
+  llm::PretokenizeRule rule = llm::PretokenizeRule::kGpt2;
+  LLM_CHECK_MSG(!llm::recognize_pretokenizer(qwen, &rule),
+                "образец Qwen3.5 опознан как свой — а он другой");
+
+  // Сторож непустоты: оба известных образца опознаются, то есть дело именно в
+  // этом выражении, а не в том, что опознание не работает вовсе.
+  LLM_CHECK(llm::recognize_pretokenizer(
+      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt2), &rule));
+  LLM_CHECK(rule == llm::PretokenizeRule::kGpt2);
+  LLM_CHECK(llm::recognize_pretokenizer(
+      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt4), &rule));
+  LLM_CHECK(rule == llm::PretokenizeRule::kGpt4);
+
+  // И отдельно: от образца GPT-4 он отличается не пробелами и не порядком
+  // ветвей, а содержанием — иначе стоило бы думать о нормализации записи.
+  const std::string gpt4 =
+      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt4);
+  LLM_CHECK(qwen.find("\\p{N}{1,3}") == std::string::npos);
+  LLM_CHECK(gpt4.find("\\p{N}{1,3}") != std::string::npos);
+  LLM_CHECK(qwen.find("\\p{M}") != std::string::npos);
+  LLM_CHECK(gpt4.find("\\p{M}") == std::string::npos);
+}

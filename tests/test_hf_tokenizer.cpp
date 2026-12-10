@@ -561,3 +561,30 @@ LLM_TEST(HfTokenizer, LongChunkIsNotQuadratic) {
                                   << " с против " << long_seconds
                                   << " с) — похоже, снова квадрат от длины");
 }
+
+LLM_TEST(HfTokenizer, RefusesNormalizerWeDoNotApply) {
+  // Нормализатор задаёт преобразование текста до разбиения, и до этой проверки
+  // поле не читалось вовсе: файл с нормализатором загружался молча и
+  // токенизировал иначе, чем у автора. У Qwen3.5 там NFC.
+  //
+  // Отказ, а не догадка, по той же причине, что и у незнакомого образца
+  // разбиения: неверная токенизация не падает и не выдаёт бессмыслицы.
+  std::string text = kTinyTokenizer;
+  const std::string from = "\"normalizer\": null";
+  const std::size_t at = text.find(from);
+  LLM_CHECK_MSG(at != std::string::npos, "в образце нет поля normalizer");
+
+  // Сторож непустоты: образец без нормализатора читается, иначе отказ ниже
+  // ничего не значил бы.
+  llm::HfTokenizer::parse(text, "образец");
+
+  text.replace(at, from.size(), "\"normalizer\": {\"type\": \"NFC\"}");
+  LLM_EXPECT_THROWS(llm::HfTokenizer::parse(text, "с NFC"));
+
+  // И любой другой, включая запись без типа: нормализации у нас нет никакой.
+  std::string other = kTinyTokenizer;
+  other.replace(
+      at, from.size(),
+      "\"normalizer\": {\"type\": \"Sequence\", \"normalizers\": []}");
+  LLM_EXPECT_THROWS(llm::HfTokenizer::parse(other, "с последовательностью"));
+}
