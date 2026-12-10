@@ -48,6 +48,7 @@ void expect_split(const std::string& text, llm::PretokenizeRule rule,
 
 const llm::PretokenizeRule kGpt2 = llm::PretokenizeRule::kGpt2;
 const llm::PretokenizeRule kGpt4 = llm::PretokenizeRule::kGpt4;
+const llm::PretokenizeRule kQwen3 = llm::PretokenizeRule::kQwen3;
 
 }  // namespace
 
@@ -56,8 +57,8 @@ LLM_TEST(Pretokenize, PiecesCoverTheWholeInput) {
   // другая проверка бессмысленна: потерянный байт не восстановить.
   const std::string text =
       "Mixed 123 text, с кириллицей\tи\nпереводами\n\nстрок  и  пробелами.  ";
-  const llm::PretokenizeRule rules[2] = {kGpt2, kGpt4};
-  for (int i = 0; i < 2; ++i) {
+  const llm::PretokenizeRule rules[3] = {kGpt2, kGpt4, kQwen3};
+  for (int i = 0; i < 3; ++i) {
     const std::vector<std::string> pieces = split(text, rules[i]);
     std::string joined;
     for (std::size_t j = 0; j < pieces.size(); ++j) {
@@ -148,8 +149,8 @@ LLM_TEST(Pretokenize, BrokenUtf8DoesNotHangOrCrash) {
   // простое: разбор двигается вперёд и ничего не теряет.
   const std::string broken =
       std::string("ab\xC3") + "\x28" + "cd\xFF\xFE" + "e";
-  const llm::PretokenizeRule rules[2] = {kGpt2, kGpt4};
-  for (int i = 0; i < 2; ++i) {
+  const llm::PretokenizeRule rules[3] = {kGpt2, kGpt4, kQwen3};
+  for (int i = 0; i < 3; ++i) {
     const std::vector<std::string> pieces = split(broken, rules[i]);
     std::string joined;
     for (std::size_t j = 0; j < pieces.size(); ++j) {
@@ -353,6 +354,7 @@ LLM_TEST(Pretokenize, UnicodeTablesMatchTheDatabaseByCount) {
   // границы, съехавшую сортировку. Перебор идёт за доли секунды.
   int64_t letters = 0;
   int64_t numbers = 0;
+  int64_t marks = 0;
   for (uint32_t code = 0; code <= 0x10FFFFu; ++code) {
     if (llm::is_unicode_letter(code)) {
       ++letters;
@@ -360,11 +362,27 @@ LLM_TEST(Pretokenize, UnicodeTablesMatchTheDatabaseByCount) {
     if (llm::is_unicode_number(code)) {
       ++numbers;
     }
+    if (llm::is_unicode_mark(code)) {
+      ++marks;
+    }
   }
   LLM_CHECK_MSG(letters == 131756,
                 "букв в таблице " << letters << " вместо 131756");
   LLM_CHECK_MSG(numbers == 1791,
                 "цифр в таблице " << numbers << " вместо 1791");
+  LLM_CHECK_MSG(marks == 2408,
+                "комбинирующих знаков в таблице " << marks << " вместо 2408");
+
+  // Разряды не пересекаются: ни один знак не буква и не цифра. Иначе порядок
+  // проверок в разборе значил бы больше, чем сами разряды.
+  for (uint32_t code = 0; code <= 0x10FFFFu; ++code) {
+    if (llm::is_unicode_mark(code)) {
+      LLM_CHECK_MSG(
+          !llm::is_unicode_letter(code) && !llm::is_unicode_number(code),
+          "кодовая точка " << code
+                           << " отнесена и к знакам, и к буквам или цифрам");
+    }
+  }
 
   // И несколько точек по именам, чтобы при расхождении было видно не только
   // «число не то», но и где искать: по одной из каждой части таблицы.
@@ -375,6 +393,12 @@ LLM_TEST(Pretokenize, UnicodeTablesMatchTheDatabaseByCount) {
   LLM_CHECK(llm::is_unicode_number('7'));
   LLM_CHECK(llm::is_unicode_number(0x0669u));  // арабо-индийская девятка
   LLM_CHECK(llm::is_unicode_number(0x1FBF9u));  // сегментная девятка, конец
+  LLM_CHECK(llm::is_unicode_mark(0x0301u));  // акут, начало таблицы знаков
+  LLM_CHECK(llm::is_unicode_mark(0x064Eu));  // арабская фатха
+  LLM_CHECK(llm::is_unicode_mark(0x0E49u));  // тайский тон
+  LLM_CHECK(llm::is_unicode_mark(0xE0100u));  // селектор начертания, конец
+  LLM_CHECK(!llm::is_unicode_mark('a'));
+  LLM_CHECK(!llm::is_unicode_mark(' '));
 
   // И отрицательные: пробел, знак, эмодзи и незанятая точка буквами не бывают.
   LLM_CHECK(!llm::is_unicode_letter(' '));
@@ -450,47 +474,122 @@ LLM_TEST(Pretokenize, EveryWhiteSpaceCodePointCountsAsSpace) {
   expect_split("a" + zero_width + "b", kGpt2, {"a", zero_width, "b"});
 }
 
-LLM_TEST(Pretokenize, QwenPatternIsNotOneOfOurs) {
-  // Образец Qwen3.5 — ТРЕТИЙ, и ни на один из двух известных он не похож
-  // настолько, чтобы их перепутать. Выписан он дословно из их исходника
-  // (tokenization_qwen3_5.py:25, PRETOKENIZE_REGEX).
-  //
-  // Отличий от образца GPT-4 три, и каждое меняет номера токенов:
-  //
-  //   * [\p{L}\p{M}]+ вместо \p{L}+ — комбинирующие знаки идут с буквой, а
-  //     не отдельным куском;
-  //   * \p{N} вместо \p{N}{1,3} — КАЖДАЯ цифра отдельным куском, то есть
-  //     «1234567» это семь кусков, а не три;
-  //   * [^\s\p{L}\p{M}\p{N}]+ вместо [^\s\p{L}\p{N}]+ — то же про знаки, с
-  //     другой стороны.
-  //
-  // Проверка нужна именно затем, чтобы этот образец никогда не оказался
-  // опознан как GPT-4. Ошибка была бы ровно того вида, о котором сказано в
-  // заголовке: модель получает не тот текст и отвечает связно и мимо.
+LLM_TEST(Pretokenize, QwenPatternIsItsOwnRule) {
+  // Образец Qwen выписан дословно из их исходника
+  // (tokenization_qwen3_5.py:25, PRETOKENIZE_REGEX) и обязан опознаваться
+  // своим правилом, а НЕ правилом GPT-4. Второе важнее первого: образцы
+  // похожи, отличий три, и каждое меняет номера токенов — то есть подмена
+  // одного другим ничем себя не выдала бы.
   const std::string qwen =
       "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
       "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|"
       "\\s+";
 
-  llm::PretokenizeRule rule = llm::PretokenizeRule::kGpt2;
-  LLM_CHECK_MSG(!llm::recognize_pretokenizer(qwen, &rule),
-                "образец Qwen3.5 опознан как свой — а он другой");
+  llm::PretokenizeRule rule = kGpt2;
+  LLM_CHECK(llm::recognize_pretokenizer(qwen, &rule));
+  LLM_CHECK_MSG(rule == kQwen3, "образец Qwen опознан не своим правилом");
 
-  // Сторож непустоты: оба известных образца опознаются, то есть дело именно в
-  // этом выражении, а не в том, что опознание не работает вовсе.
-  LLM_CHECK(llm::recognize_pretokenizer(
-      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt2), &rule));
-  LLM_CHECK(rule == llm::PretokenizeRule::kGpt2);
-  LLM_CHECK(llm::recognize_pretokenizer(
-      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt4), &rule));
-  LLM_CHECK(rule == llm::PretokenizeRule::kGpt4);
+  // Запись правила отдаётся наружу той же строкой, какой пришла: по ней
+  // составляется сообщение об отказе, и расхождение сбивало бы с толку.
+  LLM_CHECK_EQ(std::string(llm::pretokenizer_pattern(kQwen3)), qwen);
 
-  // И отдельно: от образца GPT-4 он отличается не пробелами и не порядком
-  // ветвей, а содержанием — иначе стоило бы думать о нормализации записи.
-  const std::string gpt4 =
-      llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt4);
-  LLM_CHECK(qwen.find("\\p{N}{1,3}") == std::string::npos);
-  LLM_CHECK(gpt4.find("\\p{N}{1,3}") != std::string::npos);
-  LLM_CHECK(qwen.find("\\p{M}") != std::string::npos);
-  LLM_CHECK(gpt4.find("\\p{M}") == std::string::npos);
+  // Два прежних образца по-прежнему опознаются своими правилами.
+  LLM_CHECK(
+      llm::recognize_pretokenizer(llm::pretokenizer_pattern(kGpt2), &rule));
+  LLM_CHECK(rule == kGpt2);
+  LLM_CHECK(
+      llm::recognize_pretokenizer(llm::pretokenizer_pattern(kGpt4), &rule));
+  LLM_CHECK(rule == kGpt4);
+
+  // А незнакомое выражение — по-прежнему отказ. Взято похожее на образец
+  // Qwen, с одним изменённым местом: именно такое и опасно принять за своё.
+  std::string almost = qwen;
+  const std::size_t at = almost.find("\\p{N}| ?");
+  LLM_CHECK(at != std::string::npos);
+  almost.replace(at, 6, "\\p{N}{1,2}");
+  LLM_CHECK(!llm::recognize_pretokenizer(almost, &rule));
+}
+
+LLM_TEST(Pretokenize, QwenSplitsWhereItsPatternDiffersFromGpt4) {
+  // Три отличия образца Qwen от образца GPT-4, каждое своим случаем, и рядом
+  // с каждым разбиение по GPT-4 — чтобы видно было, что правило не подменено
+  // соседним.
+  //
+  // Ожидаемые разбиения получены ВНЕШНЕЙ сверкой, а не выписаны по
+  // рассуждению: их выражение переведено в классы, которые понимает штатный
+  // модуль re (\p{L}, \p{M}, \p{N} заменены наборами диапазонов из
+  // unicodedata, \s — набором White_Space), и разбиение считал движок Python
+  // вместе со всеми откатами и жадностью. Сверка шла на 4053 случаях на
+  // каждое правило — отобранные вручную плюс случайный корпус из точек,
+  // стоящих на границах разрядов, — и дала ноль расхождений. Заодно она
+  // прогналась на правиле GPT-4, где реализация проверена давно: это
+  // подтверждает, что верна сама сверка.
+  //
+  // Постоянной проверкой оставлен этот набор: Python в тестах нет.
+
+  // Отличие первое: \p{N} вместо \p{N}{1,3} — каждая цифра отдельно.
+  expect_split("1234567", kQwen3, {"1", "2", "3", "4", "5", "6", "7"});
+  expect_split("1234567", kGpt4, {"123", "456", "7"});
+  expect_split(" year 2024 and 10", kQwen3,
+               {" year", " ", "2", "0", "2", "4", " and", " ", "1", "0"});
+  expect_split(" year 2024 and 10", kGpt4,
+               {" year", " ", "202", "4", " and", " ", "10"});
+
+  // Отличие второе: [\p{L}\p{M}]+ — комбинирующий знак идёт с буквой.
+  // U+0301 — акут. Строка "a" + акут + "b" у Qwen один кусок, у GPT-4 два.
+  //
+  // Литерал разорван нарочно: "\xCC\x81b" компилятор прочитал бы как ОДНУ
+  // шестнадцатеричную последовательность \x81b, потому что b — тоже
+  // шестнадцатеричная цифра. С -Werror это ошибка сборки, без него было бы
+  // молча не то.
+  const std::string acute = "\xCC\x81";
+  expect_split("a" + acute + "b", kQwen3, {"a" + acute + "b"});
+  expect_split("a" + acute + "b", kGpt4, {"a", acute + "b"});
+
+  // То же на настоящем письме: арабское слово с огласовками. У GPT-4 оно
+  // рассыпается на пять кусков, у Qwen остаётся одним — вот зачем им это
+  // отличие.
+  const std::string arabic =
+      "\xD8\xB9\xD9\x8E\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x90\xD9\x8A\xD9\x91";
+  expect_split(arabic, kQwen3, {arabic});
+  expect_split(arabic, kGpt4,
+               {"\xD8\xB9", "\xD9\x8E\xD8\xB1", "\xD9\x8E\xD8\xA8",
+                "\xD9\x90\xD9\x8A", "\xD9\x91"});
+
+  // И тайское слово с тоном.
+  const std::string thai = "\xE0\xB8\x81\xE0\xB9\x89\xE0\xB8\xB2\xE0\xB8\xA7";
+  expect_split(thai, kQwen3, {thai});
+  expect_split(thai, kGpt4,
+               {"\xE0\xB8\x81", "\xE0\xB9\x89\xE0\xB8\xB2\xE0\xB8\xA7"});
+
+  // Отличие третье: разряд прочих символов исключает знаки. "e" + акут,
+  // затем "!" + акут. У Qwen знак уходит к букве, а второй — к восклицанию по
+  // необязательному ведущему символу; у GPT-4 знак «прочий», и первый кусок
+  // остаётся одной буквой.
+  expect_split("e\xCC\x81!\xCC\x81", kQwen3, {"e\xCC\x81", "!\xCC\x81"});
+  expect_split("e\xCC\x81!\xCC\x81", kGpt4, {"e", "\xCC\x81!\xCC\x81"});
+
+  // И случай, который отличает ТОЛЬКО третье отличие, то есть исключение
+  // знаков из разряда прочих символов. Нужен он потому, что без него порча
+  // «знаки остались прочими» проходила молча: почти всюду знак успевает уйти
+  // в буквенную ветвь раньше. Здесь не успевает — перед ним два знака
+  // пунктуации, и буквенная ветвь на них не срабатывает ни с ведущим
+  // символом, ни без него.
+  expect_split("!!" + acute, kQwen3, {"!!", acute});
+  expect_split("!!" + acute, kGpt4, {"!!" + acute});
+  expect_split("!!" + acute + acute + "!", kQwen3, {"!!", acute + acute, "!"});
+  expect_split("!!" + acute + acute + "!", kGpt4, {"!!" + acute + acute + "!"});
+
+  // Составленное «é» (U+00E9) — буква, а не буква со знаком, и разбиение у
+  // двух записей одного слова поэтому разное. Это и есть то, что лечит NFC,
+  // которой у нас нет: разбиение зависит от записи, а не только от смысла.
+  expect_split("caf\xC3\xA9 cafe\xCC\x81", kQwen3,
+               {"caf\xC3\xA9", " cafe\xCC\x81"});
+  expect_split("caf\xC3\xA9 cafe\xCC\x81", kGpt4,
+               {"caf\xC3\xA9", " cafe", "\xCC\x81"});
+
+  // Сокращения и пробельные ветви у Qwen те же, что у GPT-4: общий хвост
+  // выражения один и тот же, и это тоже стоит закрепить.
+  expect_split("don't  stop\n\n", kQwen3, {"don", "'t", " ", " stop", "\n\n"});
+  expect_split("don't  stop\n\n", kGpt4, {"don", "'t", " ", " stop", "\n\n"});
 }

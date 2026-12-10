@@ -2,10 +2,14 @@
 """Генератор таблиц категорий Unicode для предтокенизации.
 
 Зачем он есть. Предтокенизаторы чужих моделей задаются регулярным выражением
-с классами \\p{L} и \\p{N} — «любая буква», «любая цифра». std::regex не
-понимает их ни в одной версии стандарта (проверено вплоть до C++20: \\p{L}
-отвергается как ошибка, а [[:alpha:]] берёт только ASCII). Значит нужны сами
-диапазоны.
+с классами \\p{L}, \\p{N} и \\p{M} — «любая буква», «любая цифра», «любой
+комбинирующий знак». std::regex не понимает их ни в одной версии стандарта
+(проверено вплоть до C++20: \\p{L} отвергается как ошибка, а [[:alpha:]] берёт
+только ASCII). Значит нужны сами диапазоны.
+
+Про \\p{M} отдельно: этот класс понадобился образцу Qwen3.5, где буквенный
+кусок задан как [\\p{L}\\p{M}]+, то есть комбинирующий знак идёт с буквой, а
+не отдельным куском. У образцов GPT-2 и GPT-4 этого класса нет вовсе.
 
 Выписывать их руками нельзя — их под восемьсот. Поэтому таблица генерируется
 из базы Unicode, которая идёт в составе Python, и результат кладётся в
@@ -50,11 +54,15 @@ def emit(name, table):
 
 letters = ranges(lambda c: unicodedata.category(chr(c)).startswith("L"))
 numbers = ranges(lambda c: unicodedata.category(chr(c)).startswith("N"))
+marks = ranges(lambda c: unicodedata.category(chr(c)).startswith("M"))
 
 print("// Сгенерировано tools/gen_unicode_tables.py — руками не править.")
 print("//")
 print("// База Unicode %s (модуль unicodedata из Python)." % unicodedata.unidata_version)
-print("// Диапазонов букв: %d, цифр: %d." % (len(letters), len(numbers)))
+print(
+    "// Диапазонов букв: %d, цифр: %d, комбинирующих знаков: %d."
+    % (len(letters), len(numbers), len(marks))
+)
 print("")
 print('#include "tokenizer/unicode_tables.h"')
 print("")
@@ -70,6 +78,7 @@ print("};")
 print("")
 emit("Letters", letters)
 emit("Numbers", numbers)
+emit("Marks", marks)
 print("bool in_table(const CodeRange* table, std::size_t count, uint32_t code) {")
 print("  // Двоичный поиск: диапазоны не пересекаются и идут по возрастанию.")
 print("  std::size_t low = 0;")
@@ -95,6 +104,10 @@ print("}")
 print("")
 print("bool is_unicode_number(uint32_t code) {")
 print("  return in_table(kNumbers, sizeof(kNumbers) / sizeof(kNumbers[0]), code);")
+print("}")
+print("")
+print("bool is_unicode_mark(uint32_t code) {")
+print("  return in_table(kMarks, sizeof(kMarks) / sizeof(kMarks[0]), code);")
 print("}")
 print("")
 print("}  // namespace llm")

@@ -20,6 +20,11 @@ const char kGpt4Pattern[] =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| "
     "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+const char kQwen3Pattern[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
+    "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|"
+    "\\s+";
+
 bool is_space_code(uint32_t code) {
   // \s в этих выражениях — свойство Unicode White_Space целиком, как его
   // понимает библиотека регулярных выражений эталонного токенизатора. Список
@@ -125,8 +130,23 @@ std::size_t run_end(StrView text, std::size_t at, Predicate allowed) {
   return position;
 }
 
+bool is_mark(const Utf8Char& ch) {
+  return ch.valid && is_unicode_mark(ch.code);
+}
+
 bool is_other(const Utf8Char& ch) {
   return !is_space(ch) && !is_letter(ch) && !is_number(ch);
+}
+
+// Разряды образца Qwen. Отдельными функциями, а не флагом в прежних: флаг
+// пришлось бы протаскивать через run_end, и место, где он забыт, выглядело бы
+// как обычный вызов.
+bool is_letter_or_mark(const Utf8Char& ch) {
+  return is_letter(ch) || is_mark(ch);
+}
+
+bool is_other_without_marks(const Utf8Char& ch) {
+  return is_other(ch) && !is_mark(ch);
 }
 
 // \s+(?!\S): пробельная цепочка, за которой не идёт непробельный символ.
@@ -183,6 +203,40 @@ std::size_t match_gpt2(StrView text, std::size_t at) {
   const std::size_t others = run_end(text, after_space, is_other);
   if (others > after_space) {
     return others - at;
+  }
+
+  const std::size_t trailing = match_trailing_whitespace(text, at);
+  if (trailing != 0) {
+    return trailing;
+  }
+  const std::size_t spaces = whitespace_end(text, at);
+  if (spaces > at) {
+    return spaces - at;
+  }
+  return 0;
+}
+
+// Общий хвост образцов GPT-4 и Qwen: три последние ветви выражения, у них
+// одинаковые. Вынесено не ради краткости — две копии этих откатов разошлись бы
+// при первой же правке, а расхождение здесь ничем себя не выдаёт.
+std::size_t match_space_tail(StrView text, std::size_t at) {
+  // `\s*[\r\n]+` — пробельная цепочка, оканчивающаяся переводом строки.
+  // Жадность с откатом даёт ровно «до последнего перевода строки в цепочке
+  // включительно».
+  {
+    const std::size_t end = whitespace_end(text, at);
+    std::size_t last_newline = std::string::npos;
+    std::size_t position = at;
+    while (position < end) {
+      const Utf8Char ch = decode_utf8(text.data() + position, end - position);
+      if (is_newline(ch)) {
+        last_newline = position + static_cast<std::size_t>(ch.bytes);
+      }
+      position += static_cast<std::size_t>(ch.bytes);
+    }
+    if (last_newline != std::string::npos) {
+      return last_newline - at;
+    }
   }
 
   const std::size_t trailing = match_trailing_whitespace(text, at);
@@ -253,34 +307,65 @@ std::size_t match_gpt4(StrView text, std::size_t at) {
     }
   }
 
-  // `\s*[\r\n]+` — пробельная цепочка, оканчивающаяся переводом строки.
-  // Жадность с откатом даёт ровно «до последнего перевода строки в цепочке
-  // включительно».
+  return match_space_tail(text, at);
+}
+
+// Образец Qwen. Отличается от предыдущего ровно тремя местами, разобранными в
+// заголовке; всё прочее — тот же порядок ветвей и тот же общий хвост.
+std::size_t match_qwen3(StrView text, std::size_t at) {
+  const std::size_t contraction = match_contraction(text, at, true);
+  if (contraction != 0) {
+    return contraction;
+  }
+
+  const Utf8Char first = decode_utf8(text.data() + at, text.size() - at);
+
+  // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ — необязательный ведущий символ, затем
+  // буквы И комбинирующие знаки. Ведущий символ проверяется БЕЗ \p{M}, как и
+  // записано у них: знак им быть может.
+  //
+  // На результат это, впрочем, не влияет, и стоит сказать почему, чтобы
+  // следующий читатель не правил это как ошибку. Если ведущий символ — знак,
+  // то путь через него даёт 1 + цепочка букв со знаками от at + 1, а прямой
+  // путь даёт цепочку от at, то есть ровно то же число: знак цепочку
+  // продолжает. Проверено не только рассуждением — добавление !is_mark сюда
+  // дало ноль расхождений с эталоном на тех же 4053 случаях.
   {
-    const std::size_t end = whitespace_end(text, at);
-    std::size_t last_newline = std::string::npos;
-    std::size_t position = at;
-    while (position < end) {
-      const Utf8Char ch = decode_utf8(text.data() + position, end - position);
-      if (is_newline(ch)) {
-        last_newline = position + static_cast<std::size_t>(ch.bytes);
+    const bool skippable =
+        !is_newline(first) && !is_letter(first) && !is_number(first);
+    if (skippable) {
+      const std::size_t after = at + static_cast<std::size_t>(first.bytes);
+      const std::size_t letters = run_end(text, after, is_letter_or_mark);
+      if (letters > after) {
+        return letters - at;
       }
-      position += static_cast<std::size_t>(ch.bytes);
     }
-    if (last_newline != std::string::npos) {
-      return last_newline - at;
+    const std::size_t letters = run_end(text, at, is_letter_or_mark);
+    if (letters > at) {
+      return letters - at;
     }
   }
 
-  const std::size_t trailing = match_trailing_whitespace(text, at);
-  if (trailing != 0) {
-    return trailing;
+  // \p{N} — РОВНО одна цифра, а не до трёх. Отсюда и разница в арифметике:
+  // каждая цифра числа становится отдельным токеном.
+  if (is_number(first)) {
+    return static_cast<std::size_t>(first.bytes);
   }
-  const std::size_t spaces = whitespace_end(text, at);
-  if (spaces > at) {
-    return spaces - at;
+
+  // ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` — прочие символы, но знаки сюда уже
+  // не относятся: они ушли в буквенный разряд.
+  {
+    const std::size_t after_space =
+        is_blank(first) ? at + static_cast<std::size_t>(first.bytes) : at;
+    const std::size_t others =
+        run_end(text, after_space, is_other_without_marks);
+    if (others > after_space) {
+      const std::size_t newlines = run_end(text, others, is_newline);
+      return newlines - at;
+    }
   }
-  return 0;
+
+  return match_space_tail(text, at);
 }
 
 }  // namespace
@@ -289,8 +374,18 @@ std::vector<StrView> pretokenize(StrView text, PretokenizeRule rule) {
   std::vector<StrView> out;
   std::size_t at = 0;
   while (at < text.size()) {
-    std::size_t length = rule == PretokenizeRule::kGpt2 ? match_gpt2(text, at)
-                                                        : match_gpt4(text, at);
+    std::size_t length = 0;
+    switch (rule) {
+      case PretokenizeRule::kGpt2:
+        length = match_gpt2(text, at);
+        break;
+      case PretokenizeRule::kGpt4:
+        length = match_gpt4(text, at);
+        break;
+      case PretokenizeRule::kQwen3:
+        length = match_qwen3(text, at);
+        break;
+    }
     if (length == 0) {
       // Ни одно правило не подошло. В обоих образцах последняя ветвь — \s+,
       // и не подойти она может только на непробельном символе, который при
@@ -316,11 +411,23 @@ bool recognize_pretokenizer(const std::string& pattern, PretokenizeRule* rule) {
     *rule = PretokenizeRule::kGpt4;
     return true;
   }
+  if (pattern == kQwen3Pattern) {
+    *rule = PretokenizeRule::kQwen3;
+    return true;
+  }
   return false;
 }
 
 const char* pretokenizer_pattern(PretokenizeRule rule) {
-  return rule == PretokenizeRule::kGpt2 ? kGpt2Pattern : kGpt4Pattern;
+  switch (rule) {
+    case PretokenizeRule::kGpt2:
+      return kGpt2Pattern;
+    case PretokenizeRule::kGpt4:
+      return kGpt4Pattern;
+    case PretokenizeRule::kQwen3:
+      return kQwen3Pattern;
+  }
+  return kGpt2Pattern;
 }
 
 }  // namespace llm

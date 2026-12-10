@@ -12,6 +12,7 @@
 
 #include "testing.h"
 #include "tokenizer/hf_tokenizer.h"
+#include "tokenizer/pretokenize.h"
 
 namespace {
 
@@ -587,4 +588,45 @@ LLM_TEST(HfTokenizer, RefusesNormalizerWeDoNotApply) {
       at, from.size(),
       "\"normalizer\": {\"type\": \"Sequence\", \"normalizers\": []}");
   LLM_EXPECT_THROWS(llm::HfTokenizer::parse(other, "с последовательностью"));
+}
+
+LLM_TEST(HfTokenizer, ReadsQwenPretokenizerFromTheFile) {
+  // Образец Qwen в файле записан внутри Sequence: Split по выражению, затем
+  // ByteLevel без своего выражения (их tokenization_qwen3_5.py:68-79). Такую
+  // форму чтение уже понимало; проверяется, что само выражение опознаётся и
+  // доходит до правила.
+  const std::string qwen_pattern =
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{L}"
+      "\\\\p{M}]+|"
+      "\\\\p{N}| "
+      "?[^\\\\s\\\\p{L}\\\\p{M}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|"
+      "\\\\s+(?!\\\\S)|\\\\s+";
+
+  std::string text = kTinyTokenizer;
+  const std::string from =
+      "\"pre_tokenizer\": {\n"
+      "    \"type\": \"ByteLevel\",\n"
+      "    \"add_prefix_space\": false,\n"
+      "    \"use_regex\": true\n"
+      "  }";
+  const std::size_t at = text.find(from);
+  LLM_CHECK_MSG(at != std::string::npos, "в образце нет предтокенизатора");
+  text.replace(at, from.size(),
+               "\"pre_tokenizer\": {\"type\": \"Sequence\", "
+               "\"pretokenizers\": [{\"type\": \"Split\", \"pattern\": "
+               "{\"Regex\": \"" +
+                   qwen_pattern +
+                   "\"}, \"behavior\": \"Isolated\", \"invert\": false}, "
+                   "{\"type\": \"ByteLevel\", \"add_prefix_space\": false, "
+                   "\"use_regex\": false}]}");
+
+  const llm::HfTokenizer tokenizer = llm::HfTokenizer::parse(text, "Qwen");
+  LLM_CHECK(tokenizer.rule() == llm::PretokenizeRule::kQwen3);
+  LLM_CHECK(!tokenizer.add_prefix_space());
+
+  // Сторож непустоты: в исходном образце правило другое, то есть проверка
+  // выше различает образцы, а не просто читает значение по умолчанию.
+  const llm::HfTokenizer plain =
+      llm::HfTokenizer::parse(kTinyTokenizer, "образец");
+  LLM_CHECK(plain.rule() == llm::PretokenizeRule::kGpt2);
 }
