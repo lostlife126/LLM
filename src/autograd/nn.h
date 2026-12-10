@@ -26,6 +26,13 @@ Var layer_norm(const Var& input, const Var& weight, const Var& bias, float eps);
 Var softmax(const Var& input);
 Var sigmoid(const Var& input);
 
+// Причинная свёртка по времени, по каналам; разбор — в ops/causal_conv.h.
+// Состояние, как и у дельта-правила, передаётся тензором: оно из кэша, а через
+// кэш градиента нет.
+Var causal_conv1d(const Var& input, const Var& weight,
+                  const Tensor& state = Tensor(),
+                  Tensor* final_state = nullptr);
+
 // Линейное внимание с гейтовым дельта-правилом; разбор правила — в
 // ops/delta_rule.h.
 //

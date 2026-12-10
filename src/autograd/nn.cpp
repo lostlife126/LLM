@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "core/check.h"
+#include "ops/causal_conv.h"
 #include "ops/delta_rule.h"
 #include "ops/elementwise.h"
 #include "ops/embedding.h"
@@ -124,6 +125,45 @@ Var softmax(const Var& input) {
       [node, saved_output](const Tensor& grad) {
         node->accumulate(ops::softmax_backward(grad, saved_output));
       });
+}
+
+Var causal_conv1d(const Var& input, const Var& weight, const Tensor& state,
+                  Tensor* final_state) {
+  Tensor out =
+      ops::causal_conv1d(input.value(), weight.value(), state, final_state);
+  if (!grad_enabled() || (!input.requires_grad() && !weight.requires_grad())) {
+    return Var::constant(std::move(out));
+  }
+
+  const NodePtr input_node = input.requires_grad() ? input.node() : nullptr;
+  const NodePtr weight_node = weight.requires_grad() ? weight.node() : nullptr;
+  std::vector<NodePtr> parents;
+  if (input_node) {
+    parents.push_back(input_node);
+  }
+  if (weight_node) {
+    parents.push_back(weight_node);
+  }
+
+  const Tensor saved_input = input.value();
+  const Tensor saved_weight = weight.value();
+  const Tensor saved_state = state;
+
+  return Var::from_op(std::move(out), "causal_conv1d", std::move(parents),
+                      [input_node, weight_node, saved_input, saved_weight,
+                       saved_state](const Tensor& grad) {
+                        Tensor grad_input;
+                        Tensor grad_weight;
+                        ops::causal_conv1d_backward(
+                            grad, saved_input, saved_weight, saved_state,
+                            &grad_input, &grad_weight, nullptr);
+                        if (input_node) {
+                          input_node->accumulate(std::move(grad_input));
+                        }
+                        if (weight_node) {
+                          weight_node->accumulate(std::move(grad_weight));
+                        }
+                      });
 }
 
 Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
