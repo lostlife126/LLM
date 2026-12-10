@@ -168,8 +168,18 @@ namespace {
 // Проверка общая у чтения и записи. Разойдясь, они дали бы модель, которая
 // записывается одним набором имён, а читается другим, — и круговая проверка,
 // на которой здесь всё держится, перестала бы что-либо значить.
-enum class Layout { kLlama, kQwen35 };
+enum class Layout { kLlama, kQwen3, kQwen35 };
 
+// Развилки, которых в чужом config.json нет вовсе, выбираются одним словом
+// model_type — то есть набором, а не по отдельности. Поэтому раскладка
+// определяется перечислением ИМЕНО наборов, а не проверкой каждого признака
+// сам по себе: признак, включённый в одиночку, чужой файл не выражает никак.
+//
+// Первая версия этой проверки требовала, чтобы при любом из трёх признаков
+// были включены все три. Это оказалось слишком узко: у Qwen3 нормировка
+// запросов с ключами есть (modeling_qwen3.py:229-230), а нулевого центра и
+// вентиля нет — и запись такой модели отказывала, хотя сама модель
+// совершенно законна. Отсюда третий набор.
 Layout check_layout(const nn::ModelConfig& shape, const char* what) {
   LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
                     shape.position == nn::PositionKind::kRope &&
@@ -177,26 +187,42 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                 what << ": чужая раскладка описывает только RMS-нормировку, "
                         "поворот позиций, SwiGLU и нормировку ПЕРЕД подслоем");
 
-  // Три развилки, которых в чужом config.json нет вовсе: они следуют из одного
-  // слова model_type и включаются все сразу. Поэтому смесь вида «нулевой центр
-  // есть, вентиля нет» записать в чужом формате нельзя — прочитав такой файл,
-  // мы получили бы не ту модель, которую записывали. Линейные слои сюда же:
-  // у Llama их не бывает.
-  const bool needs_qwen = shape.qk_norm || shape.zero_centered_norm ||
-                          shape.attention_output_gate ||
-                          shape.full_attention_period != 0;
-  if (!needs_qwen) {
+  const bool linear = shape.full_attention_period != 0;
+
+  // Llama: ни одного из признаков и никаких линейных слоёв.
+  if (!shape.qk_norm && !shape.zero_centered_norm &&
+      !shape.attention_output_gate && !linear) {
     return Layout::kLlama;
   }
+  // Qwen3: только нормировка запросов с ключами. Нормировка там обычная, с
+  // весом от единицы, и линейных слоёв не бывает.
+  if (shape.qk_norm && !shape.zero_centered_norm &&
+      !shape.attention_output_gate && !linear) {
+    return Layout::kQwen3;
+  }
+  // Qwen3.5: все три признака. Линейные слои при этом могут быть, а могут и
+  // не быть — схема слоёв записывается отдельно, списком.
+  if (shape.qk_norm && shape.zero_centered_norm &&
+      shape.attention_output_gate) {
+    return Layout::kQwen35;
+  }
+
   LLM_CHECK_MSG(
-      shape.qk_norm && shape.zero_centered_norm && shape.attention_output_gate,
-      what << ": нормировка запросов с ключами, нулевой центр веса нормировки "
-              "и вентиль на выходе внимания в чужом файле не записаны и "
-              "следуют из model_type все сразу. Здесь включены не все ("
-           << shape.qk_norm << ", " << shape.zero_centered_norm << ", "
-           << shape.attention_output_gate
-           << "), и такую смесь чужая раскладка не выражает");
-  return Layout::kQwen35;
+      false,
+      what << ": набор развилок чужая раскладка не выражает. Нормировка "
+              "запросов с ключами "
+           << (shape.qk_norm ? "есть" : "нет") << ", нулевой центр веса "
+           << (shape.zero_centered_norm ? "есть" : "нет")
+           << ", вентиль на "
+              "выходе внимания "
+           << (shape.attention_output_gate ? "есть" : "нет")
+           << ", линейные слои " << (linear ? "есть" : "нет")
+           << ". Эти признаки в чужом файле не записаны и следуют из одного "
+              "слова model_type, то есть наборами: пусто — llama, одна "
+              "нормировка запросов — qwen3, все три — qwen3_5_text. Прочие "
+              "наборы записать нечем, и прочитав такой файл, мы получили бы "
+              "не ту модель, которую записывали");
+  return Layout::kLlama;
 }
 
 // Сколько первых координат головы поворачивается. Ноль в поле означает всю
@@ -576,12 +602,25 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
-  const bool qwen = layout == Layout::kQwen35;
+  // Qwen3 и Qwen3.5 отличаются набором развилок, но почти всем остальным
+  // похожи: имена весов те же, head_dim объявляется полем, mlp_bias их классы
+  // не объявляют. Поэтому где можно — одно условие на оба семейства.
+  const bool qwen = layout != Layout::kLlama;
+  const bool hybrid = layout == Layout::kQwen35;
+
+  const char* architecture = "LlamaForCausalLM";
+  const char* type_name = "llama";
+  if (layout == Layout::kQwen3) {
+    architecture = "Qwen3ForCausalLM";
+    type_name = "qwen3";
+  } else if (layout == Layout::kQwen35) {
+    architecture = "Qwen3_5ForCausalLM";
+    type_name = "qwen3_5_text";
+  }
 
   std::ostringstream out;
   out << "{\n";
-  out << "  \"architectures\": [\""
-      << (qwen ? "Qwen3_5ForCausalLM" : "LlamaForCausalLM") << "\"],\n";
+  out << "  \"architectures\": [\"" << architecture << "\"],\n";
   out << "  \"attention_bias\": false,\n";
   if (qwen) {
     // Их класс объявляет head_dim отдельным полем, а у нас он выводится
@@ -595,7 +634,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   if (qwen) {
     // Схема слоёв записывается списком по слоям: период — наша запись, и
     // снаружи её никто не понимает. Правило то же, что у них: полным
-    // оказывается ПОСЛЕДНИЙ слой каждой группы.
+    // оказывается ПОСЛЕДНИЙ слой каждой группы. У Qwen3 список выходит целиком
+    // из полных слоёв, и записывается он всё равно — так выглядит их
+    // настоящий файл (configuration_qwen3.py:90-96).
     out << "  \"layer_types\": [";
     for (int64_t layer = 0; layer < config.n_layers; ++layer) {
       const bool full = config.layer_kind(layer) == nn::LayerKind::kAttention;
@@ -603,6 +644,8 @@ std::string hf_config_json(const nn::ModelConfig& config) {
           << (full ? "full_attention" : "linear_attention") << "\"";
     }
     out << "],\n";
+  }
+  if (hybrid) {
     out << "  \"linear_conv_kernel_dim\": " << config.linear_conv_kernel
         << ",\n";
     out << "  \"linear_key_head_dim\": " << config.linear_k_head_dim() << ",\n";
@@ -613,14 +656,15 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   }
   out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
   if (!qwen) {
-    // mlp_bias их класс Qwen3_5TextConfig не объявляет вовсе
-    // (configuration_qwen3_5.py:81-104), а объявлен он как @strict. Чем
+    // mlp_bias не объявляют ни Qwen3_5TextConfig
+    // (configuration_qwen3_5.py:81-104), ни Qwen3Config
+    // (configuration_qwen3.py:41-64), а объявлены они как @strict. Чем
     // @strict отвечает на лишнее поле, я не проверял — их исходник в этой
     // части не читал, — поэтому поля, которого в их описании нет, здесь
     // просто не появляется.
     out << "  \"mlp_bias\": false,\n";
   }
-  out << "  \"model_type\": \"" << (qwen ? "qwen3_5_text" : "llama") << "\",\n";
+  out << "  \"model_type\": \"" << type_name << "\",\n";
   out << "  \"num_attention_heads\": " << config.n_heads << ",\n";
   out << "  \"num_hidden_layers\": " << config.n_layers << ",\n";
   out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";

@@ -1440,3 +1440,229 @@ LLM_TEST(Hf, ImportReadsWeightsSplitAcrossFiles) {
   std::remove((directory + second_name).c_str());
   std::remove(index_path.c_str());
 }
+
+namespace {
+
+// Маленькая модель в раскладке Qwen3. От Llama её отличает ровно одно —
+// нормировка запросов и ключей; нулевого центра веса и вентиля там нет.
+llm::nn::ModelConfig small_qwen3() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;
+  config.n_layers = 3;
+  config.n_heads = 4;  // размерность головы 6
+  config.n_kv_heads = 2;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.tie_embeddings = false;
+  config.qk_norm = true;
+  return config;
+}
+
+// Конфигурация Qwen3 по их же значениям по умолчанию
+// (configuration_qwen3.py:41-64), но малого размера: настоящие числа здесь не
+// нужны, а вот набор полей — нужен.
+std::string qwen3_config(const std::string& extra) {
+  return std::string("{") +
+         "\"architectures\":[\"Qwen3ForCausalLM\"],"
+         "\"model_type\":\"qwen3\","
+         "\"vocab_size\":1024,"
+         "\"hidden_size\":256,"
+         "\"intermediate_size\":768,"
+         "\"num_hidden_layers\":4,"
+         "\"num_attention_heads\":8,"
+         "\"num_key_value_heads\":2,"
+         "\"head_dim\":32,"
+         "\"hidden_act\":\"silu\","
+         "\"rms_norm_eps\":1e-06,"
+         "\"attention_bias\":false,"
+         "\"tie_word_embeddings\":false,"
+         "\"use_sliding_window\":false,"
+         "\"max_window_layers\":28,"
+         "\"rope_parameters\":{\"rope_type\":\"default\","
+         "\"rope_theta\":1000000.0}" +
+         extra + "}";
+}
+
+}  // namespace
+
+LLM_TEST(Hf, ReadsQwen3Config) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(qwen3_config(""), "Qwen3", 1024);
+
+  LLM_CHECK_EQ(config.model.d_model, static_cast<int64_t>(256));
+  LLM_CHECK_EQ(config.model.head_dim(), static_cast<int64_t>(32));
+  LLM_CHECK(!config.tie_embeddings);
+  LLM_EXPECT_NEAR(config.model.rope_theta, 1000000.0, 1.0);
+  LLM_CHECK_EQ(config.architecture, std::string("Qwen3ForCausalLM"));
+
+  // Главное отличие от Qwen3.5, и оно тонкое: нормировка запросов с ключами
+  // есть, а нулевого центра веса и вентиля — нет. Перепутать это значит
+  // получить модель, у которой все нормировки умножают примерно на единицу
+  // вместо нужного.
+  LLM_CHECK(config.model.qk_norm);
+  LLM_CHECK(!config.model.zero_centered_norm);
+  LLM_CHECK(!config.model.attention_output_gate);
+
+  // Линейных слоёв у Qwen3 не бывает, поворот полный.
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(0));
+
+  config.model.validate();
+
+  // Список слоёв целиком из полных читается и даёт тот же период ноль.
+  const HfConfig with_list = llm::serialize::parse_hf_config(
+      qwen3_config(",\"layer_types\":[\"full_attention\",\"full_attention\","
+                   "\"full_attention\",\"full_attention\"]"),
+      "Qwen3", 1024);
+  LLM_CHECK_EQ(with_list.model.full_attention_period, static_cast<int64_t>(0));
+  LLM_CHECK(with_list.model == config.model);
+}
+
+LLM_TEST(Hf, Qwen3RefusesSlidingWindowAndLinearLayers) {
+  // Скользящее окно внимания: модель обучена смотреть в окно, а посмотрит во
+  // всю историю. Ни падения, ни бессмыслицы — просто другие ответы.
+  //
+  // Флаг пишется отдельной строкой, а не добавкой: в образце он уже есть со
+  // значением false, и добавка дала бы ключ дважды — разбор взял бы первый, и
+  // проверка прошла бы молча. Ровно на этом я уже попадался со списком слоёв.
+  const std::string sliding_on =
+      "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":4096,\"max_window_layers\":1}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(sliding_on, "п", 64));
+
+  // А выключенное флагом окно безвредно, и это не поблажка: их разбор при
+  // выключенном флаге обнуляет само число (configuration_qwen3.py:86), то
+  // есть окна там нет. Образец выше именно такой — и он читается.
+  llm::serialize::parse_hf_config(qwen3_config(""), "п", 512);
+
+  // Тот же отказ через список слоёв: у них скользящие слои объявляются именно
+  // так (configuration_qwen3.py:90-96).
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_config(",\"layer_types\":[\"full_attention\",\"full_attention\","
+                   "\"sliding_attention\",\"sliding_attention\"]"),
+      "п", 512));
+
+  // Линейные слои у Qwen3 невозможны, и список с ними означает, что модель не
+  // Qwen3.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_config(",\"layer_types\":[\"linear_attention\","
+                   "\"linear_attention\",\"linear_attention\","
+                   "\"full_attention\"]"),
+      "п", 512));
+
+  // Поля линейного внимания — тоже: отметка «поле прочитано» зависит от
+  // семейства, и у qwen3 этих полей нет.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_config(",\"linear_num_key_heads\":4"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_config(",\"full_attention_interval\":4"), "п", 512));
+}
+
+LLM_TEST(Hf, SlidingWindowWithoutItsFlagIsRefused) {
+  // Если окно задано числом, а флага нет вовсе, непонятно, включено оно или
+  // нет: их разбор обнуляет число при выключенном флаге
+  // (configuration_qwen3.py:86), но в файле могло остаться и то и другое.
+  // Решать за автора мы не станем.
+  const std::string without_flag =
+      "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"sliding_window\":4096}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(without_flag, "п", 64));
+
+  // Сторож непустоты: тот же файл без окна читается.
+  const std::string clean =
+      "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5}";
+  const HfConfig config = llm::serialize::parse_hf_config(clean, "п", 64);
+  LLM_CHECK(config.model.qk_norm);
+}
+
+LLM_TEST(Hf, GeneratedQwen3ConfigIsReadBack) {
+  const llm::nn::ModelConfig source = small_qwen3();
+  const HfConfig parsed = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(source), "своё", source.max_seq_len);
+  LLM_CHECK(parsed.model == source);
+  LLM_CHECK_EQ(parsed.architecture, std::string("Qwen3ForCausalLM"));
+}
+
+LLM_TEST(Hf, Qwen3WeightsSurviveRoundTripThroughForeignLayout) {
+  // Сквозная проверка для раскладки Qwen3. Веса там ллама-ские плюс две
+  // нормировки на слой, и перестановка каналов у этих нормировок — то самое
+  // место, где ошибка даёт работающую модель с неправильными ответами.
+  const llm::nn::ModelConfig config = small_qwen3();
+  llm::nn::Model source(config, 4242);
+  // Заполнение разными числами обязательно: у свежей модели веса нормировок
+  // постоянны, а перестановка постоянного вектора — он же сам.
+  scatter_parameters(&source, 31415);
+
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::string path = "/tmp/llm_hf_qwen3_roundtrip.safetensors";
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::nn::Model restored(read.model, 1);
+
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  float spread = 0.0f;
+  for (int64_t i = 1; i < before.numel(); ++i) {
+    spread = std::max(spread, std::fabs(before.data()[i] - before.data()[0]));
+  }
+  LLM_CHECK_MSG(spread > 1e-3f, "логиты почти одинаковы: сверять нечего");
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, OnlyThreeSetsOfBranchesAreExpressible) {
+  // Развилки следуют из одного слова model_type, то есть наборами. Выразимых
+  // наборов ровно три, и проверяется здесь именно это — и то, что проходит, и
+  // то, что нет.
+  //
+  // Первая версия проверки раскладки требовала при любом из трёх признаков
+  // все три сразу, и Qwen3 ей не проходил, хотя модель законна. Отсюда этот
+  // тест: границу надо закрепить с обеих сторон.
+  llm::serialize::hf_config_json(small_llama());  // пусто
+  llm::serialize::hf_config_json(small_qwen3());  // одна нормировка q/k
+  llm::serialize::hf_config_json(small_qwen());  // все три
+
+  // Нулевой центр без нормировки запросов — такого семейства нет.
+  llm::nn::ModelConfig zero_only = small_llama();
+  zero_only.zero_centered_norm = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(zero_only));
+
+  // Вентиль сам по себе — тоже нет.
+  llm::nn::ModelConfig gate_only = small_llama();
+  gate_only.attention_output_gate = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(gate_only));
+
+  // Нормировка запросов плюс линейные слои, но без остальных двух — нет.
+  llm::nn::ModelConfig qk_and_linear = small_qwen3();
+  qk_and_linear.n_layers = 4;
+  qk_and_linear.full_attention_period = 2;
+  qk_and_linear.linear_key_heads = 2;
+  qk_and_linear.linear_value_heads = 4;
+  qk_and_linear.linear_key_head_dim = 4;
+  qk_and_linear.linear_value_head_dim = 6;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(qk_and_linear));
+}

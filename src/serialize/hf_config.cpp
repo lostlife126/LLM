@@ -17,7 +17,7 @@ namespace {
 // внимания» — это свойства семейства, и узнать их можно только по model_type.
 // Отсюда и цена ошибки в этом месте: веса встанут, модель заработает, а
 // считать будет не то.
-enum class Family { kLlama, kQwen35 };
+enum class Family { kLlama, kQwen3, kQwen35 };
 
 // Поля, которые ничего не меняют в вычислении: сведения о том, чем модель
 // выложена, что с ней делать дальше и как её обучали. Список явный, потому что
@@ -138,16 +138,19 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   Family family = Family::kLlama;
   if (model_type == "llama") {
     family = Family::kLlama;
+  } else if (model_type == "qwen3") {
+    family = Family::kQwen3;
   } else if (model_type == "qwen3_5_text") {
     family = Family::kQwen35;
   } else {
     LLM_CHECK_MSG(false,
                   origin << ": model_type=\"" << model_type
-                         << "\", а прочитать мы умеем \"llama\" и "
+                         << "\", а прочитать мы умеем \"llama\", \"qwen3\" и "
                             "\"qwen3_5_text\". Другие семейства отличаются не "
                             "только именами весов: например, у Gemma "
                             "нормировка умножает на (1 + вес), а у Qwen2 к "
-                            "проекциям внимания добавлены свободные члены");
+                            "проекциям внимания добавлены свободные члены, "
+                            "которых у нас нет вовсе");
   }
 
   const JsonValue architectures = take("architectures");
@@ -193,25 +196,69 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
 
   // --- развилки семейства ---
 
-  // Нормировка запросов и ключей, нулевой центр веса нормировки и вентиль на
-  // выходе внимания — свойства Qwen3.5, которых в файле нет. Все три прочитаны
-  // в их исходнике: Qwen3_5RMSNorm умножает на (1 + weight) при весе от нуля
-  // (modeling_qwen3_5.py:921 и 930), Qwen3_5Attention держит q_norm и k_norm
-  // на размерности головы (848) и умножает выход на sigmoid(gate) ДО o_proj
-  // (894).
-  model.qk_norm = family == Family::kQwen35;
+  // Развилки, которых в файле нет вовсе: они следуют из одного слова
+  // model_type. Здесь же видно, чем Qwen3 отличается от Qwen3.5, и отличие
+  // тонкое.
+  //
+  // Нормировка запросов и ключей по размерности головы есть у ОБОИХ:
+  // Qwen3Attention (modeling_qwen3.py:229-230) и Qwen3_5Attention
+  // (modeling_qwen3_5.py:848).
+  //
+  // А вот нулевой центр веса — только у Qwen3.5. У Qwen3 нормировка обычная,
+  // weight * x с весом от единицы (modeling_qwen3.py:56 и 64); у Qwen3.5
+  // множителем служит (1 + weight) при весе от нуля (modeling_qwen3_5.py:921
+  // и 930). Перепутать это значит получить модель, у которой все нормировки
+  // умножают примерно на единицу вместо нужного — она заработает и будет
+  // считать не то.
+  //
+  // Вентиль на выходе внимания — тоже только у Qwen3.5 (894): у Qwen3
+  // проекция запросов обычной ширины.
+  model.qk_norm = family != Family::kLlama;
   model.zero_centered_norm = family == Family::kQwen35;
   model.attention_output_gate = family == Family::kQwen35;
 
-  if (family == Family::kQwen35) {
+  if (family != Family::kLlama) {
+    // Скользящее окно внимания есть у обоих семейств как возможность, и мы
+    // его не умеем. Включается оно флагом, и тогда слои начиная с
+    // max_window_layers становятся скользящими
+    // (configuration_qwen3.py:86-96). Пропустить это молча нельзя: модель
+    // обучена смотреть в окно, а посмотрит во всю историю.
+    const JsonValue sliding_on = take("use_sliding_window");
+    const JsonValue sliding = take("sliding_window");
+    const JsonValue window_layers = take("max_window_layers");
+    (void)window_layers;
+    LLM_CHECK_MSG(!truthy(sliding_on),
+                  origin << ": use_sliding_window=true. Скользящего окна "
+                            "внимания у нас нет, а модель обучена смотреть "
+                            "именно в окно");
+    // Число окна само по себе безвредно, пока окно выключено: их разбор
+    // обнуляет его в этом случае (configuration_qwen3.py:86). Но если флага
+    // нет, а число есть, решать за автора мы не станем.
+    if (given(sliding) && !sliding_on.defined()) {
+      LLM_CHECK_MSG(false,
+                    origin << ": задано sliding_window, но нет "
+                              "use_sliding_window — непонятно, включено окно "
+                              "или нет, а гадать здесь нельзя");
+    }
+  }
+
+  if (family != Family::kLlama) {
     // Схема слоёв. В файле она списком по слоям, у нас периодом, и перевод
     // здесь не из удобства: период обязан описывать ровно тот же набор слоёв,
     // иначе линейные и полные слои поменяются местами, веса встанут на чужие
     // слои и модель заработает, считая не то.
     const JsonValue types = take("layer_types");
-    const JsonValue interval = take("full_attention_interval");
     const std::string kFull = "full_attention";
     const std::string kLinear = "linear_attention";
+    // full_attention_interval — поле только Qwen3.5: у Qwen3 схемы с
+    // линейными слоями не бывает вовсе, и имя этого поля у модели,
+    // объявившей себя qwen3, означало бы, что она не qwen3.
+    const JsonValue interval = family == Family::kQwen35
+                                   ? take("full_attention_interval")
+                                   : JsonValue();
+    // У Qwen3 линейных слоёв не бывает, поэтому и вид слоя такой невозможен.
+    // Проверка не лишняя: список приходит из файла, а не из их класса.
+    const bool linear_allowed = family == Family::kQwen35;
     if (given(types)) {
       LLM_CHECK_MSG(types.is_array(), origin << ": layer_types не массив");
       LLM_CHECK_MSG(static_cast<int64_t>(types.size()) == model.n_layers,
@@ -220,10 +267,14 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       int64_t linear_count = 0;
       for (std::size_t i = 0; i < types.size(); ++i) {
         const std::string kind = types.at(i).text();
-        LLM_CHECK_MSG(kind == kFull || kind == kLinear,
-                      origin << ": слой " << i << " объявлен как \"" << kind
-                             << "\", а такого вида смешивания позиций у нас "
-                                "нет");
+        LLM_CHECK_MSG(
+            kind == kFull || (kind == kLinear && linear_allowed),
+            origin << ": слой " << i << " объявлен как \"" << kind
+                   << "\", а такого вида смешивания позиций у нас "
+                      "нет"
+                   << (kind == kLinear ? " для этого семейства — линейные слои "
+                                         "бывают только у qwen3_5_text"
+                                       : ""));
         if (kind == kLinear) {
           ++linear_count;
         }
@@ -262,28 +313,35 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       }
     } else if (given(interval)) {
       model.full_attention_period = interval.integer();
-    } else {
+    } else if (family == Family::kQwen35) {
       // Их значение по умолчанию: __post_init__ берёт
       // full_attention_interval = 4, если layer_types не задан
       // (configuration_qwen3_5.py:112). Это не догадка, а то же число.
       model.full_attention_period = 4;
+    } else {
+      // У Qwen3 значение по умолчанию другое: все слои полного внимания
+      // (configuration_qwen3.py:90-96, при выключенном окне). Это ноль.
+      model.full_attention_period = 0;
     }
 
-    // Размерности линейного внимания. Значения по умолчанию взяты из их же
-    // класса (configuration_qwen3_5.py:100-104): полагаться на них приходится
-    // только для файла, где поля опущены, а веса в таком случае всё равно не
-    // сойдутся по форме — то есть ошибка будет видна.
-    const JsonValue k_heads = take("linear_num_key_heads");
-    const JsonValue v_heads = take("linear_num_value_heads");
-    const JsonValue k_head_dim = take("linear_key_head_dim");
-    const JsonValue v_head_dim = take("linear_value_head_dim");
-    const JsonValue conv_kernel = take("linear_conv_kernel_dim");
-    model.linear_key_heads = given(k_heads) ? k_heads.integer() : 16;
-    model.linear_value_heads = given(v_heads) ? v_heads.integer() : 32;
-    model.linear_key_head_dim = given(k_head_dim) ? k_head_dim.integer() : 128;
-    model.linear_value_head_dim =
-        given(v_head_dim) ? v_head_dim.integer() : 128;
-    model.linear_conv_kernel = given(conv_kernel) ? conv_kernel.integer() : 4;
+    if (family == Family::kQwen35) {
+      // Размерности линейного внимания. Значения по умолчанию взяты из их же
+      // класса (configuration_qwen3_5.py:100-104): полагаться на них
+      // приходится только для файла, где поля опущены, а веса в таком случае
+      // всё равно не сойдутся по форме — то есть ошибка будет видна.
+      const JsonValue k_heads = take("linear_num_key_heads");
+      const JsonValue v_heads = take("linear_num_value_heads");
+      const JsonValue k_head_dim = take("linear_key_head_dim");
+      const JsonValue v_head_dim = take("linear_value_head_dim");
+      const JsonValue conv_kernel = take("linear_conv_kernel_dim");
+      model.linear_key_heads = given(k_heads) ? k_heads.integer() : 16;
+      model.linear_value_heads = given(v_heads) ? v_heads.integer() : 32;
+      model.linear_key_head_dim =
+          given(k_head_dim) ? k_head_dim.integer() : 128;
+      model.linear_value_head_dim =
+          given(v_head_dim) ? v_head_dim.integer() : 128;
+      model.linear_conv_kernel = given(conv_kernel) ? conv_kernel.integer() : 4;
+    }
   }
 
   // --- поворот ---
@@ -325,8 +383,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // головы (ops/rope.cpp), и это то место, где ошибка даёт работающую модель
   // с неправильными ответами.
   const JsonValue partial = rope_parameter(root, "partial_rotary_factor");
-  // Их значение по умолчанию для Qwen3.5 — четверть
-  // (configuration_qwen3_5.py:110, setdefault в __post_init__).
+  // Четверть — значение по умолчанию только у Qwen3.5
+  // (configuration_qwen3_5.py:110, setdefault в __post_init__). У Qwen3 и у
+  // Llama поворот полный, если в файле не сказано иное.
   double factor = family == Family::kQwen35 ? 0.25 : 1.0;
   if (given(partial)) {
     factor = partial.number();
