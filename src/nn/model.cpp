@@ -575,7 +575,8 @@ LinearAttention::LinearAttention(const ModelConfig& config, Rng* rng)
                 "linear.norm");
 }
 
-Var LinearAttention::forward(const Var& input) const {
+Var LinearAttention::forward(const Var& input, const LinearState& state,
+                             LinearState* final_state) const {
   LLM_CHECK_MSG(input.shape().rank() == 3,
                 "линейное внимание ждёт (батч, позиция, канал), получено "
                     << input.shape());
@@ -590,8 +591,11 @@ Var LinearAttention::forward(const Var& input) const {
 
   // Свёртка по времени и активация: запрос, ключ и значение проходят её
   // вместе, одной проекцией и одним ядром на канал.
-  const Var mixed = autograd::silu(
-      autograd::causal_conv1d(qkv_.forward(input), conv_weight_));
+  // Состояние свёртки — это её ВХОД, последние kernel - 1 позиций, поэтому
+  // забирается оно до активации, а не после.
+  Tensor* window_out = final_state != nullptr ? &final_state->window : nullptr;
+  const Var mixed = autograd::silu(autograd::causal_conv1d(
+      qkv_.forward(input), conv_weight_, state.window, window_out));
 
   // Срез по последней оси: сначала запрос, потом ключ, потом значение. Порядок
   // тот же, что у чужой проекции, и менять его нельзя — веса встали бы не на
@@ -643,8 +647,10 @@ Var LinearAttention::forward(const Var& input) const {
           autograd::neg(autograd::mul(rate, autograd::softplus(raw_decay)))),
       {0, 2, 1});
 
-  const Var mixed_state =
-      autograd::gated_delta_rule(query, key, value, decay, beta);
+  Tensor* recurrent_out =
+      final_state != nullptr ? &final_state->recurrent : nullptr;
+  const Var mixed_state = autograd::gated_delta_rule(
+      query, key, value, decay, beta, state.recurrent, recurrent_out);
 
   // Обратно к (батч, позиция, голова, канал): вентильная нормировка идёт по
   // последней оси, то есть по размерности головы значений.
@@ -738,15 +744,18 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
     (void)position_offset;
     (void)layer;
     (void)stats;
-    // А вот кэш — нужен, и его пока нет. Отказ здесь обязателен: с кэшем слою
-    // достаётся только новый токен, прошлое живёт в состоянии, а состояние
-    // между вызовами не переносится. Молча это дало бы связный и НЕВЕРНЫЙ
-    // текст — слой начинал бы с чистого состояния на каждом шаге.
-    LLM_CHECK_MSG(cache == nullptr,
-                  "генерация с кэшем для слоёв линейного внимания пока не "
-                  "поддержана: состояние слоя между вызовами не переносится, "
-                  "и прошлое терялось бы на каждом шаге");
-    return linear_attention_.forward(input);
+    if (cache == nullptr) {
+      return linear_attention_.forward(input);
+    }
+    // С кэшем слою достаётся только новый блок позиций, а всё прошлое
+    // приходит состоянием: матрицей дельта-правила и окном свёртки. Сдвиг
+    // длины кэша здесь не делается — его делает advance, один раз после всех
+    // слоёв, ровно как у ключей со значениями.
+    LinearState next;
+    const Var output =
+        linear_attention_.forward(input, cache->linear_state(layer), &next);
+    cache->store_linear_state(layer, next);
+    return output;
   }
   return attention_.forward(input, position_offset, cache, layer, stats);
 }

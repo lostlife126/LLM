@@ -14,10 +14,58 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       length_(0) {
   LLM_CHECK_GT(batch, static_cast<int64_t>(0));
   const Shape shape({batch_, kv_heads_, capacity_, head_dim_});
+  const Shape recurrent_shape({batch_, config.linear_v_heads(),
+                               config.linear_k_head_dim(),
+                               config.linear_v_head_dim()});
+  const Shape window_shape(
+      {batch_, config.linear_conv_kernel - 1, config.linear_conv_dim()});
+
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-    keys_.push_back(Tensor::zeros(shape));
-    values_.push_back(Tensor::zeros(shape));
+    const LayerKind kind = config.layer_kind(layer);
+    kinds_.push_back(kind);
+    // Выделяется только то, что нужно слою этого вида. Пустые тензоры у
+    // чужого слота — не экономия, а защита: обращение к нему отказывает по
+    // проверке вида, а не по форме.
+    if (kind == LayerKind::kLinearAttention) {
+      keys_.push_back(Tensor());
+      values_.push_back(Tensor());
+      LinearState state;
+      state.recurrent = Tensor::zeros(recurrent_shape);
+      state.window = Tensor::zeros(window_shape);
+      linear_.push_back(state);
+    } else {
+      keys_.push_back(Tensor::zeros(shape));
+      values_.push_back(Tensor::zeros(shape));
+      linear_.push_back(LinearState());
+    }
   }
+}
+
+const LinearState& KvCache::linear_state(int64_t layer) const {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(linear_.size()));
+  LLM_CHECK_MSG(
+      kinds_[static_cast<std::size_t>(layer)] == LayerKind::kLinearAttention,
+      "слой " << layer
+              << " не линейного внимания: у него в кэше растущие "
+                 "ключи и значения, а не состояние");
+  return linear_[static_cast<std::size_t>(layer)];
+}
+
+void KvCache::store_linear_state(int64_t layer, const LinearState& state) {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(linear_.size()));
+  LLM_CHECK_MSG(
+      kinds_[static_cast<std::size_t>(layer)] == LayerKind::kLinearAttention,
+      "слой " << layer << " не линейного внимания");
+  LinearState& slot = linear_[static_cast<std::size_t>(layer)];
+  LLM_CHECK_MSG(state.recurrent.shape() == slot.recurrent.shape(),
+                "состояние формы " << state.recurrent.shape() << " вместо "
+                                   << slot.recurrent.shape());
+  LLM_CHECK_MSG(state.window.shape() == slot.window.shape(),
+                "окно свёртки формы " << state.window.shape() << " вместо "
+                                      << slot.window.shape());
+  slot = state;
 }
 
 void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
@@ -25,6 +73,17 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
   LLM_CHECK(keys_view != nullptr && values_view != nullptr);
   LLM_CHECK_GE(layer, static_cast<int64_t>(0));
   LLM_CHECK_LT(layer, static_cast<int64_t>(keys_.size()));
+  // Этот сторож — про СООБЩЕНИЕ, а не про сам отказ, и это стоит сказать
+  // прямо: у линейного слоя слот ключей пустой, и срез дальше упал бы и без
+  // проверки, только непонятно. Порча это и показала — тест на отказ остался
+  // зелёным при снятом стороже. А вот сторож на ЧТЕНИИ состояния ниже
+  // предотвращает молчаливую ошибку: пустой слот прошёл бы как «состояния
+  // нет», то есть как нули, и слой начинал бы с чистого листа.
+  LLM_CHECK_MSG(
+      kinds_[static_cast<std::size_t>(layer)] == LayerKind::kAttention,
+      "слой " << layer
+              << " линейного внимания: ключей и значений он не "
+                 "дописывает, у него состояние");
   LLM_CHECK_MSG(keys.shape() == values.shape(),
                 "ключи и значения разной формы: " << keys.shape() << " и "
                                                   << values.shape());
@@ -47,6 +106,21 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
 
   *keys_view = keys_[static_cast<std::size_t>(layer)].slice(2, 0, total);
   *values_view = values_[static_cast<std::size_t>(layer)].slice(2, 0, total);
+}
+
+void KvCache::reset() {
+  length_ = 0;
+  // Состояния обнуляются, и это не перестраховка. У ключей со значениями
+  // обнулять нечего: читается только записанный префикс длиной length_, и
+  // сброс длины сам отрезает прошлое. А состояние читается ЦЕЛИКОМ, и
+  // оставленное от прошлого запроса подмешалось бы в новый — связно и неверно.
+  for (std::size_t i = 0; i < linear_.size(); ++i) {
+    if (kinds_[i] != LayerKind::kLinearAttention) {
+      continue;
+    }
+    linear_[i].recurrent = Tensor::zeros(linear_[i].recurrent.shape());
+    linear_[i].window = Tensor::zeros(linear_[i].window.shape());
+  }
 }
 
 void KvCache::advance(int64_t count) {

@@ -278,7 +278,12 @@ class LinearAttention {
   LinearAttention() {}
   LinearAttention(const ModelConfig& config, Rng* rng);
 
-  autograd::Var forward(const autograd::Var& input) const;
+  // state — состояние, с которого начинать; пустое означает нули. final_state,
+  // если не nullptr, получает состояние после последней позиции. При обучении
+  // оба не нужны: проход идёт по всей последовательности сразу.
+  autograd::Var forward(const autograd::Var& input,
+                        const LinearState& state = LinearState(),
+                        LinearState* final_state = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
   void freeze();

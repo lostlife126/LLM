@@ -477,24 +477,94 @@ LLM_TEST(Variants, GatedNormKeepsPlainWeightUnderZeroCenter) {
                 "вес вентильной нормировки не найден среди параметров");
 }
 
-LLM_TEST(Variants, HybridStackRefusesCacheUntilStateIsCarried) {
-  // Состояние линейного слоя между вызовами пока не переносится, поэтому с
-  // кэшем слою достаётся только новый токен, а прошлое теряется. Отказ здесь
-  // обязателен: молча это дало бы связный и неверный текст.
+LLM_TEST(Variants, HybridStackCacheMatchesFullRecompute) {
+  // Главная проверка кэша состояния: генерация по одному токену с кэшем
+  // обязана дать ПОБИТОВО то же, что полный пересчёт всего префикса на каждом
+  // шаге. Та же форма проверки, что у KV-кэша, и здесь она закрывает сразу
+  // две части состояния — матрицу дельта-правила и окно свёртки.
+  //
+  // Расхождение даже в последнем бите означало бы ошибку: кэш не приближает
+  // вычисление, он лишь избавляет от его повторения.
   const ModelConfig config = hybrid_config();
   Model model(config, 55);
-  llm::nn::KvCache cache(config, 1);
-  const std::vector<int32_t> ids(1, 0);
-  // Лента выключается НАМЕРЕННО. С включённой кэш отвергает уже слой обычного
-  // внимания — своей проверкой, — и до отказа линейного слоя дело не доходит.
-  // Первая версия этого теста так и проходила: порча, снимающая отказ,
-  // оставляла его зелёным.
   llm::autograd::NoGradGuard no_grad;
-  LLM_EXPECT_THROWS(model.forward(ids, 1, 1, 0, &cache));
+  llm::nn::KvCache cache(config, 1);
 
-  // Непустота: без кэша тот же вызов обязан проходить, иначе проверка ловила
-  // бы что угодно, а не отказ из-за кэша.
-  model.forward(ids, 1, 1, 0, nullptr);
+  const std::vector<int32_t> ids = periodic_task(3, 0);
+  const int64_t steps = 6;
+  int64_t compared = 0;
+
+  for (int64_t t = 0; t < steps; ++t) {
+    const std::vector<int32_t> one(1, ids[static_cast<std::size_t>(t)]);
+    const Var cached = model.forward_last(one, 1, 1, t, &cache);
+    const std::vector<int32_t> prefix(ids.begin(),
+                                      ids.begin() + static_cast<long>(t) + 1);
+    const Var full = model.forward_last(prefix, 1, t + 1, 0, nullptr);
+    LLM_CHECK(cached.value().shape() == full.value().shape());
+    for (int64_t token = 0; token < config.vocab_size; ++token) {
+      LLM_CHECK_MSG(cached.value()(0, token) == full.value()(0, token),
+                    "кэш разошёлся с пересчётом на шаге "
+                        << t << ", токен " << token << ": "
+                        << cached.value()(0, token) << " против "
+                        << full.value()(0, token));
+      ++compared;
+    }
+  }
+  // Сколько значений реально сверено: без счётчика проверка пуста при нулевом
+  // числе шагов — формы сошлись бы как пустые, и цикл не выполнился бы.
+  LLM_CHECK_EQ(compared, steps * config.vocab_size);
+}
+
+LLM_TEST(Variants, CacheRefusesSlotOfTheWrongKind) {
+  // Слоты в кэше выделяются по виду слоя, и обращение к чужому отказывает.
+  // Без этой проверки слой, прочитавший чужой слот, считал бы правдоподобную
+  // чушь: формы у состояния и у ключей разные, но пустой тензор прошёл бы как
+  // «состояния нет», то есть как нули.
+  const ModelConfig config = hybrid_config();  // слой 0 линейный, слой 1 нет
+  llm::nn::KvCache cache(config, 1);
+
+  // У линейного слоя ключей и значений нет.
+  const llm::Tensor keys = llm::Tensor::zeros(
+      llm::Shape({1, config.n_kv_heads, 1, config.head_dim()}));
+  llm::Tensor keys_view;
+  llm::Tensor values_view;
+  LLM_EXPECT_THROWS(cache.append(0, keys, keys, &keys_view, &values_view));
+
+  // А у слоя обычного внимания нет состояния.
+  LLM_EXPECT_THROWS(cache.linear_state(1));
+  LLM_EXPECT_THROWS(cache.store_linear_state(1, llm::nn::LinearState()));
+
+  // Непустота: правильные обращения обязаны проходить, иначе проверка ловила
+  // бы что угодно.
+  cache.append(1, keys, keys, &keys_view, &values_view);
+  cache.linear_state(0);
+}
+
+LLM_TEST(Variants, HybridCacheResetClearsState) {
+  // Сброс обязан обнулить состояние линейного слоя. У ключей со значениями
+  // обнулять нечего — читается только записанный префикс, — а состояние
+  // читается целиком, и оставленное от прошлого запроса подмешалось бы в
+  // новый.
+  const ModelConfig config = hybrid_config();
+  Model model(config, 56);
+  llm::autograd::NoGradGuard no_grad;
+
+  const std::vector<int32_t> first(1, 3);
+  const std::vector<int32_t> second(1, 7);
+
+  llm::nn::KvCache fresh(config, 1);
+  const Var expected = model.forward_last(second, 1, 1, 0, &fresh);
+
+  llm::nn::KvCache used(config, 1);
+  model.forward_last(first, 1, 1, 0, &used);
+  used.reset();
+  const Var after_reset = model.forward_last(second, 1, 1, 0, &used);
+
+  for (int64_t token = 0; token < config.vocab_size; ++token) {
+    LLM_CHECK_MSG(
+        after_reset.value()(0, token) == expected.value()(0, token),
+        "после сброса результат отличается от чистого кэша, токен " << token);
+  }
 }
 
 LLM_TEST(Variants, FullAttentionPeriodPicksLastLayerOfEachGroup) {
