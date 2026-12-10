@@ -73,6 +73,8 @@ class Norm {
  private:
   NormKind kind_ = NormKind::kRmsNorm;
   float eps_ = 1e-5f;
+  // Вес означает поправку к единице, а не множитель; разбор в ops/nn.h.
+  bool zero_centered_ = false;
   autograd::Var weight_;
   autograd::Var bias_;  // существует только у LayerNorm
 };

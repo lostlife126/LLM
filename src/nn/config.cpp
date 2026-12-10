@@ -50,6 +50,12 @@ void ModelConfig::validate() const {
                                        << rope_theta
                                        << " должно быть положительным");
 
+  // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
+  // и так, и признак там не делал бы ничего — то есть молча ничего.
+  LLM_CHECK_MSG(!zero_centered_norm || norm == NormKind::kRmsNorm,
+                "нулевой центр веса нормировки задан при LayerNorm, где он ни "
+                "на что не влияет");
+
   // Частичный поворот проверяется здесь, а не в ядре: ядру видна только форма
   // тензора, и оно не знает, что поворот вообще выбран развилкой позиций.
   if (rope_rotary_dim != 0) {
@@ -155,6 +161,9 @@ std::string ModelConfig::to_string() const {
   if (rope_rotary_dim != 0) {
     oss << " rotary=" << rope_rotary_dim;
   }
+  if (zero_centered_norm) {
+    oss << " norm1+w";
+  }
   if (qk_norm) {
     oss << " qk_norm";
   }
@@ -232,7 +241,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.tie_embeddings == rhs.tie_embeddings && lhs.norm == rhs.norm &&
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&
          lhs.post_norm == rhs.post_norm && lhs.qk_norm == rhs.qk_norm &&
-         lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout;
+         lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
+         lhs.zero_centered_norm == rhs.zero_centered_norm;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {

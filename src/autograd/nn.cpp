@@ -17,8 +17,10 @@ bool tracking(const Var& a) { return grad_enabled() && a.requires_grad(); }
 
 }  // namespace
 
-Var rms_norm(const Var& input, const Var& weight, float eps) {
-  Tensor value = ops::rms_norm(input.value(), weight.value(), eps);
+Var rms_norm(const Var& input, const Var& weight, float eps,
+             bool zero_centered) {
+  Tensor value =
+      ops::rms_norm(input.value(), weight.value(), eps, zero_centered);
   if (!grad_enabled() || (!input.requires_grad() && !weight.requires_grad())) {
     return Var::constant(std::move(value));
   }
@@ -37,15 +39,16 @@ Var rms_norm(const Var& input, const Var& weight, float eps) {
   const Tensor saved_weight = weight.value();
 
   return Var::from_op(std::move(value), "rms_norm", std::move(parents),
-                      [input_node, weight_node, saved_input, saved_weight,
-                       eps](const Tensor& grad) {
+                      [input_node, weight_node, saved_input, saved_weight, eps,
+                       zero_centered](const Tensor& grad) {
                         // Одно ядро отдаёт оба градиента сразу: они делят одну
                         // и ту же редукцию по строке, и считать её дважды было
                         // бы расточительно.
                         Tensor grad_input;
                         Tensor grad_weight;
                         ops::rms_norm_backward(grad, saved_input, saved_weight,
-                                               eps, &grad_input, &grad_weight);
+                                               eps, &grad_input, &grad_weight,
+                                               zero_centered);
                         // std::move, а не копия. Перегрузка accumulate для
                         // временных значений забирает буфер вместо клонирования
                         // — ради этого она и заведена, — а здесь тензоры

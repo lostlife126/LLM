@@ -36,7 +36,31 @@ const float kGeluCubic = 0.044715f;
 
 }  // namespace
 
-Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps) {
+namespace {
+
+// Сдвинутая копия веса для соглашения с нулевым центром.
+//
+// Копия, а не множитель прямо в формуле, по одной причине: дальше код остаётся
+// буквально тем же, и путь по умолчанию считает ровно те же произведения в том
+// же порядке. Подставлять «w или 1+w» внутрь внутреннего цикла значило бы
+// менять выражение и там, где соглашение обычное, — а побитовое совпадение с
+// прежним поведением здесь и есть то, чем правка проверяется.
+const float* shift_weight(const float* weight, int64_t width,
+                          bool zero_centered, std::vector<float>* holder) {
+  if (!zero_centered) {
+    return weight;
+  }
+  holder->resize(static_cast<std::size_t>(width));
+  for (int64_t i = 0; i < width; ++i) {
+    (*holder)[static_cast<std::size_t>(i)] = 1.0f + weight[i];
+  }
+  return holder->data();
+}
+
+}  // namespace
+
+Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps,
+                bool zero_centered) {
   int64_t rows = 0;
   int64_t width = 0;
   row_layout(input, &rows, &width);
@@ -48,7 +72,9 @@ Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps) {
   Tensor input_holder;
   Tensor weight_holder;
   const float* x = dense_data(input, &input_holder);
-  const float* w = dense_data(weight, &weight_holder);
+  std::vector<float> shifted;
+  const float* w = shift_weight(dense_data(weight, &weight_holder), width,
+                                zero_centered, &shifted);
 
   Tensor out = Tensor::uninitialized(input.shape());
   float* y = out.data();
@@ -71,7 +97,7 @@ Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps) {
 
 void rms_norm_backward(const Tensor& grad_output, const Tensor& input,
                        const Tensor& weight, float eps, Tensor* grad_input,
-                       Tensor* grad_weight) {
+                       Tensor* grad_weight, bool zero_centered) {
   LLM_CHECK(grad_input != nullptr && grad_weight != nullptr);
   int64_t rows = 0;
   int64_t width = 0;
@@ -82,7 +108,9 @@ void rms_norm_backward(const Tensor& grad_output, const Tensor& input,
   Tensor weight_holder;
   const float* g = dense_data(grad_output, &grad_holder);
   const float* x = dense_data(input, &input_holder);
-  const float* w = dense_data(weight, &weight_holder);
+  std::vector<float> shifted;
+  const float* w = shift_weight(dense_data(weight, &weight_holder), width,
+                                zero_centered, &shifted);
 
   // Градиент по входу заполняется целиком — каждая строка, каждый элемент, —
   // поэтому обнулять его незачем. Градиент веса, наоборот, накапливается по

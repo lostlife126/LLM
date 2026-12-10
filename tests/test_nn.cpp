@@ -267,6 +267,64 @@ LLM_TEST(Nn, RopeBackwardUndoesRotation) {
                        1e-5);
 }
 
+LLM_TEST(Nn, ZeroCenteredNormShiftsWeightByOne) {
+  // Соглашение с нулевым центром обязано считать то же, что обычное на
+  // сдвинутом весе: множитель (1 + w) против множителя w'. Побитово, а не
+  // приблизительно — сдвиг делается тем же сложением float.
+  const llm::Tensor input = random_tensor(llm::Shape({4, 6}), 8201);
+  const llm::Tensor weight = random_tensor(llm::Shape({6}), 8202);
+
+  llm::Tensor shifted = llm::Tensor::uninitialized(llm::Shape({6}));
+  for (int64_t i = 0; i < 6; ++i) {
+    shifted(i) = 1.0f + weight(i);
+  }
+
+  const llm::Tensor centered =
+      llm::ops::rms_norm(input, weight, 1e-5f, /*zero_centered=*/true);
+  const llm::Tensor ordinary = llm::ops::rms_norm(input, shifted, 1e-5f);
+  for (int64_t row = 0; row < 4; ++row) {
+    for (int64_t i = 0; i < 6; ++i) {
+      LLM_CHECK_MSG(centered(row, i) == ordinary(row, i),
+                    "нулевой центр разошёлся со сдвинутым весом в ("
+                        << row << ", " << i << "): " << centered(row, i)
+                        << " против " << ordinary(row, i));
+    }
+  }
+
+  // Непустота: без сдвига результат обязан отличаться, иначе проверка выше
+  // прошла бы и у реализации, которая признак попросту игнорирует.
+  const llm::Tensor unshifted = llm::ops::rms_norm(input, weight, 1e-5f);
+  bool shift_matters = false;
+  for (int64_t row = 0; row < 4; ++row) {
+    for (int64_t i = 0; i < 6; ++i) {
+      if (unshifted(row, i) != centered(row, i)) {
+        shift_matters = true;
+      }
+    }
+  }
+  LLM_CHECK_MSG(shift_matters, "признак нулевого центра ничего не изменил");
+}
+
+LLM_TEST(Nn, ZeroCenteredNormWithZeroWeightIsPlainNormalization) {
+  // Нулевой вес при нулевом центре обязан давать тождественный множитель —
+  // ровно то, ради чего такой вес и инициализируется нулями. Сравнивается с
+  // обычной нормировкой на единичном весе, побитово.
+  const llm::Tensor input = random_tensor(llm::Shape({3, 8}), 8203);
+  const llm::Tensor zeros = llm::Tensor::zeros(llm::Shape({8}));
+  const llm::Tensor ones = llm::Tensor::full(llm::Shape({8}), 1.0f);
+
+  const llm::Tensor centered =
+      llm::ops::rms_norm(input, zeros, 1e-5f, /*zero_centered=*/true);
+  const llm::Tensor ordinary = llm::ops::rms_norm(input, ones, 1e-5f);
+  for (int64_t row = 0; row < 3; ++row) {
+    for (int64_t i = 0; i < 8; ++i) {
+      LLM_CHECK_MSG(centered(row, i) == ordinary(row, i),
+                    "нулевой вес не дал тождественного множителя в ("
+                        << row << ", " << i << ")");
+    }
+  }
+}
+
 LLM_TEST(Nn, RopePartialUsesNarrowFrequencyLadder) {
   // Решающая проверка частичного поворота. Повёрнутая часть обязана совпасть с
   // полным поворотом головы ТОГО ЖЕ размера, а не с началом поворота большой
@@ -542,6 +600,20 @@ LLM_TEST(Nn, GradRope) {
   };
   LLM_EXPECT_GRADCHECK(
       fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({2, 4, 6}), 70)}));
+}
+
+LLM_TEST(Nn, GradZeroCenteredNorm) {
+  // Градиент проверяется отдельно: по входу в формуле стоит (1 + w) вместо w,
+  // а по весу формула та же — и вот это «та же» численная проверка как раз и
+  // подтвердит, вместо того чтобы поверить рассуждению.
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(
+        llm::autograd::rms_norm(v[0], v[1], 1e-5f, /*zero_centered=*/true),
+        8205);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 5}), 8206),
+                                    random_tensor(llm::Shape({5}), 8207)}));
 }
 
 LLM_TEST(Nn, GradRopePartial) {

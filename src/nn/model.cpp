@@ -41,13 +41,21 @@ float residual_init_std(const ModelConfig& config) {
 }  // namespace
 
 Norm::Norm(const ModelConfig& config, Rng* rng)
-    : kind_(config.norm), eps_(config.norm_eps) {
+    : kind_(config.norm),
+      eps_(config.norm_eps),
+      zero_centered_(config.zero_centered_norm) {
   // Генератор не используется: нормировка стартует с тождественного
   // преобразования, а не со случайных весов. Аргумент оставлен ради
   // единообразия с остальными слоями.
   (void)rng;
-  weight_ = Var::leaf(Tensor::full(Shape({config.d_model}), 1.0f), true,
-                      "norm.weight");
+  // Стартовое значение зависит от соглашения, и это не вкусовщина: нормировка
+  // обязана начинаться с тождественного преобразования. При обычном весе это
+  // единица, при нулевом центре — ноль, потому что множителем служит (1 + w).
+  // Перепутать здесь значило бы начать обучение с удвоенного или нулевого
+  // масштаба на каждой нормировке.
+  weight_ = Var::leaf(Tensor::full(Shape({config.d_model}),
+                                   config.zero_centered_norm ? 0.0f : 1.0f),
+                      true, "norm.weight");
   if (kind_ == NormKind::kLayerNorm) {
     bias_ =
         Var::leaf(Tensor::zeros(Shape({config.d_model})), true, "norm.bias");
@@ -58,7 +66,7 @@ Var Norm::forward(const Var& input) const {
   if (kind_ == NormKind::kLayerNorm) {
     return autograd::layer_norm(input, weight_, bias_, eps_);
   }
-  return autograd::rms_norm(input, weight_, eps_);
+  return autograd::rms_norm(input, weight_, eps_, zero_centered_);
 }
 
 void Norm::freeze() {
@@ -218,11 +226,13 @@ Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
   output_ = Linear(d_model, d_model, residual_init_std(config), rng);
 
   if (config.qk_norm) {
-    // Масштабы начинаются с единицы: на старте нормировка только делит на
-    // длину и ничего больше не меняет.
-    query_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), 1.0f),
+    // Масштабы начинаются с тождественного преобразования: на старте
+    // нормировка только делит на длину и ничего больше не меняет. При обычном
+    // весе это единица, при нулевом центре — ноль; разбор в Norm::Norm.
+    const float start = config.zero_centered_norm ? 0.0f : 1.0f;
+    query_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start),
                             true, "query_norm");
-    key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), 1.0f), true,
+    key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start), true,
                           "key_norm");
   }
 }
@@ -279,8 +289,10 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     // Смысл в том, что после нормировки длина запроса и ключа ограничена, и
     // скалярное произведение не может уехать настолько, чтобы softmax
     // насытился, а градиент через него исчез.
-    queries = autograd::rms_norm(queries, query_norm_, config_.norm_eps);
-    keys = autograd::rms_norm(keys, key_norm_, config_.norm_eps);
+    queries = autograd::rms_norm(queries, query_norm_, config_.norm_eps,
+                                 config_.zero_centered_norm);
+    keys = autograd::rms_norm(keys, key_norm_, config_.norm_eps,
+                              config_.zero_centered_norm);
   }
 
   // Поворот применяется к запросам и ключам, но не к значениям: позиция должна

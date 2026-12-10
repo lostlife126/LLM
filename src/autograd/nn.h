@@ -17,7 +17,8 @@ namespace llm {
 namespace autograd {
 
 // Нормировка по последней оси с обучаемым масштабом.
-Var rms_norm(const Var& input, const Var& weight, float eps);
+Var rms_norm(const Var& input, const Var& weight, float eps,
+             bool zero_centered = false);
 
 // Нормировка с центрированием и свободным членом — для сравнения с RMSNorm.
 Var layer_norm(const Var& input, const Var& weight, const Var& bias, float eps);

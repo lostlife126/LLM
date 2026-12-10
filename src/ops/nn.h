@@ -25,11 +25,25 @@ namespace ops {
 // В отличие от LayerNorm не вычитает среднее. Это не упрощение ради экономии:
 // оказалось, что центрирование в трансформере ничего не даёт, а нормировка
 // масштаба — даёт. Одна редукция вместо двух.
-Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps);
+//
+// zero_centered меняет смысл веса: множителем становится (1 + w), а не w. Это
+// не косметика, а другое соглашение о том, что записано в чекпоинте. Нулевой
+// вес при нём означает тождественную нормировку, поэтому и инициализируется
+// такой вес нулями, а не единицами.
+//
+// Соглашение встречается в современных моделях, и путать его с обычным нельзя
+// ни в какую сторону: веса, записанные под одно, прочитанные под другое, дают
+// работающую модель с неверным масштабом каждой нормировки. На выходе будет
+// связный текст.
+Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps,
+                bool zero_centered = false);
 
+// Градиент по ВЕСУ от сдвига не зависит: производная x*scale*(1 + w) по w — то
+// же x*scale, что и у x*scale*w. Меняется только градиент по входу, где вместо
+// w стоит (1 + w).
 void rms_norm_backward(const Tensor& grad_output, const Tensor& input,
                        const Tensor& weight, float eps, Tensor* grad_input,
-                       Tensor* grad_weight);
+                       Tensor* grad_weight, bool zero_centered = false);
 
 // LayerNorm по последней оси: y = (x - mean) / sqrt(var + eps) * w + b.
 //

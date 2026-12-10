@@ -367,6 +367,96 @@ LLM_TEST(Variants, QkNormAddsTwoVectorsPerLayer) {
   LLM_CHECK_EQ(normed_model.parameter_count(), normed.parameter_count());
 }
 
+LLM_TEST(Variants, ZeroCenteredNormStartsAsIdentity) {
+  // Две модели с одним зерном: одна с обычным весом нормировки, другая с
+  // нулевым центром. На старте обе нормировки тождественны — единица против
+  // (1 + 0), — поэтому логиты обязаны совпасть ПОБИТОВО.
+  //
+  // Проверка сильнее, чем кажется. Она разом ловит перепутанное стартовое
+  // значение (ноль вместо единицы или наоборот), забытый признак в любом из
+  // трёх мест, где нормировка вызывается, и сдвиг потока случайных чисел:
+  // Tensor::full генератор не трогает, и если бы тронул, веса разошлись бы.
+  ModelConfig ordinary = base_config();
+  ordinary.qk_norm = true;
+
+  ModelConfig centered = ordinary;
+  centered.zero_centered_norm = true;
+
+  Model plain(ordinary, 4242);
+  Model shifted(centered, 4242);
+
+  const std::vector<int32_t> ids = periodic_task(3, 0);
+  const Var a = plain.forward(ids, 2, 8);
+  const Var b = shifted.forward(ids, 2, 8);
+  LLM_CHECK(a.value().shape() == b.value().shape());
+  for (int64_t position = 0; position < 2 * 8; ++position) {
+    const int64_t item = position / 8;
+    const int64_t step = position % 8;
+    for (int64_t token = 0; token < ordinary.vocab_size; ++token) {
+      LLM_CHECK_MSG(
+          a.value()(item, step, token) == b.value()(item, step, token),
+          "логиты разошлись в (" << item << ", " << step << ", " << token
+                                 << "): " << a.value()(item, step, token)
+                                 << " против " << b.value()(item, step, token));
+    }
+  }
+}
+
+LLM_TEST(Variants, ZeroCenteredNormWeightsStartAtZero) {
+  // Стартовое значение веса — наблюдаемый факт, а не намерение: при нулевом
+  // центре он обязан быть нулём, иначе модель начинает с удвоенного масштаба
+  // на каждой нормировке и ничем этого не выдаёт.
+  ModelConfig config = base_config();
+  config.qk_norm = true;
+  config.zero_centered_norm = true;
+  Model model(config, 77);
+
+  int64_t norms_seen = 0;
+  const std::vector<llm::nn::NamedParameter> parameters = model.parameters();
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    const std::string& name = parameters[i].name;
+    const bool is_norm = name.find("norm") != std::string::npos;
+    if (!is_norm) {
+      continue;
+    }
+    ++norms_seen;
+    const llm::Tensor& value = parameters[i].value->value();
+    for (int64_t k = 0; k < value.numel(); ++k) {
+      LLM_CHECK_MSG(
+          value.data()[k] == 0.0f,
+          "вес " << name << " начинается не с нуля: " << value.data()[k]);
+    }
+  }
+  // Непустота: имена нормировок обязаны найтись, иначе цикл не проверил
+  // ничего и тест прошёл бы на модели вообще без нормировок.
+  LLM_CHECK_MSG(
+      norms_seen >= 2 * config.n_layers,
+      "нашлось всего " << norms_seen << " весов нормировок — проверять нечего");
+}
+
+LLM_TEST(Variants, ZeroCenteredNormIsPartOfConfigIdentity) {
+  // Признак обязан участвовать в сравнении конфигураций. Проверка стоит
+  // отдельным тестом, потому что сторож sizeof(ModelConfig) этого поля НЕ
+  // поймал: четвёртый bool лёг в зазор выравнивания, размер не изменился, и
+  // сборка не остановилась. Если бы признак выпал из operator==,
+  // load_checkpoint принял бы чужой снимок: формы и имена весов сошлись бы
+  // полностью.
+  ModelConfig ordinary = base_config();
+  ModelConfig centered = ordinary;
+  centered.zero_centered_norm = true;
+  LLM_CHECK(!(ordinary == centered));
+  LLM_CHECK(ordinary != centered);
+}
+
+LLM_TEST(Variants, ZeroCenteredNormRejectedWithLayerNorm) {
+  // У LayerNorm свободный член есть и так, и признак там не делал бы ничего —
+  // то есть молча ничего. Такое принимать нельзя.
+  ModelConfig config = base_config();
+  config.norm = llm::nn::NormKind::kLayerNorm;
+  config.zero_centered_norm = true;
+  LLM_EXPECT_THROWS(config.validate());
+}
+
 LLM_TEST(Variants, ZLossKeepsLogitsNearZero) {
   // Softmax не меняется от добавления константы ко всем логитам строки,
   // поэтому без штрафа они свободно уезжают от нуля целой группой. Штраф
