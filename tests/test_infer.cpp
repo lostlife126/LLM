@@ -471,6 +471,20 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
     c.tie_embeddings = false;
     variants.push_back(Variant{"развязанные эмбеддинги", c});
   }
+  {
+    ModelConfig c = test_config();
+    c.zero_centered_norm = true;
+    variants.push_back(Variant{"нулевой центр нормировки", c});
+  }
+  {
+    // Вентиль на выходе внимания проверять кэшем особенно стоит: при генерации
+    // длина запроса равна единице, а вентиль вырезается из проекции срезом по
+    // последней оси. Ошибка в срезе задела бы именно этот путь и не задела бы
+    // обучение, где длина больше единицы.
+    ModelConfig c = test_config();
+    c.attention_output_gate = true;
+    variants.push_back(Variant{"вентиль внимания", c});
+  }
 
   // Сколько значений реально сверено. Без этого счётчика проверка пуста при
   // нулевом числе шагов: размеры сойдутся (оба нуля), внутренний цикл не

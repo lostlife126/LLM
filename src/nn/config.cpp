@@ -129,7 +129,7 @@ int64_t ModelConfig::parameter_count() const {
     total += max_seq_len * d_model;  // таблица позиций
   }
 
-  const int64_t attention = d_model * d_model     // Q
+  const int64_t attention = d_model * query_width()  // Q, при вентиле двойная
                             + d_model * kv_dim()  // K
                             + d_model * kv_dim()  // V
                             + d_model * d_model;  // O
@@ -163,6 +163,9 @@ std::string ModelConfig::to_string() const {
   }
   if (zero_centered_norm) {
     oss << " norm1+w";
+  }
+  if (attention_output_gate) {
+    oss << " attn_gate";
   }
   if (qk_norm) {
     oss << " qk_norm";
@@ -242,7 +245,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&
          lhs.post_norm == rhs.post_norm && lhs.qk_norm == rhs.qk_norm &&
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
-         lhs.zero_centered_norm == rhs.zero_centered_norm;
+         lhs.zero_centered_norm == rhs.zero_centered_norm &&
+         lhs.attention_output_gate == rhs.attention_output_gate;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {

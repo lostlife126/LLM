@@ -602,6 +602,34 @@ LLM_TEST(Nn, GradRope) {
       fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({2, 4, 6}), 70)}));
 }
 
+LLM_TEST(Nn, GradSigmoid) {
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::sigmoid(v[0]), 8211);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 5}), 8212)}));
+}
+
+LLM_TEST(Nn, SigmoidMatchesSiluDividedByInput) {
+  // Сигмоида сверяется с уже проверенной SiLU: silu(x) = x * sigmoid(x),
+  // поэтому на входе без нулей отношение обязано дать сигмоиду. Сверка с
+  // соседней операцией, а не с std::exp, умышленно — std::exp на пути модели
+  // запрещён, и эталоном он быть не должен.
+  const llm::Tensor input = random_tensor(llm::Shape({4, 7}), 8213, 0.5f, 3.0f);
+  const llm::Tensor s = llm::ops::sigmoid(input);
+  const llm::Tensor via_silu = llm::ops::silu(input);
+  for (int64_t k = 0; k < input.numel(); ++k) {
+    const float x = input.data()[k];
+    LLM_CHECK(std::fabs(x) > 1e-3f);
+    LLM_EXPECT_NEAR(s.data()[k], via_silu.data()[k] / x, 1e-6);
+  }
+  // Диапазон: сигмоида обязана лежать строго между нулём и единицей.
+  for (int64_t k = 0; k < s.numel(); ++k) {
+    LLM_CHECK_MSG(s.data()[k] > 0.0f && s.data()[k] < 1.0f,
+                  "сигмоида вышла за (0, 1): " << s.data()[k]);
+  }
+}
+
 LLM_TEST(Nn, GradZeroCenteredNorm) {
   // Градиент проверяется отдельно: по входу в формуле стоит (1 + w) вместо w,
   // а по весу формула та же — и вот это «та же» численная проверка как раз и

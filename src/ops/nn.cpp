@@ -509,6 +509,40 @@ Tensor silu(const Tensor& input) {
   return out;
 }
 
+Tensor sigmoid(const Tensor& input) {
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+
+  // Границы кусков на результат не влияют: ядро обрабатывает хвост куска тем
+  // же кодом, что и середину. Иначе результат зависел бы от числа потоков —
+  // куски режет parallel_range.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    sigmoid_array(x + begin, y + begin, end - begin);
+  });
+  return out;
+}
+
+Tensor sigmoid_backward(const Tensor& grad_output, const Tensor& input) {
+  Tensor grad_holder;
+  Tensor input_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* x = dense_data(input, &input_holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* dx = out.data();
+  // Сигмоида пишется прямо в результат: он всё равно будет перезаписан
+  // следующей строкой. Тот же приём, что и в silu_backward рядом.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    sigmoid_array(x + begin, dx + begin, end - begin);
+    for (int64_t i = begin; i < end; ++i) {
+      const float s = dx[i];
+      dx[i] = g[i] * s * (1.0f - s);
+    }
+  });
+  return out;
+}
+
 Tensor silu_backward(const Tensor& grad_output, const Tensor& input) {
   Tensor grad_holder;
   Tensor input_holder;

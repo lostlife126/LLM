@@ -70,6 +70,23 @@ Tensor softmax_backward(const Tensor& grad_output, const Tensor& output);
 Tensor silu(const Tensor& input);
 Tensor silu_backward(const Tensor& grad_output, const Tensor& input);
 
+// Сигмоида сама по себе: 1 / (1 + exp(-x)).
+//
+// Нужна как вентиль — множитель в диапазоне (0, 1), которым подслой решает,
+// сколько своего выхода пропустить дальше. До сих пор в проекте она жила
+// только внутри SiLU.
+//
+// Считается тем же sigmoid_array, что и внутри SiLU, а не через ops::exp.
+// Это существенно: ops::exp уходит в libm, а он не определён стандартом до
+// последнего разряда, и операция на пути модели развела бы между собой машины
+// с разными libc. Разбор — в ops/fast_exp.h.
+Tensor sigmoid(const Tensor& input);
+
+// Производная сигмоиды — s * (1 - s). Берётся вход, а не выход, как и у SiLU
+// по соседству: сигмоида пересчитывается одним векторным проходом, и ленте не
+// приходится держать ещё один тензор размером с активации.
+Tensor sigmoid_backward(const Tensor& grad_output, const Tensor& input);
+
 // GELU в приближении через tanh — то, что реально считают под именем GELU.
 // Нужен для сравнения с SwiGLU в M7.
 Tensor gelu(const Tensor& input);

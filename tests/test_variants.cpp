@@ -87,6 +87,14 @@ std::vector<ModelConfig> all_variants() {
   ModelConfig z = base_config();
   z.z_loss_coef = 1e-4f;
   variants.push_back(z);
+
+  ModelConfig centered = base_config();
+  centered.zero_centered_norm = true;
+  variants.push_back(centered);
+
+  ModelConfig attn_gate = base_config();
+  attn_gate.attention_output_gate = true;
+  variants.push_back(attn_gate);
   return variants;
 }
 
@@ -365,6 +373,234 @@ LLM_TEST(Variants, QkNormAddsTwoVectorsPerLayer) {
   LLM_CHECK_EQ(normed_model.parameter_count() - plain_model.parameter_count(),
                2 * plain.head_dim() * plain.n_layers);
   LLM_CHECK_EQ(normed_model.parameter_count(), normed.parameter_count());
+}
+
+// Ищет параметр по имени; отсутствие — ошибка теста, а не повод вернуть ноль.
+llm::Tensor* find_weight(std::vector<llm::nn::NamedParameter>* parameters,
+                         const std::string& name) {
+  for (std::size_t i = 0; i < parameters->size(); ++i) {
+    if ((*parameters)[i].name == name) {
+      return &(*parameters)[i].value->value();
+    }
+  }
+  LLM_CHECK_MSG(false, "параметр " << name << " не найден");
+  return nullptr;
+}
+
+LLM_TEST(Variants, AttentionGateCountsExtraQueryHalf) {
+  // Вентиль удваивает проекцию запросов и больше ничего к числу параметров не
+  // добавляет: ровно d_model * n_heads * head_dim на слой.
+  ModelConfig plain = base_config();
+  ModelConfig gated = plain;
+  gated.attention_output_gate = true;
+
+  Model plain_model(plain, 61);
+  Model gated_model(gated, 61);
+
+  const int64_t extra =
+      plain.d_model * plain.n_heads * plain.head_dim() * plain.n_layers;
+  LLM_CHECK_EQ(gated_model.parameter_count() - plain_model.parameter_count(),
+               extra);
+  // Подсчёт по конфигурации обязан совпасть с настоящим числом весов: иначе
+  // одно из двух врёт, и неизвестно которое.
+  LLM_CHECK_EQ(gated_model.parameter_count(), gated.parameter_count());
+}
+
+LLM_TEST(Variants, AttentionGateUsesSecondHalfOfEachHead) {
+  // Решающая проверка раскладки проекции запросов.
+  //
+  // Обнуляем ВТОРУЮ половину каждой головы. Тогда вентиль — сигмоида нуля, то
+  // есть ровно одна вторая, и выход внимания обязан стать половиной от
+  // невентильного при тех же прочих весах. Половина в двоичной записи точна,
+  // поэтому сравнение строгое по сути, а допуск оставлен только на порядок
+  // суммирования в выходной проекции.
+  //
+  // Проверка различает именно половины. Если бы вентилем считалась первая,
+  // обнуление второй убило бы сами запросы, и результат был бы не половиной, а
+  // ничем на него не похожим. А если бы деление шло не по головам, а по всей
+  // проекции целиком, запросы одних голов достались бы вентилям других.
+  ModelConfig gated = base_config();
+  gated.attention_output_gate = true;
+  const ModelConfig plain = base_config();
+
+  const int64_t heads = plain.n_heads;
+  const int64_t hd = plain.head_dim();
+  const int64_t d_model = plain.d_model;
+
+  llm::Rng rng_a(31);
+  llm::Rng rng_b(31);
+  llm::nn::Attention with_gate(gated, &rng_a);
+  llm::nn::Attention without(plain, &rng_b);
+
+  std::vector<llm::nn::NamedParameter> gated_parameters;
+  std::vector<llm::nn::NamedParameter> plain_parameters;
+  with_gate.collect("attention", &gated_parameters);
+  without.collect("attention", &plain_parameters);
+
+  // Веса двух объектов разошлись бы сами: вентильная проекция тянет из
+  // генератора вдвое больше чисел, и всё, что рисуется после неё, сдвигается.
+  // Поэтому прочие веса копируются, а не берутся «из того же зерна».
+  const char* const shared[] = {"attention.key.weight",
+                                "attention.value.weight",
+                                "attention.output.weight"};
+  for (int i = 0; i < 3; ++i) {
+    const llm::Tensor* from = find_weight(&gated_parameters, shared[i]);
+    llm::Tensor* to = find_weight(&plain_parameters, shared[i]);
+    LLM_CHECK(from->shape() == to->shape());
+    for (int64_t k = 0; k < from->numel(); ++k) {
+      to->data()[k] = from->data()[k];
+    }
+  }
+
+  llm::Tensor* gated_query =
+      find_weight(&gated_parameters, "attention.query.weight");
+  llm::Tensor* plain_query =
+      find_weight(&plain_parameters, "attention.query.weight");
+  LLM_CHECK_EQ(gated_query->dim(1), 2 * heads * hd);
+  LLM_CHECK_EQ(plain_query->dim(1), heads * hd);
+
+  for (int64_t row = 0; row < d_model; ++row) {
+    for (int64_t head = 0; head < heads; ++head) {
+      for (int64_t i = 0; i < hd; ++i) {
+        // Первая половина головы — сам запрос: её переносим в невентильную
+        // проекцию, чтобы запросы у двух объектов совпали.
+        (*plain_query)(row, head* hd + i) =
+            (*gated_query)(row, head * 2 * hd + i);
+        // Вторая половина — вентиль: её обнуляем, чтобы сигмоида дала 1/2.
+        (*gated_query)(row, head * 2 * hd + hd + i) = 0.0f;
+      }
+    }
+  }
+
+  const llm::Tensor input = random_tensor(llm::Shape({1, 4, d_model}), 8301);
+  const Var a = with_gate.forward(Var::constant(input), 0);
+  const Var b = without.forward(Var::constant(input), 0);
+  LLM_CHECK(a.value().shape() == b.value().shape());
+
+  bool anything_nonzero = false;
+  for (int64_t k = 0; k < a.value().numel(); ++k) {
+    const float gated_value = a.value().data()[k];
+    const float plain_value = b.value().data()[k];
+    LLM_EXPECT_NEAR(gated_value, 0.5f * plain_value, 1e-5);
+    if (std::fabs(plain_value) > 1e-4f) {
+      anything_nonzero = true;
+    }
+  }
+  // Непустота: невентильный выход обязан быть не нулевым, иначе равенство
+  // «половина нуля есть нуль» прошло бы само собой.
+  LLM_CHECK_MSG(anything_nonzero,
+                "невентильный выход вышел нулевым — "
+                "сравнивать не с чем");
+}
+
+LLM_TEST(Variants, AttentionGateAppliedBeforeOutputProjection) {
+  // Проверка ПОРЯДКА: вентиль стоит до выходной проекции, а не после.
+  //
+  // Предыдущая проверка этого не различает, и это свойство, а не упущение:
+  // выходная проекция линейна и без свободного члена, поэтому РАВНОМЕРНЫЙ
+  // вентиль проходит через неё одинаково в любом порядке. Различает только
+  // неравномерный.
+  //
+  // Устройство проверки. Вентиль делается почти ступенькой: у головы 0 он
+  // большой положительный, у остальных — большой отрицательный, то есть
+  // сигмоида даёт практически единицу и практически нуль. Тогда «вентиль до
+  // проекции» равен проекции от выхода, где каналы всех голов, кроме нулевой,
+  // занулены, — а это то же самое, что обнулить соответствующие СТРОКИ
+  // выходной проекции и вентиль не включать вовсе. Вот с этим и сверяемся.
+  //
+  // Чтобы вентиль не зависел от данных, первый канал входа сделан единицей, а
+  // вес вентиля ненулевым только в этой строке.
+  ModelConfig gated = base_config();
+  gated.attention_output_gate = true;
+  const ModelConfig plain = base_config();
+
+  const int64_t heads = plain.n_heads;
+  const int64_t hd = plain.head_dim();
+  const int64_t d_model = plain.d_model;
+
+  llm::Rng rng_a(53);
+  llm::Rng rng_b(53);
+  llm::nn::Attention with_gate(gated, &rng_a);
+  llm::nn::Attention reference(plain, &rng_b);
+
+  std::vector<llm::nn::NamedParameter> gated_parameters;
+  std::vector<llm::nn::NamedParameter> plain_parameters;
+  with_gate.collect("attention", &gated_parameters);
+  reference.collect("attention", &plain_parameters);
+
+  const char* const shared[] = {"attention.key.weight",
+                                "attention.value.weight"};
+  for (int i = 0; i < 2; ++i) {
+    const llm::Tensor* from = find_weight(&gated_parameters, shared[i]);
+    llm::Tensor* to = find_weight(&plain_parameters, shared[i]);
+    for (int64_t k = 0; k < from->numel(); ++k) {
+      to->data()[k] = from->data()[k];
+    }
+  }
+
+  llm::Tensor* gated_query =
+      find_weight(&gated_parameters, "attention.query.weight");
+  llm::Tensor* plain_query =
+      find_weight(&plain_parameters, "attention.query.weight");
+  const float kBig = 30.0f;  // sigmoid(30) и sigmoid(-30) неотличимы от 1 и 0
+  for (int64_t row = 0; row < d_model; ++row) {
+    for (int64_t head = 0; head < heads; ++head) {
+      for (int64_t i = 0; i < hd; ++i) {
+        (*plain_query)(row, head* hd + i) =
+            (*gated_query)(row, head * 2 * hd + i);
+        // Вентиль берётся только из первого канала входа, который равен
+        // единице.
+        const float gate_weight = row == 0 ? (head == 0 ? kBig : -kBig) : 0.0f;
+        (*gated_query)(row, head * 2 * hd + hd + i) = gate_weight;
+      }
+    }
+  }
+
+  // Выходная проекция: у эталона обнуляются строки тех каналов, которые вентиль
+  // закрывает. Строка веса — это входной канал, потому что вес лежит как
+  // (вход, выход).
+  llm::Tensor* gated_output =
+      find_weight(&gated_parameters, "attention.output.weight");
+  llm::Tensor* plain_output =
+      find_weight(&plain_parameters, "attention.output.weight");
+  for (int64_t channel = 0; channel < d_model; ++channel) {
+    const bool open = channel < hd;  // каналы головы 0
+    for (int64_t column = 0; column < d_model; ++column) {
+      (*plain_output)(channel, column) =
+          open ? (*gated_output)(channel, column) : 0.0f;
+    }
+  }
+
+  llm::Tensor input = random_tensor(llm::Shape({1, 4, d_model}), 8302);
+  for (int64_t step = 0; step < 4; ++step) {
+    input(0, step, 0) = 1.0f;
+  }
+
+  const Var a = with_gate.forward(Var::constant(input), 0);
+  const Var b = reference.forward(Var::constant(input), 0);
+  LLM_CHECK(a.value().shape() == b.value().shape());
+
+  bool anything_nonzero = false;
+  for (int64_t k = 0; k < a.value().numel(); ++k) {
+    LLM_EXPECT_NEAR(a.value().data()[k], b.value().data()[k], 1e-5);
+    if (std::fabs(b.value().data()[k]) > 1e-4f) {
+      anything_nonzero = true;
+    }
+  }
+  // Непустота: эталон обязан быть не нулевым, иначе сходятся два нуля.
+  LLM_CHECK_MSG(anything_nonzero, "эталон вышел нулевым — сравнивать нечего");
+}
+
+LLM_TEST(Variants, AttentionGateIsPartOfConfigIdentity) {
+  // Признак меняет ФОРМУ проекции запросов, поэтому выпадение его из сравнения
+  // конфигураций страшнее прочих: load_checkpoint принял бы снимок, у которого
+  // проекция вдвое шире или вдвое уже. Сторож sizeof его не поймал — пятый
+  // bool лёг в зазор выравнивания.
+  ModelConfig plain = base_config();
+  ModelConfig gated = plain;
+  gated.attention_output_gate = true;
+  LLM_CHECK(!(plain == gated));
+  LLM_CHECK(plain != gated);
 }
 
 LLM_TEST(Variants, ZeroCenteredNormStartsAsIdentity) {

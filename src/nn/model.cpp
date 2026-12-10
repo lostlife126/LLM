@@ -219,8 +219,7 @@ void Linear::collect(const std::string& prefix,
 
 Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
   const int64_t d_model = config.d_model;
-  query_ =
-      Linear(d_model, config.n_heads * config.head_dim(), config.init_std, rng);
+  query_ = Linear(d_model, config.query_width(), config.init_std, rng);
   key_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
   value_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
   output_ = Linear(d_model, d_model, residual_init_std(config), rng);
@@ -276,7 +275,27 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   const int64_t heads = config_.n_heads;
   const int64_t head_dim = config_.head_dim();
 
-  Var queries = split_heads(query_.forward(input), batch, seq, heads);
+  Var queries;
+  Var output_gate;
+  if (config_.attention_output_gate) {
+    // Проекция запросов отдаёт по две размерности головы на каждую голову:
+    // сначала сам запрос, потом вентиль. Поэтому форма (b, t, heads, 2 * hd), и
+    // срез по последней оси делит их, не перемешивая головы между собой.
+    //
+    // Раскладка именно такая, а не «сначала все запросы, потом все вентили».
+    // Разница не в удобстве: при неверном прочтении запросы одной головы
+    // досталились бы вентилю другой, модель осталась бы работоспособной и
+    // считала бы не то.
+    const Var paired = autograd::reshape(
+        query_.forward(input), Shape({batch, seq, heads, 2 * head_dim}));
+    queries = autograd::permute(autograd::slice(paired, 3, 0, head_dim),
+                                {0, 2, 1, 3});
+    output_gate =
+        autograd::reshape(autograd::slice(paired, 3, head_dim, head_dim),
+                          Shape({batch, seq, heads * head_dim}));
+  } else {
+    queries = split_heads(query_.forward(input), batch, seq, heads);
+  }
   Var keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads);
   Var values =
       split_heads(value_.forward(input), batch, seq, config_.n_kv_heads);
@@ -357,6 +376,11 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   result = autograd::reshape(result, Shape({batch, heads, seq, head_dim}));
   result = autograd::permute(result, {0, 2, 1, 3});
   result = autograd::reshape(result, Shape({batch, seq, heads * head_dim}));
+  if (config_.attention_output_gate) {
+    // Вентиль стоит ДО выходной проекции: он решает, сколько выхода внимания
+    // пропустить, а не правит уже спроецированное.
+    result = autograd::mul(result, autograd::sigmoid(output_gate));
+  }
   return output_.forward(result);
 }
 

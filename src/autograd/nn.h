@@ -24,6 +24,7 @@ Var rms_norm(const Var& input, const Var& weight, float eps,
 Var layer_norm(const Var& input, const Var& weight, const Var& bias, float eps);
 
 Var softmax(const Var& input);
+Var sigmoid(const Var& input);
 Var silu(const Var& input);
 Var gelu(const Var& input);
 

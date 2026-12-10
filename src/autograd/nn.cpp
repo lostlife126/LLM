@@ -125,6 +125,20 @@ Var softmax(const Var& input) {
       });
 }
 
+Var sigmoid(const Var& input) {
+  Tensor value = ops::sigmoid(input.value());
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const Tensor saved_input = input.value();
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "sigmoid", {node},
+      [node, saved_input](const Tensor& grad) {
+        node->accumulate(ops::sigmoid_backward(grad, saved_input));
+      });
+}
+
 Var silu(const Var& input) {
   Tensor value = ops::silu(input.value());
   if (!tracking(input)) {
