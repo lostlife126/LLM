@@ -25,6 +25,17 @@ Var layer_norm(const Var& input, const Var& weight, const Var& bias, float eps);
 
 Var softmax(const Var& input);
 Var sigmoid(const Var& input);
+
+// Линейное внимание с гейтовым дельта-правилом; разбор правила — в
+// ops/delta_rule.h.
+//
+// Начальное состояние передаётся тензором, а не Var, и это не упрощение:
+// оно приходит из кэша, а через кэш градиент не идёт — ровно как у KV-кэша.
+// final_state, если не nullptr, получает состояние после последнего шага.
+Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
+                     const Var& decay, const Var& beta,
+                     const Tensor& initial_state = Tensor(),
+                     Tensor* final_state = nullptr);
 Var silu(const Var& input);
 Var gelu(const Var& input);
 

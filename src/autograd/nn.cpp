@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "core/check.h"
+#include "ops/delta_rule.h"
 #include "ops/elementwise.h"
 #include "ops/embedding.h"
 #include "ops/loss.h"
@@ -123,6 +124,85 @@ Var softmax(const Var& input) {
       [node, saved_output](const Tensor& grad) {
         node->accumulate(ops::softmax_backward(grad, saved_output));
       });
+}
+
+Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
+                     const Var& decay, const Var& beta,
+                     const Tensor& initial_state, Tensor* final_state) {
+  Tensor out = ops::gated_delta_rule(query.value(), key.value(), value.value(),
+                                     decay.value(), beta.value(), initial_state,
+                                     final_state);
+  const bool any_grad = query.requires_grad() || key.requires_grad() ||
+                        value.requires_grad() || decay.requires_grad() ||
+                        beta.requires_grad();
+  if (!grad_enabled() || !any_grad) {
+    return Var::constant(std::move(out));
+  }
+
+  const NodePtr query_node = query.requires_grad() ? query.node() : nullptr;
+  const NodePtr key_node = key.requires_grad() ? key.node() : nullptr;
+  const NodePtr value_node = value.requires_grad() ? value.node() : nullptr;
+  const NodePtr decay_node = decay.requires_grad() ? decay.node() : nullptr;
+  const NodePtr beta_node = beta.requires_grad() ? beta.node() : nullptr;
+
+  std::vector<NodePtr> parents;
+  if (query_node) {
+    parents.push_back(query_node);
+  }
+  if (key_node) {
+    parents.push_back(key_node);
+  }
+  if (value_node) {
+    parents.push_back(value_node);
+  }
+  if (decay_node) {
+    parents.push_back(decay_node);
+  }
+  if (beta_node) {
+    parents.push_back(beta_node);
+  }
+
+  // Обратный проход считает все пять градиентов одним обходом: он всё равно
+  // восстанавливает состояния прохода, и делать это пять раз было бы
+  // расточительно. Поэтому сохраняются все входы, даже если градиент нужен
+  // не каждому.
+  const Tensor saved_query = query.value();
+  const Tensor saved_key = key.value();
+  const Tensor saved_value = value.value();
+  const Tensor saved_decay = decay.value();
+  const Tensor saved_beta = beta.value();
+  const Tensor saved_state = initial_state;
+
+  return Var::from_op(std::move(out), "gated_delta_rule", std::move(parents),
+                      [query_node, key_node, value_node, decay_node, beta_node,
+                       saved_query, saved_key, saved_value, saved_decay,
+                       saved_beta, saved_state](const Tensor& grad) {
+                        Tensor grad_query;
+                        Tensor grad_key;
+                        Tensor grad_value;
+                        Tensor grad_decay;
+                        Tensor grad_beta;
+                        ops::gated_delta_rule_backward(
+                            grad, saved_query, saved_key, saved_value,
+                            saved_decay, saved_beta, saved_state, &grad_query,
+                            &grad_key, &grad_value, &grad_decay, &grad_beta,
+                            nullptr);
+                        if (query_node) {
+                          query_node->accumulate(std::move(grad_query));
+                        }
+                        if (key_node) {
+                          key_node->accumulate(std::move(grad_key));
+                        }
+                        if (value_node) {
+                          value_node->accumulate(std::move(grad_value));
+                        }
+                        if (decay_node) {
+                          decay_node->accumulate(std::move(grad_decay));
+                        }
+                        if (beta_node) {
+                          beta_node->accumulate(std::move(grad_beta));
+                        }
+                      });
 }
 
 Var sigmoid(const Var& input) {
