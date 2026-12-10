@@ -95,6 +95,28 @@ void ModelConfig::validate() const {
                   "окно свёртки " << linear_conv_kernel << " пусто");
   }
 
+  // Скользящее окно. Два написания одного и того же — окно без скользящих
+  // слоёв и слои без окна — расходятся молча, поэтому отвергаются оба.
+  LLM_CHECK_MSG(sliding_window >= 0,
+                "окно внимания " << sliding_window << " отрицательно");
+  LLM_CHECK_MSG(full_attention_layers >= 0, "слоёв полного внимания "
+                                                << full_attention_layers
+                                                << " отрицательно");
+  if (sliding_window == 0) {
+    LLM_CHECK_MSG(full_attention_layers == 0,
+                  "задано " << full_attention_layers
+                            << " слоёв полного внимания, но окна нет — "
+                               "число ни на что не влияет");
+  } else {
+    LLM_CHECK_MSG(full_attention_layers < n_layers,
+                  "первых слоёв полного внимания " << full_attention_layers
+                                                   << " при " << n_layers
+                                                   << " слоях: ни одного "
+                                                      "скользящего не "
+                                                      "осталось, и это то же, "
+                                                      "что отсутствие окна");
+  }
+
   // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
   // и так, и признак там не делал бы ничего — то есть молча ничего.
   LLM_CHECK_MSG(!zero_centered_norm || norm == NormKind::kRmsNorm,
@@ -249,6 +271,9 @@ std::string ModelConfig::to_string() const {
   if (attention_qkv_bias) {
     oss << " qkv_bias";
   }
+  if (sliding_window != 0) {
+    oss << " window=" << sliding_window << " after=" << full_attention_layers;
+  }
   if (z_loss_coef > 0.0f) {
     oss << " z_loss=" << z_loss_coef;
   }
@@ -366,6 +391,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
          lhs.attention_qkv_bias == rhs.attention_qkv_bias &&
+         lhs.sliding_window == rhs.sliding_window &&
+         lhs.full_attention_layers == rhs.full_attention_layers &&
          lhs.full_attention_period == rhs.full_attention_period &&
          lhs.linear_key_heads == rhs.linear_key_heads &&
          lhs.linear_value_heads == rhs.linear_value_heads &&

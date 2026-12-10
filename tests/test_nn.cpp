@@ -1161,3 +1161,152 @@ LLM_TEST(Nn, GradSoftmaxAndCrossEntropyOnLongerRows) {
         fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({4, 19}), 95)}));
   }
 }
+
+LLM_TEST(Nn, SlidingWindowOpensExactlyTheLastWindowPositions) {
+  // Граница окна. Их правило: ключ k виден при k > q - window и k <= q
+  // (masking_utils.py:96 и 77), то есть открыто ровно window позиций, считая
+  // себя. Ошибка на единицу здесь не падает и не выглядит странно — модель
+  // смотрит чуть дальше или чуть ближе, чем обучена, — поэтому границы
+  // выписаны руками, а не взяты из того же выражения, что в коде.
+  const int64_t keys = 9;
+  const llm::Tensor scores =
+      llm::Tensor::full(llm::Shape({1, keys, keys}), 1.0f);
+
+  const int64_t windows[] = {1, 2, 3, 9, 20};
+  for (std::size_t w = 0; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+    const int64_t window = windows[w];
+    const llm::Tensor masked = llm::ops::causal_mask(scores, 0, window);
+    for (int64_t query = 0; query < keys; ++query) {
+      for (int64_t key = 0; key < keys; ++key) {
+        const bool expected = key <= query && key > query - window;
+        const bool open = masked(0, query, key) == 1.0f;
+        LLM_CHECK_MSG(open == expected,
+                      "окно " << window << ": запрос " << query << ", ключ "
+                              << key << " " << (open ? "открыт" : "закрыт")
+                              << ", а должен быть "
+                              << (expected ? "открыт" : "закрыт"));
+      }
+    }
+  }
+
+  // Со сдвигом запросов — так бывает при генерации с кэшем, когда запрос один,
+  // а ключей уже много. Номер позиции запроса здесь query + offset.
+  const int64_t offset = 5;
+  const llm::Tensor one = llm::Tensor::full(llm::Shape({1, 1, keys}), 1.0f);
+  const llm::Tensor shifted = llm::ops::causal_mask(one, offset, 3);
+  for (int64_t key = 0; key < keys; ++key) {
+    const bool expected = key <= offset && key > offset - 3;
+    LLM_CHECK_MSG((shifted(0, 0, key) == 1.0f) == expected,
+                  "со сдвигом " << offset << " ключ " << key << " не на месте");
+  }
+
+  // Ноль — вся история, и это отличается от окна во всю длину только тем, что
+  // не зависит от длины.
+  const llm::Tensor unlimited = llm::ops::causal_mask(scores, 0, 0);
+  const llm::Tensor wide = llm::ops::causal_mask(scores, 0, keys);
+  for (int64_t query = 0; query < keys; ++query) {
+    for (int64_t key = 0; key < keys; ++key) {
+      LLM_CHECK(unlimited(0, query, key) == wide(0, query, key));
+    }
+  }
+}
+
+LLM_TEST(Nn, MaskedSoftmaxWithWindowMatchesTheSeparateChainBitwise) {
+  // Тот же договор, что и без окна: слитая цепочка обязана совпадать с
+  // раздельной ПОБИТОВО. С окном это не даётся само — у слитой строка теперь
+  // начинается не с нуля, а row_sum раскладывает элемент i в накопитель
+  // i % kRowParts. Сложи она укороченную строку со сдвинутого указателя —
+  // раскладка поменялась бы, а с ней последний разряд. Поэтому голова строки
+  // зануляется, и сумма идёт с нуля; проверка здесь именно об этом.
+  const float scale = 0.3125f;
+  const int64_t windows[] = {1, 2, 5, 13};
+  for (std::size_t w = 0; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+    const int64_t window = windows[w];
+    // Формы согласованы со сдвигом: при offset запросу с номером q
+    // соответствует позиция q + offset, и ключей обязано быть не меньше. Иначе
+    // получилась бы строка без единого видимого ключа — случай, на который
+    // побитового договора нет (разбор в ops/nn.h), и тест проверял бы не то.
+    for (int64_t offset = 0; offset <= 3; ++offset) {
+      const llm::Tensor scores = random_tensor(llm::Shape({2, 9, 13}), 907);
+      const llm::Tensor separate = llm::ops::softmax(llm::ops::causal_mask(
+          llm::ops::mul_scalar(scores, scale), offset, window));
+      const llm::Tensor fused =
+          llm::ops::masked_softmax(scores, scale, offset, window);
+      expect_bitwise_equal("masked_softmax с окном", separate, fused);
+
+      // Обратный проход окна не получает вовсе: на закрытых им позициях выход
+      // нулевой, а производная softmax пропорциональна выходу. Сверка с
+      // раздельной цепочкой — проверка именно этого рассуждения.
+      const llm::Tensor grad = random_tensor(llm::Shape({2, 9, 13}), 908);
+      const llm::Tensor separate_back = llm::ops::mul_scalar(
+          llm::ops::causal_mask_backward(
+              llm::ops::softmax_backward(grad, separate), offset, window),
+          scale);
+      const llm::Tensor fused_back =
+          llm::ops::masked_softmax_backward(grad, fused, scale, offset);
+      expect_bitwise_equal("masked_softmax_backward с окном", separate_back,
+                           fused_back);
+    }
+  }
+}
+
+LLM_TEST(Nn, GradMaskedSoftmaxWithWindow) {
+  // Численная проверка обратного прохода с окном. Нужна отдельно от побитовой
+  // сверки выше: та сравнивает два наших пути между собой, и общая ошибка в
+  // обоих сократилась бы.
+  const auto fn = [](const std::vector<llm::autograd::Var>& v) {
+    return llm::testing::weighted_sum(
+        llm::autograd::masked_softmax(v[0], 0.5f, 0, 3), 909);
+  };
+  LLM_EXPECT_GRADCHECK(fn, std::vector<llm::Tensor>({random_tensor(
+                               llm::Shape({2, 7, 7}), 910, -1.0f, 1.0f)}));
+}
+
+LLM_TEST(Nn, WindowBeyondTheKeysDoesNotWritePastTheRow) {
+  // Окно может уехать целиком за пределы имеющихся ключей — так бывает, если
+  // звать эти функции со сдвигом, которого в модели не бывает. Тогда видимых
+  // позиций в строке нет ни одной.
+  //
+  // Проверка здесь не только про значения, но и про границы. Первая версия
+  // границы окна не обрезалась по длине строки, и зануление головы писало ЗА
+  // её пределы: у последней строки — за конец ВЫХОДНОГО тензора.
+  //
+  // Поймалось это сверкой значений с раздельной цепочкой, а подтвердилось
+  // санитайзером: с убранной обрезкой он показывает heap-buffer-overflow на
+  // том самом зануляющем цикле. То есть настоящий сторож здесь — сборка с
+  // санитайзером, и держится проверка на том, что этот тест в ней прогоняется.
+  // Сверять соседнюю память в самом тесте нечем: писать некуда, кроме
+  // выходного тензора, который функция создаёт сама.
+  const int64_t keys = 6;
+  const int64_t queries = 4;
+  llm::Tensor scores = llm::Tensor::full(llm::Shape({queries, keys}), 1.0f);
+
+  // Сдвиг 20 при шести ключах и окне 2: видимых ключей нет ни у одного
+  // запроса, потому что окно открывает позиции 19 и 20, а ключей всего шесть.
+  const llm::Tensor out = llm::ops::masked_softmax(scores, 0.5f, 20, 2);
+  LLM_CHECK(out.shape() == scores.shape());
+  for (int64_t query = 0; query < queries; ++query) {
+    for (int64_t key = 0; key < keys; ++key) {
+      LLM_CHECK_MSG(out(query, key) == 0.0f, "строка без видимых ключей дала "
+                                                 << out(query, key)
+                                                 << " вместо нуля");
+    }
+  }
+
+  // И то же через раздельную цепочку: она на такой строке даёт NaN, а не нули,
+  // и это названное исключение из побитового договора (разбор в ops/nn.h). Тест
+  // закрепляет именно расхождение, чтобы оно не выглядело однажды как ошибка.
+  const llm::Tensor separate = llm::ops::softmax(
+      llm::ops::causal_mask(llm::ops::mul_scalar(scores, 0.5f), 20, 2));
+  bool any_nan = false;
+  for (int64_t query = 0; query < queries; ++query) {
+    for (int64_t key = 0; key < keys; ++key) {
+      if (std::isnan(separate(query, key))) {
+        any_nan = true;
+      }
+    }
+  }
+  LLM_CHECK_MSG(any_nan,
+                "раздельная цепочка на строке без видимых ключей дала не NaN "
+                "— значит исключение в ops/nn.h описано неверно");
+}

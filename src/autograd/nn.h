@@ -56,11 +56,12 @@ Var silu(const Var& input);
 Var gelu(const Var& input);
 
 // Маска «не смотреть в будущее» на последние две оси.
-Var causal_mask(const Var& scores, int64_t query_offset);
+Var causal_mask(const Var& scores, int64_t query_offset, int64_t window = 0);
 
 // Слитая цепочка внимания: softmax(маска(scores * scale)). Совпадает с
 // раздельной побитово — см. ops/nn.h.
-Var masked_softmax(const Var& scores, float scale, int64_t query_offset);
+Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
+                   int64_t window = 0);
 
 // Выбор строк таблицы по индексам токенов. Результат: (ids.size(), dim).
 Var embedding(const Var& weight, const std::vector<int32_t>& ids);

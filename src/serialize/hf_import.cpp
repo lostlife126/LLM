@@ -180,6 +180,22 @@ enum class Layout { kLlama, kQwen2, kQwen3, kQwen35 };
 // запросов с ключами есть (modeling_qwen3.py:229-230), а нулевого центра и
 // вентиля нет — и запись такой модели отказывала, хотя сама модель
 // совершенно законна. Отсюда третий набор.
+// Скользящее окно есть в описании только у Qwen2 и Qwen3: ни LlamaConfig, ни
+// Qwen3_5TextConfig полей use_sliding_window и max_window_layers не объявляют.
+// Записать окно в их файл нечем, и молча потерять его нельзя — модель смотрела
+// бы во всю историю вместо окна.
+Layout check_window(const nn::ModelConfig& shape, Layout layout,
+                    const char* what) {
+  if (shape.sliding_window == 0) {
+    return layout;
+  }
+  LLM_CHECK_MSG(layout == Layout::kQwen2 || layout == Layout::kQwen3,
+                what << ": скользящее окно внимания выразимо только в "
+                        "описании qwen2 и qwen3, а набор прочих развилок "
+                        "указывает на другое семейство");
+  return layout;
+}
+
 Layout check_layout(const nn::ModelConfig& shape, const char* what) {
   LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
                     shape.position == nn::PositionKind::kRope &&
@@ -200,25 +216,25 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                           "ключами, ни нулевого центра веса, ни вентиля на "
                           "выходе внимания, ни линейных слоёв. Такого "
                           "сочетания чужая раскладка не выражает");
-    return Layout::kQwen2;
+    return check_window(shape, Layout::kQwen2, what);
   }
 
   // Llama: ни одного из признаков и никаких линейных слоёв.
   if (!shape.qk_norm && !shape.zero_centered_norm &&
       !shape.attention_output_gate && !linear) {
-    return Layout::kLlama;
+    return check_window(shape, Layout::kLlama, what);
   }
   // Qwen3: только нормировка запросов с ключами. Нормировка там обычная, с
   // весом от единицы, и линейных слоёв не бывает.
   if (shape.qk_norm && !shape.zero_centered_norm &&
       !shape.attention_output_gate && !linear) {
-    return Layout::kQwen3;
+    return check_window(shape, Layout::kQwen3, what);
   }
   // Qwen3.5: все три признака. Линейные слои при этом могут быть, а могут и
   // не быть — схема слоёв записывается отдельно, списком.
   if (shape.qk_norm && shape.zero_centered_norm &&
       shape.attention_output_gate) {
-    return Layout::kQwen35;
+    return check_window(shape, Layout::kQwen35, what);
   }
 
   LLM_CHECK_MSG(
@@ -354,7 +370,9 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.attention_output_gate == config.model.attention_output_gate &&
           shape.full_attention_period == config.model.full_attention_period &&
           shape.rope_rotary_dim == config.model.rope_rotary_dim &&
-          shape.attention_qkv_bias == config.model.attention_qkv_bias,
+          shape.attention_qkv_bias == config.model.attention_qkv_bias &&
+          shape.sliding_window == config.model.sliding_window &&
+          shape.full_attention_layers == config.model.full_attention_layers,
       "модель собрана с другими развилками, чем описано в "
       "config.json");
   if (shape.full_attention_period != 0) {
@@ -673,6 +691,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // не объявляют. Поэтому где можно — одно условие на оба семейства.
   const bool qwen = layout != Layout::kLlama;
   const bool hybrid = layout == Layout::kQwen35;
+  // Поля окна объявлены у Qwen2 и Qwen3; у Qwen3.5 их нет, и его конфигурация
+  // с окном до сюда не доходит — её отвергает check_layout.
+  const bool windowed = layout == Layout::kQwen2 || layout == Layout::kQwen3;
 
   const char* architecture = "LlamaForCausalLM";
   const char* type_name = "llama";
@@ -716,9 +737,14 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     // настоящий файл (configuration_qwen3.py:90-96).
     out << "  \"layer_types\": [";
     for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-      const bool full = config.layer_kind(layer) == nn::LayerKind::kAttention;
-      out << (layer == 0 ? "" : ", ") << "\""
-          << (full ? "full_attention" : "linear_attention") << "\"";
+      const bool attention =
+          config.layer_kind(layer) == nn::LayerKind::kAttention;
+      const char* kind = "linear_attention";
+      if (attention) {
+        kind = config.layer_window(layer) != 0 ? "sliding_attention"
+                                               : "full_attention";
+      }
+      out << (layer == 0 ? "" : ", ") << "\"" << kind << "\"";
     }
     out << "],\n";
   }
@@ -730,6 +756,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     out << "  \"linear_num_value_heads\": " << config.linear_v_heads() << ",\n";
     out << "  \"linear_value_head_dim\": " << config.linear_v_head_dim()
         << ",\n";
+  }
+  if (windowed && config.sliding_window != 0) {
+    out << "  \"max_window_layers\": " << config.full_attention_layers << ",\n";
   }
   out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
   if (!qwen) {
@@ -755,8 +784,17 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   }
   out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
   out << "  \"rope_theta\": " << exact_float(config.rope_theta) << ",\n";
+  if (windowed && config.sliding_window != 0) {
+    // Пишутся оба поля, и флаг обязателен: по их разбору число без флага
+    // ничего не значит (configuration_qwen3.py:86), а наше чтение такую пару
+    // отвергает, чтобы не гадать за автора.
+    out << "  \"sliding_window\": " << config.sliding_window << ",\n";
+  }
   out << "  \"tie_word_embeddings\": "
       << (config.tie_embeddings ? "true" : "false") << ",\n";
+  if (windowed && config.sliding_window != 0) {
+    out << "  \"use_sliding_window\": true,\n";
+  }
   out << "  \"vocab_size\": " << config.vocab_size << "\n";
   out << "}\n";
   return out.str();

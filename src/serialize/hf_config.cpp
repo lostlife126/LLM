@@ -227,27 +227,43 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   model.attention_qkv_bias = family == Family::kQwen2;
 
   if (family != Family::kLlama) {
-    // Скользящее окно внимания есть у обоих семейств как возможность, и мы
-    // его не умеем. Включается оно флагом, и тогда слои начиная с
+    // Скользящее окно внимания. Включается флагом, и тогда слои начиная с
     // max_window_layers становятся скользящими
-    // (configuration_qwen3.py:86-96). Пропустить это молча нельзя: модель
-    // обучена смотреть в окно, а посмотрит во всю историю.
+    // (configuration_qwen3.py:86-96; у Qwen2 ровно то же, 87-93).
     const JsonValue sliding_on = take("use_sliding_window");
     const JsonValue sliding = take("sliding_window");
     const JsonValue window_layers = take("max_window_layers");
-    (void)window_layers;
-    LLM_CHECK_MSG(!truthy(sliding_on),
-                  origin << ": use_sliding_window=true. Скользящего окна "
-                            "внимания у нас нет, а модель обучена смотреть "
-                            "именно в окно");
+
     // Число окна само по себе безвредно, пока окно выключено: их разбор
     // обнуляет его в этом случае (configuration_qwen3.py:86). Но если флага
     // нет, а число есть, решать за автора мы не станем.
-    if (given(sliding) && !sliding_on.defined()) {
-      LLM_CHECK_MSG(false,
-                    origin << ": задано sliding_window, но нет "
-                              "use_sliding_window — непонятно, включено окно "
-                              "или нет, а гадать здесь нельзя");
+    LLM_CHECK_MSG(!given(sliding) || sliding_on.defined(),
+                  origin << ": задано sliding_window, но нет "
+                            "use_sliding_window — непонятно, включено окно "
+                            "или нет, а гадать здесь нельзя");
+
+    if (truthy(sliding_on)) {
+      LLM_CHECK_MSG(given(sliding),
+                    origin << ": use_sliding_window=true, а размера окна нет");
+      model.sliding_window = sliding.integer();
+      LLM_CHECK_MSG(model.sliding_window > 0, origin << ": окно "
+                                                     << model.sliding_window
+                                                     << " не положительно");
+      // Их значение по умолчанию — 28 (configuration_qwen3.py:59).
+      const int64_t first_sliding =
+          given(window_layers) ? window_layers.integer() : 28;
+      LLM_CHECK_MSG(first_sliding >= 0, origin << ": max_window_layers "
+                                               << first_sliding
+                                               << " отрицательно");
+      if (first_sliding >= model.n_layers) {
+        // Скользящих слоёв не осталось ни одного, то есть окна фактически нет.
+        // Их разбор в этом случае выдаёт список целиком из full_attention, и мы
+        // записываем то же одним способом: нулём. Иначе у «окна нет»
+        // оказалось бы два написания.
+        model.sliding_window = 0;
+      } else {
+        model.full_attention_layers = first_sliding;
+      }
     }
   }
 
@@ -259,6 +275,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     const JsonValue types = take("layer_types");
     const std::string kFull = "full_attention";
     const std::string kLinear = "linear_attention";
+    const std::string kSliding = "sliding_attention";
     // full_attention_interval — поле только Qwen3.5: у Qwen3 схемы с
     // линейными слоями не бывает вовсе, и имя этого поля у модели,
     // объявившей себя qwen3, означало бы, что она не qwen3.
@@ -277,7 +294,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       for (std::size_t i = 0; i < types.size(); ++i) {
         const std::string kind = types.at(i).text();
         LLM_CHECK_MSG(
-            kind == kFull || (kind == kLinear && linear_allowed),
+            kind == kFull || kind == kSliding ||
+                (kind == kLinear && linear_allowed),
             origin << ": слой " << i << " объявлен как \"" << kind
                    << "\", а такого вида смешивания позиций у нас "
                       "нет"
@@ -308,7 +326,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
           const bool full_here = (layer + 1) % period == 0;
           const std::string kind =
               types.at(static_cast<std::size_t>(layer)).text();
-          LLM_CHECK_MSG(full_here == (kind == kFull),
+          LLM_CHECK_MSG(full_here == (kind != kLinear),
                         origin << ": layer_types не описывается периодом. При "
                                   "периоде "
                                << period << " слой " << layer << " должен был "
@@ -319,6 +337,23 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                                   "выражается, и подогнать её молча нельзя");
         }
         model.full_attention_period = period;
+      }
+
+      // Скользящие слои сверяются со схемой окна отдельно от периода: это
+      // независимое решение, и список обязан совпасть с ним на каждом слое.
+      // Сверка стоит именно здесь, после чтения окна: иначе «слой скользящий»
+      // и «слой в окне» могли бы разойтись, а разница видна только в ответах.
+      for (int64_t layer = 0; layer < model.n_layers; ++layer) {
+        const std::string kind =
+            types.at(static_cast<std::size_t>(layer)).text();
+        const bool sliding_here = model.layer_window(layer) != 0;
+        LLM_CHECK_MSG(sliding_here == (kind == kSliding),
+                      origin << ": слой " << layer << " объявлен как \"" << kind
+                             << "\", а по окну он должен быть "
+                             << (sliding_here ? "скользящим" : "неоконным")
+                             << ". Окно " << model.sliding_window
+                             << ", первых слоёв полного внимания "
+                             << model.full_attention_layers);
       }
     } else if (given(interval)) {
       model.full_attention_period = interval.integer();

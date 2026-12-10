@@ -114,6 +114,11 @@ std::vector<ModelConfig> all_variants() {
   ModelConfig qkv_bias = base_config();
   qkv_bias.attention_qkv_bias = true;
   variants.push_back(qkv_bias);
+
+  ModelConfig windowed = base_config();
+  windowed.sliding_window = 3;
+  windowed.full_attention_layers = 1;
+  variants.push_back(windowed);
   return variants;
 }
 
@@ -1395,4 +1400,210 @@ LLM_TEST(Variants, QkvBiasShiftsTheOutput) {
                     << largest
                     << ") — значит он не участвует в "
                        "вычислении");
+}
+
+LLM_TEST(Variants, SlidingWindowSchemeFollowsTheirRule) {
+  // Схема окна: первые full_attention_layers слоёв смотрят во всю историю,
+  // остальные в окно. Правило взято у них — "sliding_attention" при
+  // i >= max_window_layers (configuration_qwen2.py:87-93), — и выбор
+  // неочевидный: локальными оказываются ПОЗДНИЕ слои, а не ранние. Поэтому
+  // границы здесь выписаны руками.
+  ModelConfig config = base_config();
+  config.n_layers = 5;
+  config.sliding_window = 7;
+  config.full_attention_layers = 2;
+  config.validate();
+
+  LLM_CHECK_EQ(config.layer_window(0), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.layer_window(1), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.layer_window(2), static_cast<int64_t>(7));
+  LLM_CHECK_EQ(config.layer_window(3), static_cast<int64_t>(7));
+  LLM_CHECK_EQ(config.layer_window(4), static_cast<int64_t>(7));
+
+  // Без окна все слои смотрят во всю историю, сколько бы ни стояло в другом
+  // поле — но такая пара и не проходит проверку, см. ниже.
+  ModelConfig plain = base_config();
+  LLM_CHECK_EQ(plain.layer_window(0), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(plain.layer_window(plain.n_layers - 1), static_cast<int64_t>(0));
+
+  // Ноль слоёв полного внимания — все слои в окне, это законно.
+  ModelConfig all_windowed = base_config();
+  all_windowed.sliding_window = 3;
+  all_windowed.validate();
+  LLM_CHECK_EQ(all_windowed.layer_window(0), static_cast<int64_t>(3));
+}
+
+LLM_TEST(Variants, SlidingWindowRefusesTwoSpellingsOfTheSameThing) {
+  // Окно без скользящих слоёв и слои без окна — два написания отсутствия окна,
+  // и расходятся они молча: сравнение конфигураций сочло бы такие описания
+  // разными, а считают они одно и то же.
+  ModelConfig layers_without_window = base_config();
+  layers_without_window.full_attention_layers = 1;
+  LLM_EXPECT_THROWS(layers_without_window.validate());
+
+  ModelConfig window_without_layers = base_config();
+  window_without_layers.sliding_window = 4;
+  window_without_layers.full_attention_layers =
+      window_without_layers.n_layers;  // скользящих не осталось
+  LLM_EXPECT_THROWS(window_without_layers.validate());
+
+  ModelConfig negative = base_config();
+  negative.sliding_window = -1;
+  LLM_EXPECT_THROWS(negative.validate());
+
+  // Сторож непустоты: законная пара проходит.
+  ModelConfig fine = base_config();
+  fine.sliding_window = 4;
+  fine.full_attention_layers = fine.n_layers - 1;
+  fine.validate();
+}
+
+LLM_TEST(Variants, SlidingWindowIsPartOfConfigIdentity) {
+  // Окно меняет вычисление, не меняя ни одного веса. Выпади оно из сравнения
+  // конфигураций — load_checkpoint принял бы снимок модели, обученной с другим
+  // полем зрения, и ошибка была бы видна только по качеству текста.
+  // Поля различаются ПО ОДНОМУ за раз. Первая версия этого теста меняла сразу
+  // оба, и выпадение размера окна из сравнения проходило молча: конфигурации
+  // всё равно расходились по числу слоёв полного внимания.
+  ModelConfig narrow = base_config();
+  narrow.sliding_window = 2;
+  narrow.full_attention_layers = 1;
+  narrow.validate();
+
+  ModelConfig wide = narrow;
+  wide.sliding_window = 3;  // отличается ТОЛЬКО размер окна
+  wide.validate();
+  LLM_CHECK_MSG(!(narrow == wide),
+                "конфигурации с разным размером окна сочтены равными");
+  LLM_CHECK(narrow != wide);
+
+  ModelConfig other_layers = narrow;
+  other_layers.full_attention_layers = 0;  // отличается ТОЛЬКО число слоёв
+  other_layers.validate();
+  LLM_CHECK_MSG(!(narrow == other_layers),
+                "конфигурации с разной схемой слоёв сочтены равными");
+
+  // И отсутствие окна от его наличия тоже отличается.
+  ModelConfig plain = base_config();
+  ModelConfig any_window = plain;
+  any_window.sliding_window = 2;
+  any_window.validate();
+  LLM_CHECK(!(plain == any_window));
+}
+
+LLM_TEST(Variants, SlidingWindowActuallyNarrowsTheField) {
+  // Окно обязано РАБОТАТЬ: при окне в одну позицию запрос видит только себя, и
+  // выход слоя внимания перестаёт зависеть от предыдущих токенов. Проверяется
+  // это сравнением двух прогонов, различающихся только началом входа.
+  ModelConfig config = base_config();
+  config.n_layers = 1;  // один слой: иначе прошлое придёт через остаточный путь
+  config.sliding_window = 1;
+  config.full_attention_layers = 0;
+  config.validate();
+
+  Model model(config, 404);
+  const std::vector<int32_t> first = {1, 2, 3, 4};
+  const std::vector<int32_t> second = {5, 6, 7, 4};  // тот же последний токен
+
+  const llm::Tensor a = model.forward(first, 1, 4).value().contiguous();
+  const llm::Tensor b = model.forward(second, 1, 4).value().contiguous();
+
+  // Логиты последней позиции обязаны совпасть побитово: внимание видит только
+  // её саму, а FFN и нормировки поэлементны по позиции.
+  const int64_t vocab = config.vocab_size;
+  for (int64_t i = 0; i < vocab; ++i) {
+    LLM_CHECK_MSG(
+        a.data()[3 * vocab + i] == b.data()[3 * vocab + i],
+        "при окне в одну позицию логит " << i << " зависит от прошлого");
+  }
+  // Сторож непустоты: предыдущие позиции при этом РАЗНЫЕ, то есть входы
+  // действительно различались.
+  bool differ = false;
+  for (int64_t i = 0; i < vocab; ++i) {
+    if (a.data()[i] != b.data()[i]) {
+      differ = true;
+    }
+  }
+  LLM_CHECK_MSG(differ, "входы не различались — проверка пуста");
+
+  // И без окна та же пара логитов обязана РАЗОЙТИСЬ, иначе проверка выше
+  // ничего не различает.
+  ModelConfig unlimited = config;
+  unlimited.sliding_window = 0;
+  unlimited.full_attention_layers = 0;
+  Model open_model(unlimited, 404);
+  const llm::Tensor c = open_model.forward(first, 1, 4).value().contiguous();
+  const llm::Tensor d = open_model.forward(second, 1, 4).value().contiguous();
+  bool last_differs = false;
+  for (int64_t i = 0; i < vocab; ++i) {
+    if (c.data()[3 * vocab + i] != d.data()[3 * vocab + i]) {
+      last_differs = true;
+    }
+  }
+  LLM_CHECK_MSG(last_differs,
+                "без окна последняя позиция тоже не зависит от прошлого — "
+                "значит внимание не работает вовсе");
+}
+
+LLM_TEST(Variants, EachLayerTakesItsOwnWindow) {
+  // Окно у каждого слоя своё, и это надо проверять выходом, а не схемой: сама
+  // схема проверена выше, но ничто не мешало бы слою спросить окно не для
+  // своего номера. Такая ошибка не меняет ни формы, ни числа параметров — все
+  // прочие проверки её пропускают, и порча это подтвердила.
+  //
+  // Три конфигурации с ОДНИМИ весами (окно случайных чисел не тратит):
+  // все слои в окне, первый слой во всю историю, и окна нет вовсе. Выходы
+  // обязаны различаться все три.
+  ModelConfig all_windowed = base_config();
+  all_windowed.n_layers = 2;
+  all_windowed.sliding_window = 2;
+  all_windowed.full_attention_layers = 0;
+  all_windowed.validate();
+
+  ModelConfig first_full = all_windowed;
+  first_full.full_attention_layers = 1;
+  first_full.validate();
+
+  ModelConfig unlimited = base_config();
+  unlimited.n_layers = 2;
+  unlimited.validate();
+
+  const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8};
+  Model a(all_windowed, 515);
+  Model b(first_full, 515);
+  Model c(unlimited, 515);
+  const llm::Tensor x = a.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor y = b.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor z = c.forward(ids, 1, 8).value().contiguous();
+
+  const auto differ = [](const llm::Tensor& p, const llm::Tensor& q) {
+    for (int64_t i = 0; i < p.numel(); ++i) {
+      if (p.data()[i] != q.data()[i]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  LLM_CHECK_MSG(differ(x, y),
+                "«все слои в окне» и «первый во всю историю» дали одно и то "
+                "же — значит слой берёт окно не от своего номера");
+  LLM_CHECK_MSG(differ(y, z),
+                "«первый во всю историю» и «окна нет» дали одно и то же");
+  LLM_CHECK_MSG(differ(x, z), "«все в окне» и «окна нет» дали одно и то же");
+
+  // И сторож того, что веса у всех трёх совпадают: иначе различия выше могли
+  // бы объясняться разными весами, а не окном.
+  LLM_CHECK_EQ(a.parameter_count(), b.parameter_count());
+  std::vector<llm::nn::NamedParameter> pa = a.parameters();
+  std::vector<llm::nn::NamedParameter> pb = b.parameters();
+  LLM_CHECK_EQ(pa.size(), pb.size());
+  for (std::size_t i = 0; i < pa.size(); ++i) {
+    const llm::Tensor& u = pa[i].value->value();
+    const llm::Tensor& v = pb[i].value->value();
+    for (int64_t j = 0; j < u.numel(); ++j) {
+      LLM_CHECK_MSG(u.data()[j] == v.data()[j],
+                    pa[i].name << ": веса разошлись, окно потратило "
+                                  "случайные числа");
+    }
+  }
 }

@@ -1534,31 +1534,63 @@ LLM_TEST(Hf, ReadsQwen3Config) {
 }
 
 LLM_TEST(Hf, Qwen3RefusesSlidingWindowAndLinearLayers) {
-  // Скользящее окно внимания: модель обучена смотреть в окно, а посмотрит во
-  // всю историю. Ни падения, ни бессмыслицы — просто другие ответы.
-  //
-  // Флаг пишется отдельной строкой, а не добавкой: в образце он уже есть со
-  // значением false, и добавка дала бы ключ дважды — разбор взял бы первый, и
-  // проверка прошла бы молча. Ровно на этом я уже попадался со списком слоёв.
+  // Скользящее окно внимания теперь ЧИТАЕТСЯ. Флаг пишется отдельной строкой,
+  // а не добавкой: в образце он уже есть со значением false, и добавка дала бы
+  // ключ дважды — разбор взял бы первый, и проверка прошла бы молча. Ровно на
+  // этом я уже попадался со списком слоёв.
   const std::string sliding_on =
       "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
-      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
       "\"num_key_value_heads\":1,\"intermediate_size\":32,"
       "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
-      "\"sliding_window\":4096,\"max_window_layers\":1}";
-  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(sliding_on, "п", 64));
+      "\"sliding_window\":256,\"max_window_layers\":2}";
+  const HfConfig windowed =
+      llm::serialize::parse_hf_config(sliding_on, "п", 64);
+  LLM_CHECK_EQ(windowed.model.sliding_window, static_cast<int64_t>(256));
+  LLM_CHECK_EQ(windowed.model.full_attention_layers, static_cast<int64_t>(2));
+  // Первые два слоя во всю историю, остальные в окно.
+  LLM_CHECK_EQ(windowed.model.layer_window(0), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(windowed.model.layer_window(1), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(windowed.model.layer_window(2), static_cast<int64_t>(256));
+  LLM_CHECK_EQ(windowed.model.layer_window(3), static_cast<int64_t>(256));
+  windowed.model.validate();
 
-  // А выключенное флагом окно безвредно, и это не поблажка: их разбор при
-  // выключенном флаге обнуляет само число (configuration_qwen3.py:86), то
-  // есть окна там нет. Образец выше именно такой — и он читается.
-  llm::serialize::parse_hf_config(qwen3_config(""), "п", 512);
+  // А выключенное флагом окно безвредно: их разбор при выключенном флаге
+  // обнуляет само число (configuration_qwen3.py:86), то есть окна там нет.
+  const HfConfig plain =
+      llm::serialize::parse_hf_config(qwen3_config(""), "п", 512);
+  LLM_CHECK_EQ(plain.model.sliding_window, static_cast<int64_t>(0));
 
-  // Тот же отказ через список слоёв: у них скользящие слои объявляются именно
-  // так (configuration_qwen3.py:90-96).
+  // Список, объявляющий скользящие слои, при выключенном окне — расхождение,
+  // и оно отвергается. Список и окно это два независимых утверждения об одном
+  // и том же, и разойдись они, разница была бы видна только в ответах.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
       qwen3_config(",\"layer_types\":[\"full_attention\",\"full_attention\","
                    "\"sliding_attention\",\"sliding_attention\"]"),
       "п", 512));
+
+  // А согласованный список читается, и это сторож непустоты для отказа выше.
+  const std::string agreeing =
+      "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":256,\"max_window_layers\":2,"
+      "\"layer_types\":[\"full_attention\",\"full_attention\","
+      "\"sliding_attention\",\"sliding_attention\"]}";
+  const HfConfig listed = llm::serialize::parse_hf_config(agreeing, "п", 64);
+  LLM_CHECK_EQ(listed.model.full_attention_layers, static_cast<int64_t>(2));
+
+  // А список, съехавший на один слой, — нет.
+  const std::string shifted =
+      "{\"model_type\":\"qwen3\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":256,\"max_window_layers\":2,"
+      "\"layer_types\":[\"full_attention\",\"sliding_attention\","
+      "\"sliding_attention\",\"sliding_attention\"]}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(shifted, "п", 64));
 
   // Линейные слои у Qwen3 невозможны, и список с ними означает, что модель не
   // Qwen3.
@@ -1840,14 +1872,20 @@ LLM_TEST(Hf, ReadsQwen2Config) {
   LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(0));
   config.model.validate();
 
-  // Скользящее окно отвергается так же, как у Qwen3: поля те же.
+  // Скользящее окно читается так же, как у Qwen3: поля те же
+  // (configuration_qwen2.py:73-76).
   const std::string sliding_on =
       "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,"
-      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
       "\"num_key_value_heads\":1,\"intermediate_size\":32,"
       "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
-      "\"sliding_window\":4096,\"max_window_layers\":1}";
-  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(sliding_on, "п", 64));
+      "\"sliding_window\":128,\"max_window_layers\":1}";
+  const HfConfig windowed =
+      llm::serialize::parse_hf_config(sliding_on, "п", 64);
+  LLM_CHECK_EQ(windowed.model.sliding_window, static_cast<int64_t>(128));
+  LLM_CHECK_EQ(windowed.model.full_attention_layers, static_cast<int64_t>(1));
+  // Свободные члены при этом на месте: признаки независимы.
+  LLM_CHECK(windowed.model.attention_qkv_bias);
 
   // Поля линейного внимания и список со скользящими слоями — тоже.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
@@ -2013,4 +2051,137 @@ LLM_TEST(Hf, QkvBiasDoesNotMixWithOtherFamilies) {
   with_linear.linear_key_head_dim = 4;
   with_linear.linear_value_head_dim = 6;
   LLM_EXPECT_THROWS(llm::serialize::hf_config_json(with_linear));
+}
+
+LLM_TEST(Hf, SlidingWindowSurvivesRoundTripThroughForeignLayout) {
+  // Окно не меняет ни одного веса — и именно поэтому его легко потерять: все
+  // формы сойдутся, перенос пройдёт, а модель будет смотреть во всю историю
+  // вместо окна. Проверяется поэтому не веса, а то, что описание доносит окно
+  // и что чтение сверяет его с моделью.
+  llm::nn::ModelConfig config = small_qwen2();
+  config.n_layers = 4;
+  config.sliding_window = 8;
+  config.full_attention_layers = 1;
+  config.validate();
+
+  const std::string text = llm::serialize::hf_config_json(config);
+  // Все три поля обязаны быть в файле: по их разбору число без флага ничего не
+  // значит, а без max_window_layers схема слоёв была бы другой.
+  LLM_CHECK_MSG(text.find("\"sliding_window\": 8") != std::string::npos, text);
+  LLM_CHECK_MSG(text.find("\"use_sliding_window\": true") != std::string::npos,
+                text);
+  LLM_CHECK_MSG(text.find("\"max_window_layers\": 1") != std::string::npos,
+                text);
+  // И список слоёв обязан помечать скользящие — так выглядит их настоящий файл.
+  LLM_CHECK_MSG(text.find("\"full_attention\", \"sliding_attention\"") !=
+                    std::string::npos,
+                text);
+
+  const HfConfig read =
+      llm::serialize::parse_hf_config(text, "своё", config.max_seq_len);
+  LLM_CHECK(read.model == config);
+
+  // Сквозной прогон весов: модель с окном и описание с окном должны сойтись.
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 8080);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+  const std::string path = "/tmp/llm_hf_window.safetensors";
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  llm::serialize::import_hf_weights(file, read, &restored);
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся");
+  }
+
+  // А модель без окна с этим описанием читаться не должна: развилки сверяются.
+  llm::nn::ModelConfig plain = config;
+  plain.sliding_window = 0;
+  plain.full_attention_layers = 0;
+  llm::nn::Model wrong(plain, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(file, read, &wrong));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, SlidingWindowIsNotExpressibleForLlamaOrQwen35) {
+  // Полей use_sliding_window и max_window_layers нет ни в LlamaConfig, ни в
+  // Qwen3_5TextConfig. Записать окно в такой файл нечем, а потерять его молча
+  // нельзя: модель смотрела бы во всю историю вместо окна.
+  llm::nn::ModelConfig llama = small_llama();
+  llama.n_layers = 4;
+  llama.sliding_window = 8;
+  llama.full_attention_layers = 1;
+  llama.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(llama));
+
+  llm::nn::ModelConfig hybrid = small_qwen();
+  hybrid.sliding_window = 8;
+  hybrid.full_attention_layers = 1;
+  hybrid.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(hybrid));
+
+  // Сторожи непустоты: у qwen2 и qwen3 окно выразимо.
+  llm::nn::ModelConfig qwen2 = small_qwen2();
+  qwen2.n_layers = 4;
+  qwen2.sliding_window = 8;
+  qwen2.full_attention_layers = 1;
+  qwen2.validate();
+  llm::serialize::hf_config_json(qwen2);
+
+  llm::nn::ModelConfig qwen3 = small_qwen3();
+  qwen3.n_layers = 4;
+  qwen3.sliding_window = 8;
+  qwen3.full_attention_layers = 1;
+  qwen3.validate();
+  llm::serialize::hf_config_json(qwen3);
+}
+
+LLM_TEST(Hf, WindowBeyondAllLayersReadsAsNoWindow) {
+  // Самый жизненный случай, и я его сперва не покрыл: у Qwen2 и Qwen3
+  // max_window_layers по умолчанию равен 28 (configuration_qwen2.py:75), так
+  // что у любой модели с меньшим числом слоёв скользящих слоёв не остаётся ни
+  // одного — даже при включённом флаге.
+  //
+  // Их разбор в этом случае выдаёт список целиком из full_attention
+  // (configuration_qwen2.py:87-93), то есть окна там нет. Мы записываем то же
+  // одним способом — нулём; иначе у «окна нет» вышло бы два написания, а
+  // конфигурация с числом слоёв больше их количества ещё и не прошла бы
+  // проверку.
+  const std::string text =
+      "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":4096,\"max_window_layers\":28}";
+  const HfConfig config = llm::serialize::parse_hf_config(text, "п", 64);
+  LLM_CHECK_EQ(config.model.sliding_window, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.model.full_attention_layers, static_cast<int64_t>(0));
+  config.model.validate();
+  LLM_CHECK_EQ(config.model.layer_window(3), static_cast<int64_t>(0));
+
+  // И то же без явного max_window_layers: значение по умолчанию их, 28.
+  const std::string implied =
+      "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":4096}";
+  const HfConfig by_default = llm::serialize::parse_hf_config(implied, "п", 64);
+  LLM_CHECK_EQ(by_default.model.sliding_window, static_cast<int64_t>(0));
+
+  // Сторож непустоты: при max_window_layers МЕНЬШЕ числа слоёв окно остаётся.
+  const std::string inside =
+      "{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":4,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"use_sliding_window\":true,"
+      "\"sliding_window\":64,\"max_window_layers\":3}";
+  const HfConfig kept = llm::serialize::parse_hf_config(inside, "п", 64);
+  LLM_CHECK_EQ(kept.model.sliding_window, static_cast<int64_t>(64));
+  LLM_CHECK_EQ(kept.model.full_attention_layers, static_cast<int64_t>(3));
 }

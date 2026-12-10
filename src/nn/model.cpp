@@ -399,9 +399,11 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // тензору оценок, слитно четыре и только по видимой половине строки.
   // Результат совпадает с раздельной цепочкой побитово, и это проверяется
   // тестом: иначе замена потребовала бы пересчитать все числа обучения.
+  // Окно у слоя своё: первые слои смотрят во всю историю, остальные в окно.
+  // Разбор схемы — в ModelConfig::layer_window.
   const Var weights = autograd::masked_softmax(
       autograd::matmul(queries, autograd::transpose(keys, -2, -1)), scale,
-      position_offset);
+      position_offset, config_.layer_window(layer));
   if (stats != nullptr) {
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));

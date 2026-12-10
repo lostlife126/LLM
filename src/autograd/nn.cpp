@@ -328,8 +328,10 @@ Var gelu(const Var& input) {
                       });
 }
 
-Var masked_softmax(const Var& scores, float scale, int64_t query_offset) {
-  Tensor value = ops::masked_softmax(scores.value(), scale, query_offset);
+Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
+                   int64_t window) {
+  Tensor value =
+      ops::masked_softmax(scores.value(), scale, query_offset, window);
   if (!tracking(scores)) {
     return Var::constant(std::move(value));
   }
@@ -344,16 +346,16 @@ Var masked_softmax(const Var& scores, float scale, int64_t query_offset) {
       });
 }
 
-Var causal_mask(const Var& scores, int64_t query_offset) {
-  Tensor value = ops::causal_mask(scores.value(), query_offset);
+Var causal_mask(const Var& scores, int64_t query_offset, int64_t window) {
+  Tensor value = ops::causal_mask(scores.value(), query_offset, window);
   if (!tracking(scores)) {
     return Var::constant(std::move(value));
   }
   const NodePtr node = scores.node();
   return Var::from_op(
       std::move(value), "causal_mask", {node},
-      [node, query_offset](const Tensor& grad) {
-        node->accumulate(ops::causal_mask_backward(grad, query_offset));
+      [node, query_offset, window](const Tensor& grad) {
+        node->accumulate(ops::causal_mask_backward(grad, query_offset, window));
       });
 }
 

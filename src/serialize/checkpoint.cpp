@@ -11,14 +11,15 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion = 11;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 12;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
                                // 8 — период полного внимания,
                                // 9 — размерности линейного внимания,
                                // 10 — самостоятельная размерность головы,
-                               // 11 — свободные члены у проекций q, k, v
+                               // 11 — свободные члены у проекций q, k, v,
+                               // 12 — скользящее окно внимания
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -100,6 +101,8 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.linear_conv_kernel);
   write_pod<int64_t>(file, config.attention_head_dim);
   write_pod<uint8_t>(file, config.attention_qkv_bias ? 1 : 0);
+  write_pod<int64_t>(file, config.sliding_window);
+  write_pod<int64_t>(file, config.full_attention_layers);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -177,6 +180,11 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // векторы идут общим списком весов по именам, и отдельной правки чтения
     // весов не требуют.
     config.attention_qkv_bias = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 12) {
+    // Нули — окна нет, то есть прежнее поведение.
+    config.sliding_window = read_pod<int64_t>(file, path);
+    config.full_attention_layers = read_pod<int64_t>(file, path);
   }
   config.validate();
   return config;

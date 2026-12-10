@@ -351,7 +351,33 @@ Tensor softmax(const Tensor& input) {
   return out;
 }
 
-Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
+namespace {
+
+bool is_visible(int64_t query, int64_t key, int64_t query_offset,
+                int64_t window) {
+  const int64_t position = query + query_offset;
+  if (key > position) {
+    return false;  // будущее
+  }
+  // Окно: видны последние window позиций, считая себя. Ноль — вся история.
+  return window == 0 || key > position - window;
+}
+
+// Первый видимый ключ строки. Вынесено затем, чтобы слитная цепочка и
+// раздельная считали границу ОДНИМ выражением: расхождение между ними как раз
+// и есть та ошибка, которую ни одна из них по отдельности не покажет.
+int64_t first_visible(int64_t position, int64_t window) {
+  if (window == 0) {
+    return 0;
+  }
+  const int64_t first = position - window + 1;
+  return first > 0 ? first : 0;
+}
+
+}  // namespace
+
+Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
+                      int64_t window) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
@@ -385,6 +411,13 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
       const int64_t available = query + query_offset + 1;
       const int64_t limit =
           available < keys ? (available > 0 ? available : 0) : keys;
+      // Граница обрезается по limit, и это не перестраховка. Окно может
+      // уехать целиком за пределы имеющихся ключей — тогда видимых позиций в
+      // строке нет вовсе, а необрезанная граница оказалась бы БОЛЬШЕ длины
+      // строки, и зануление головы писало бы за её пределы, в соседнюю.
+      // Нашлось тестом, не рассуждением.
+      const int64_t raw_first = first_visible(query + query_offset, window);
+      const int64_t first = raw_first < limit ? raw_first : limit;
       const float* x_row = x + row * keys;
       float* y_row = y + row * keys;
 
@@ -393,16 +426,26 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
       // «взять максимум, потом умножить» дали бы одно и то же; выбран первый,
       // потому что умноженные значения всё равно нужны дальше.
       float maximum = -std::numeric_limits<float>::infinity();
-      for (int64_t i = 0; i < limit; ++i) {
+      for (int64_t i = first; i < limit; ++i) {
         y_row[i] = x_row[i] * scale;
         if (y_row[i] > maximum) {
           maximum = y_row[i];
         }
       }
 
-      exp_shifted(y_row, maximum, y_row, limit);
+      exp_shifted(y_row + first, maximum, y_row + first, limit - first);
+      // Голова строки зануляется ДО суммирования, и суммирование идёт с нуля,
+      // а не со сдвинутого указателя. Это не небрежность: row_sum раскладывает
+      // элемент i в накопитель i % kRowParts (ops/row_reduce.h:43), и сдвиг
+      // указателя поменял бы раскладку, то есть порядок сложений, то есть
+      // последний разряд. А договор с раздельной цепочкой — побитовый.
+      // Прибавление точного нуля сумму не меняет, поэтому выходит ровно то же
+      // число.
+      for (int64_t i = 0; i < first; ++i) {
+        y_row[i] = 0.0f;
+      }
       const float inverse = static_cast<float>(1.0 / row_sum(y_row, limit));
-      for (int64_t i = 0; i < limit; ++i) {
+      for (int64_t i = first; i < limit; ++i) {
         y_row[i] *= inverse;
       }
       // Закрытые позиции: раздельная цепочка ставит туда минус бесконечность и
@@ -869,13 +912,9 @@ float root_mean_square(const Tensor& input) {
 namespace {
 
 // Позиция (query, key) видна, если ключ не из будущего относительно запроса.
-bool is_visible(int64_t query, int64_t key, int64_t query_offset) {
-  return key <= query + query_offset;
-}
-
 }  // namespace
 
-Tensor causal_mask(const Tensor& scores, int64_t query_offset) {
+Tensor causal_mask(const Tensor& scores, int64_t query_offset, int64_t window) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
@@ -895,14 +934,16 @@ Tensor causal_mask(const Tensor& scores, int64_t query_offset) {
     const int64_t query = row % queries;
     const int64_t base = row * keys;
     for (int64_t key = 0; key < keys; ++key) {
-      output[base + key] =
-          is_visible(query, key, query_offset) ? input[base + key] : blocked;
+      output[base + key] = is_visible(query, key, query_offset, window)
+                               ? input[base + key]
+                               : blocked;
     }
   });
   return out;
 }
 
-Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset) {
+Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset,
+                            int64_t window) {
   const int64_t keys = grad_output.dim(-1);
   const int64_t queries = grad_output.dim(-2);
 
@@ -923,8 +964,9 @@ Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset) {
     const int64_t query = row % queries;
     const int64_t base = row * keys;
     for (int64_t key = 0; key < keys; ++key) {
-      output[base + key] =
-          is_visible(query, key, query_offset) ? input[base + key] : 0.0f;
+      output[base + key] = is_visible(query, key, query_offset, window)
+                               ? input[base + key]
+                               : 0.0f;
     }
   });
   return out;
