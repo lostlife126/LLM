@@ -298,6 +298,21 @@ void ModelConfig::validate() const {
                 "разброс инициализации не конечен: " << init_std);
   LLM_CHECK_MSG(std::isfinite(z_loss_coef),
                 "коэффициент z-loss не конечен: " << z_loss_coef);
+  // Пределы логитов: ноль выключает, отрицательный бессмыслен — тангенс
+  // нечётен, и cap * tanh(x / cap) при отрицательном cap даёт то же, что при
+  // положительном, то есть знак молча ничего не менял бы. Бесконечность тоже
+  // отвергается: cap * tanh(x / cap) при бесконечном cap даёт 0 * inf, то
+  // есть NaN на всех логитах сразу.
+  LLM_CHECK_MSG(attn_logit_softcap >= 0.0f, "предел логитов внимания "
+                                                << attn_logit_softcap
+                                                << " отрицателен");
+  LLM_CHECK_MSG(final_logit_softcap >= 0.0f, "предел выходных логитов "
+                                                 << final_logit_softcap
+                                                 << " отрицателен");
+  LLM_CHECK_MSG(std::isfinite(attn_logit_softcap),
+                "предел логитов внимания не конечен: " << attn_logit_softcap);
+  LLM_CHECK_MSG(std::isfinite(final_logit_softcap),
+                "предел выходных логитов не конечен: " << final_logit_softcap);
   // Дропаут ограничен сверху единицей, то есть бесконечность отсечена
   // проверкой выше. Названа здесь для полноты списка вещественных полей.
 }
@@ -444,6 +459,12 @@ std::string ModelConfig::to_string() const {
   if (z_loss_coef > 0.0f) {
     oss << " z_loss=" << z_loss_coef;
   }
+  if (attn_logit_softcap > 0.0f) {
+    oss << " attn_cap=" << attn_logit_softcap;
+  }
+  if (final_logit_softcap > 0.0f) {
+    oss << " logit_cap=" << final_logit_softcap;
+  }
   if (dropout > 0.0f) {
     oss << " dropout=" << dropout;
   }
@@ -555,7 +576,10 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&
          lhs.post_norm == rhs.post_norm &&
          lhs.sandwich_norm == rhs.sandwich_norm && lhs.qk_norm == rhs.qk_norm &&
-         lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
+         lhs.z_loss_coef == rhs.z_loss_coef &&
+         lhs.attn_logit_softcap == rhs.attn_logit_softcap &&
+         lhs.final_logit_softcap == rhs.final_logit_softcap &&
+         lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
          lhs.attention_qkv_bias == rhs.attention_qkv_bias &&

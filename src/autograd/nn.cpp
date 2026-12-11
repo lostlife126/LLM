@@ -329,6 +329,22 @@ Var gelu(const Var& input) {
                       });
 }
 
+Var softcap(const Var& input, float scale, float cap) {
+  Tensor value = ops::softcap(input.value(), scale, cap);
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  // Выход, а не вход: тангенс в производную входит уже посчитанным, см.
+  // ops/nn.h.
+  const Tensor saved_output = value;
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "softcap", {node},
+      [node, saved_output, scale, cap](const Tensor& grad) {
+        node->accumulate(ops::softcap_backward(grad, saved_output, scale, cap));
+      });
+}
+
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
                    int64_t window) {
   Tensor value =

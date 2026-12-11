@@ -456,15 +456,36 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // превращаясь в почти детерминированный выбор, и градиент исчезает.
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
+  Var scores = autograd::matmul(queries, autograd::transpose(keys, -2, -1));
+
+  // Мягкий предел логитов внимания, если он задан. Масштаб при этом УХОДИТ в
+  // ограничение, а softmax получает единицу: у Gemma 2 порядок именно такой —
+  // сначала деление на корень из размерности головы, потом предел
+  // (modeling_gemma2.py:194-198). Умножить на масштаб после предела значило бы
+  // ограничить не то, что ограничивают они: предел стоял бы на
+  // неотмасштабированных оценках и при head_dim = 64 срабатывал бы в восемь
+  // раз позже.
+  float softmax_scale = scale;
+  if (config_.attn_logit_softcap > 0.0f) {
+    scores = autograd::softcap(scores, scale, config_.attn_logit_softcap);
+    softmax_scale = 1.0f;
+  }
+
   // Масштаб, маска и softmax — одной операцией. Порознь это шесть проходов по
   // тензору оценок, слитно четыре и только по видимой половине строки.
   // Результат совпадает с раздельной цепочкой побитово, и это проверяется
   // тестом: иначе замена потребовала бы пересчитать все числа обучения.
   // Окно у слоя своё: первые слои смотрят во всю историю, остальные в окно.
   // Разбор схемы — в ModelConfig::layer_window.
+  //
+  // Маска приходит сюда ПОСЛЕ предела, и это не случайность расстановки:
+  // ограничить замаскированные оценки значило бы превратить минус
+  // бесконечность в -cap, то есть открыть закрытую позицию. Слитый softmax
+  // закрытые позиции не считает вовсе, поэтому порядок соблюдён сам собой —
+  // но назвать это стоит, потому что при раздельной цепочке порядок пришлось
+  // бы выдерживать руками.
   const Var weights = autograd::masked_softmax(
-      autograd::matmul(queries, autograd::transpose(keys, -2, -1)), scale,
-      position_offset, config_.layer_window(layer));
+      scores, softmax_scale, position_offset, config_.layer_window(layer));
   if (stats != nullptr) {
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));
@@ -1273,6 +1294,18 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   }
   hidden = final_norm_.forward(hidden);
 
+  const Var logits = project_logits(hidden);
+  if (config_.final_logit_softcap > 0.0f) {
+    // Предел выходных логитов стоит ПОСЛЕ проекции и до всего остального: и
+    // потеря, и z-loss, и сэмплирование видят уже ограниченные логиты
+    // (modeling_gemma2.py:520-523 — там он тоже сразу за lm_head и до
+    // loss_function). Масштаба у выходных логитов нет, поэтому единица.
+    return autograd::softcap(logits, 1.0f, config_.final_logit_softcap);
+  }
+  return logits;
+}
+
+Var Model::project_logits(const Var& hidden) const {
   if (config_.tie_embeddings) {
     if (!half_embedding_transposed_.empty() && !autograd::grad_enabled()) {
       ops::HalfMatrix matrix;

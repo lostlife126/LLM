@@ -316,6 +316,15 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                 what << ": сэндвич-нормировка — расположение Gemma, и в "
                         "описании llama и qwen она не выражается: там на слой "
                         "две нормировки, а у сэндвича четыре");
+  // Пределы логитов — поля attn_logit_softcapping и final_logit_softcapping
+  // класса Gemma2Config (configuration_gemma2.py:89-90). Ни у LlamaConfig, ни
+  // у классов Qwen их нет, и чужой код, прочитав такой файл, посчитает
+  // логиты без предела: модель заработает и будет отвечать не то. Молча
+  // потерять предел хуже, чем отказать.
+  LLM_CHECK_MSG(
+      shape.attn_logit_softcap == 0.0f && shape.final_logit_softcap == 0.0f,
+      what << ": мягкие пределы логитов — поля Gemma 2, и в "
+              "описании llama и qwen их негде назвать");
 
   const bool linear = shape.full_attention_period != 0;
 

@@ -626,6 +626,22 @@ void sigmoid_array(const float* input, float* output, int64_t count) {
   best_exp_kernel().sigmoid(input, output, count);
 }
 
+void tanh_array(const float* input, float* output, int64_t count) {
+  if (count <= 0) {
+    return;
+  }
+  // Аргумент сигмоиды пишется прямо в результат: он всё равно будет
+  // перезаписан следующей строкой, и лишнего буфера не нужно. Тот же приём,
+  // что в silu_backward.
+  for (int64_t i = 0; i < count; ++i) {
+    output[i] = 2.0f * input[i];
+  }
+  sigmoid_array(output, output, count);
+  for (int64_t i = 0; i < count; ++i) {
+    output[i] = 2.0f * output[i] - 1.0f;
+  }
+}
+
 float exp_scalar(float x) { return scalar_exp_one(x); }
 
 }  // namespace ops

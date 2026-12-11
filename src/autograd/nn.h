@@ -56,6 +56,11 @@ Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
 Var silu(const Var& input);
 Var gelu(const Var& input);
 
+// Мягкое ограничение логитов: cap * tanh(input * scale / cap). Разбор — в
+// ops/nn.h. Обратному проходу нужен выход, а не вход, поэтому лента держит
+// именно его.
+Var softcap(const Var& input, float scale, float cap);
+
 // Маска «не смотреть в будущее» на последние две оси.
 Var causal_mask(const Var& scores, int64_t query_offset, int64_t window = 0);
 

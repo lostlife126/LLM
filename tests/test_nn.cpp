@@ -1040,6 +1040,8 @@ LLM_TEST(Nn, ElementwiseKernelsDoNotDependOnThreadCount) {
   llm::Tensor masked_back_one;
   llm::Tensor loss_one;
   llm::Tensor zloss_one;
+  llm::Tensor softcap_one;
+  llm::Tensor softcap_back_one;
   {
     const WidthGuard guard(1);
     silu_one = llm::ops::silu(x);
@@ -1055,6 +1057,9 @@ LLM_TEST(Nn, ElementwiseKernelsDoNotDependOnThreadCount) {
         llm::ops::masked_softmax_backward(scores, masked_one, 0.3125f, 0);
     loss_one = llm::ops::cross_entropy(logits, targets);
     zloss_one = llm::ops::z_loss(logits);
+    softcap_one = llm::ops::softcap(x, 0.3125f, 7.0f);
+    softcap_back_one =
+        llm::ops::softcap_backward(g, softcap_one, 0.3125f, 7.0f);
   }
   {
     const WidthGuard guard(4);
@@ -1089,7 +1094,104 @@ LLM_TEST(Nn, ElementwiseKernelsDoNotDependOnThreadCount) {
     expect_bitwise_equal("cross_entropy", loss_one,
                          llm::ops::cross_entropy(logits, targets));
     expect_bitwise_equal("z_loss", zloss_one, llm::ops::z_loss(logits));
+    // Ограничение логитов делится по элементам, и тангенс внутри куска
+    // считается ядром сигмоиды — то есть у него ровно та же беда с границами
+    // кусков, что у silu и gelu выше.
+    expect_bitwise_equal("softcap", softcap_one,
+                         llm::ops::softcap(x, 0.3125f, 7.0f));
+    expect_bitwise_equal(
+        "softcap_backward", softcap_back_one,
+        llm::ops::softcap_backward(g, softcap_one, 0.3125f, 7.0f));
   }
+}
+
+LLM_TEST(Nn, SoftcapIsTheFormulaItClaims) {
+  // Эталон считается в double по независимой записи формулы: сначала масштаб,
+  // потом деление на предел, потом тангенс, потом умножение назад. Проверяется
+  // именно порядок множителей — забыть масштаб или разделить вместо умножения
+  // здесь единственный способ увидеть.
+  //
+  // Порог снят, а не оценён: наибольшее расхождение при cap = 50 вышло
+  // 8.9e-06, при cap = 3 — на порядок меньше. Берётся вдвое, то есть
+  // 2e-05: он складывается из абсолютной погрешности тангенса (1.8e-07,
+  // см. test_fast_exp) и множителя cap.
+  const llm::Tensor x = random_tensor(llm::Shape({7, 29}), 7701);
+  const float scales[] = {1.0f, 0.125f, 3.0f};
+  const float caps[] = {50.0f, 30.0f, 3.0f, 0.25f};
+  for (int s = 0; s < 3; ++s) {
+    for (int c = 0; c < 4; ++c) {
+      const llm::Tensor y = llm::ops::softcap(x, scales[s], caps[c]);
+      bool anything_nonzero = false;
+      for (std::int64_t i = 0; i < x.numel(); ++i) {
+        const double raw = static_cast<double>(x.data()[i]) * scales[s];
+        const double expected =
+            caps[c] * std::tanh(raw / static_cast<double>(caps[c]));
+        LLM_CHECK_MSG(std::fabs(y.data()[i] - expected) < 2e-5,
+                      "масштаб " << scales[s] << ", предел " << caps[c]
+                                 << ": вышло " << y.data()[i] << ", ожидалось "
+                                 << expected);
+        if (std::fabs(y.data()[i]) > 1e-6f) {
+          anything_nonzero = true;
+        }
+      }
+      LLM_CHECK_MSG(anything_nonzero, "выход нулевой — сравнивать нечего");
+    }
+  }
+}
+
+LLM_TEST(Nn, SoftcapNeverLetsALogitPastTheLimit) {
+  // Смысл приёма в том, что за предел логит не выходит НИКОГДА, каким бы он ни
+  // пришёл. Это свойство и проверяется — на величинах, которые без предела
+  // уронили бы softmax в насыщение.
+  llm::Tensor huge = llm::Tensor::zeros(llm::Shape({5, 8}));
+  const float values[] = {0.0f, 1.0f, -1.0f, 1e3f, -1e3f, 1e8f, -1e8f, 3.4e38f};
+  for (std::int64_t row = 0; row < 5; ++row) {
+    for (std::int64_t i = 0; i < 8; ++i) {
+      huge(row, i) = values[i] * static_cast<float>(row + 1);
+    }
+  }
+  const float cap = 50.0f;
+  const llm::Tensor y = llm::ops::softcap(huge, 1.0f, cap);
+  bool anything_saturated = false;
+  for (std::int64_t i = 0; i < y.numel(); ++i) {
+    LLM_CHECK_MSG(
+        std::fabs(y.data()[i]) <= cap,
+        "логит " << huge.data()[i] << " вышел за предел: " << y.data()[i]);
+    LLM_CHECK_MSG(y.data()[i] == y.data()[i],
+                  "логит " << huge.data()[i] << " дал NaN");
+    if (std::fabs(y.data()[i]) == cap) {
+      anything_saturated = true;
+    }
+  }
+  // Сторож непустоты: если ни один логит не дошёл до предела, проверка
+  // «не больше предела» прошла бы и у тождественного преобразования.
+  LLM_CHECK_MSG(anything_saturated,
+                "ни один логит не дошёл до предела — проверять нечего");
+
+  // Малые логиты предел почти не трогает: при x / cap порядка 1e-3 тангенс
+  // отличается от аргумента на куб, то есть на 1e-9 относительно.
+  llm::Tensor small = llm::Tensor::zeros(llm::Shape({4}));
+  for (std::int64_t i = 0; i < 4; ++i) {
+    small(i) = 0.01f * static_cast<float>(i + 1);
+  }
+  const llm::Tensor kept = llm::ops::softcap(small, 1.0f, cap);
+  for (std::int64_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(kept.data()[i], small.data()[i], 1e-5);
+  }
+}
+
+LLM_TEST(Nn, GradSoftcap) {
+  // Градиент считается по ВЫХОДУ: производная равна (1 - (y / cap)^2) * scale.
+  // Численная проверка идёт по входу, то есть сверяет и это выражение, и то,
+  // что в него подставлен именно выход, а не вход.
+  //
+  // Предел взят малым нарочно: при большом пределе ограничение почти
+  // тождественно, и неверная производная прошла бы проверку.
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::softcap(v[0], 0.75f, 0.5f), 7702);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 5}), 7703)}));
 }
 
 LLM_TEST(Nn, GradLayerNormOnARowLongerThanTheAccumulators) {

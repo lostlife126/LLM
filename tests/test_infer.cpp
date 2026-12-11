@@ -467,6 +467,20 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
     variants.push_back(Variant{"обычный FFN", c});
   }
   {
+    // Предел логитов внимания при кэше — отдельный случай: ограничение стоит
+    // перед маской, а маска при кэше считается от смещения позиции, не от
+    // номера строки. Предел взят малым, иначе при начальном разбросе он не
+    // ограничивал бы ничего и вариант не отличался бы от базового.
+    ModelConfig c = test_config();
+    c.attn_logit_softcap = 0.5f;
+    variants.push_back(Variant{"предел логитов внимания", c});
+  }
+  {
+    ModelConfig c = test_config();
+    c.final_logit_softcap = 8.0f;
+    variants.push_back(Variant{"предел выходных логитов", c});
+  }
+  {
     ModelConfig c = test_config();
     c.tie_embeddings = false;
     variants.push_back(Variant{"развязанные эмбеддинги", c});

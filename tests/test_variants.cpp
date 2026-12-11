@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "autograd/nn.h"
@@ -165,6 +166,25 @@ std::vector<ModelConfig> all_variants() {
   ModelConfig sandwich = base_config();
   sandwich.sandwich_norm = true;
   variants.push_back(sandwich);
+
+  // Мягкие пределы логитов — по отдельному варианту на каждый: они стоят в
+  // разных местах модели (внимание против выходной проекции), и общий вариант
+  // отвечал бы сразу на два вопроса. Значения взяты по умолчанию от Gemma 2,
+  // но пределы здесь нарочно малы: при начальном разбросе 0.02 предел 50
+  // ничего не ограничивал бы, и через градиенты прошёл бы любой код.
+  ModelConfig attention_cap = base_config();
+  attention_cap.attn_logit_softcap = 0.5f;
+  variants.push_back(attention_cap);
+
+  // У предела выходных логитов значение не такое малое, и это не прихоть.
+  // Ограниченные логиты ограничивают и достижимую уверенность: при пределе cap
+  // и словаре V наилучшая возможная потеря равна log(1 + (V - 1) * e^(-2cap)).
+  // При cap = 0.5 и V = 24 это 2.25, то есть проверка на переобучение одного
+  // батча (порог 0.2) не могла бы пройти в принципе — и не прошла, выдав
+  // 2.285. При cap = 8 пол равен 2.6e-06, то есть не мешает.
+  ModelConfig logit_cap = base_config();
+  logit_cap.final_logit_softcap = 8.0f;
+  variants.push_back(logit_cap);
 
   // Вторая схема окна: каждый второй слой полный. От первой схемы она
   // отличается набором слоёв, а не числами, поэтому через чекпоинт и подсчёт
@@ -941,6 +961,293 @@ LLM_TEST(Variants, AttentionGateAppliedBeforeOutputProjection) {
   }
   // Непустота: эталон обязан быть не нулевым, иначе сходятся два нуля.
   LLM_CHECK_MSG(anything_nonzero, "эталон вышел нулевым — сравнивать нечего");
+}
+
+LLM_TEST(Variants, AttentionSoftcapMatchesAHandWrittenReference) {
+  // Полный пересчёт внимания с мягким пределом по независимой записи формулы.
+  // Только так видно ВСЮ обвязку сразу: что масштаб ушёл в ограничение, что
+  // предел стоит до маски, и что сам предел тот, который задан.
+  //
+  // Условия выбраны так, чтобы эталон был коротким: одна голова, позиции без
+  // поворота, нормировки запросов с ключами нет. Иначе в эталон пришлось бы
+  // переписать ещё и RoPE, и проверка перестала бы говорить про предел.
+  ModelConfig config = base_config();
+  config.n_heads = 1;
+  config.n_kv_heads = 1;
+  config.position = PositionKind::kNone;
+  const float cap = 1.5f;
+  config.attn_logit_softcap = cap;
+  config.validate();
+
+  const int64_t d_model = config.d_model;
+  const int64_t hd = config.head_dim();
+  const int64_t seq = 5;
+
+  llm::Rng rng(7711);
+  llm::nn::Attention attention(config, &rng);
+  std::vector<llm::nn::NamedParameter> parameters;
+  attention.collect("attention", &parameters);
+  const llm::Tensor* wq = find_weight(&parameters, "attention.query.weight");
+  const llm::Tensor* wk = find_weight(&parameters, "attention.key.weight");
+  const llm::Tensor* wv = find_weight(&parameters, "attention.value.weight");
+  const llm::Tensor* wo = find_weight(&parameters, "attention.output.weight");
+
+  // Вход делается заметно большим: при начальном разбросе 0.02 оценки
+  // внимания сами по себе малы, предел их не трогал бы вовсе, и проверка
+  // прошла бы и у кода без предела. Множитель подобран так, чтобы ограничение
+  // работало — ниже стоит сторож, который это проверяет.
+  llm::Tensor input = random_tensor(llm::Shape({1, seq, d_model}), 7712);
+  for (int64_t k = 0; k < input.numel(); ++k) {
+    input.data()[k] *= 60.0f;
+  }
+
+  const Var actual = attention.forward(Var::constant(input), 0);
+
+  // --- эталон, в double ---
+  const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+  std::vector<std::vector<double>> q(seq, std::vector<double>(hd, 0.0));
+  std::vector<std::vector<double>> key(seq, std::vector<double>(hd, 0.0));
+  std::vector<std::vector<double>> value(seq, std::vector<double>(hd, 0.0));
+  for (int64_t position = 0; position < seq; ++position) {
+    for (int64_t out = 0; out < hd; ++out) {
+      for (int64_t in = 0; in < d_model; ++in) {
+        const double x = input(0, position, in);
+        q[position][out] += x * (*wq)(in, out);
+        key[position][out] += x * (*wk)(in, out);
+        value[position][out] += x * (*wv)(in, out);
+      }
+    }
+  }
+
+  bool anything_capped = false;
+  std::vector<std::vector<double>> mixed(seq, std::vector<double>(hd, 0.0));
+  for (int64_t i = 0; i < seq; ++i) {
+    // Оценки, масштаб, предел — в этом порядке. Маска идёт ПОСЛЕ: строка
+    // обрывается на j > i, и ограниченные значения закрытых позиций в сумму
+    // не входят вовсе.
+    std::vector<double> logit(i + 1, 0.0);
+    for (int64_t j = 0; j <= i; ++j) {
+      double dot = 0.0;
+      for (int64_t d = 0; d < hd; ++d) {
+        dot += q[i][d] * key[j][d];
+      }
+      const double scaled = dot * scale;
+      logit[j] = cap * std::tanh(scaled / cap);
+      if (std::fabs(scaled) > 2.0 * cap) {
+        anything_capped = true;
+      }
+    }
+    double maximum = logit[0];
+    for (int64_t j = 1; j <= i; ++j) {
+      maximum = std::max(maximum, logit[j]);
+    }
+    double total = 0.0;
+    for (int64_t j = 0; j <= i; ++j) {
+      logit[j] = std::exp(logit[j] - maximum);
+      total += logit[j];
+    }
+    for (int64_t j = 0; j <= i; ++j) {
+      const double weight = logit[j] / total;
+      for (int64_t d = 0; d < hd; ++d) {
+        mixed[i][d] += weight * value[j][d];
+      }
+    }
+  }
+  // Сторож: ограничение обязано было сработать, иначе сверяются два почти
+  // линейных преобразования и предел здесь ни при чём.
+  LLM_CHECK_MSG(anything_capped,
+                "ни одна оценка не вышла за предел — проверка вырождена");
+
+  // Порог снят: наибольшее расхождение с эталоном вышло 2.6e-05 — это
+  // абсолютная погрешность своего тангенса (1.8e-07), умноженная на предел и
+  // прошедшая через softmax и две матрицы.
+  bool anything_nonzero = false;
+  for (int64_t position = 0; position < seq; ++position) {
+    for (int64_t out = 0; out < d_model; ++out) {
+      double expected = 0.0;
+      for (int64_t d = 0; d < hd; ++d) {
+        expected += mixed[position][d] * (*wo)(d, out);
+      }
+      LLM_CHECK_MSG(
+          std::fabs(actual.value()(0, position, out) - expected) < 1e-4,
+          "позиция " << position << ", канал " << out << ": вышло "
+                     << actual.value()(0, position, out) << ", эталон "
+                     << expected);
+      if (std::fabs(expected) > 1e-3) {
+        anything_nonzero = true;
+      }
+    }
+  }
+  LLM_CHECK_MSG(anything_nonzero, "эталон вышел нулевым — сравнивать нечего");
+}
+
+LLM_TEST(Variants, AttentionSoftcapScalesBeforeTheLimitNotAfter) {
+  // Отдельная проверка ПОРЯДКА, и она нужна помимо эталона выше: та сверяет
+  // числа целиком, а эта называет свойство, из-за которого порядок
+  // существенен.
+  //
+  // Устройство. Предел применяется к УЖЕ отмасштабированным оценкам, поэтому
+  // выход ограничения лежит в (-cap, cap) независимо от размерности головы, а
+  // выход внимания после softmax — это выпуклая комбинация значений. Если же
+  // масштаб применить ПОСЛЕ предела, ограниченные логиты окажутся в
+  // (-cap * scale, cap * scale), то есть при head_dim = 16 в четыре раза
+  // теснее, softmax станет почти равномерным, и выход поедет к среднему
+  // значений.
+  //
+  // Различить это можно так: при большом входе и малом пределе правильный
+  // порядок даёт ПОЧТИ ОДНОЗНАЧНЫЙ выбор там, где разница оценок велика, а
+  // неправильный — почти равномерный. Мерой служит относительная энтропия
+  // внимания из телеметрии: она у правильного порядка заметно меньше.
+  ModelConfig config = base_config();
+  config.n_heads = 1;
+  config.n_kv_heads = 1;
+  config.position = PositionKind::kNone;
+  config.attn_logit_softcap = 4.0f;
+  config.validate();
+
+  llm::Rng rng(7721);
+  llm::nn::Attention attention(config, &rng);
+  llm::Tensor input = random_tensor(llm::Shape({1, 8, config.d_model}), 7722);
+  for (int64_t k = 0; k < input.numel(); ++k) {
+    input.data()[k] *= 60.0f;
+  }
+  llm::nn::ForwardStats stats;
+  attention.forward(Var::constant(input), 0, nullptr, 0, &stats);
+  LLM_CHECK(!stats.attention_entropy.empty());
+  const float entropy = stats.attention_entropy[0];
+
+  // Порог снят измерением обоих порядков: при правильном относительная
+  // энтропия вышла 0.5467, при масштабе после предела — 0.8460. Граница
+  // посередине.
+  LLM_CHECK_MSG(entropy < 0.70f, "относительная энтропия внимания "
+                                     << entropy
+                                     << " — ограничение "
+                                        "применено не к "
+                                        "отмасштабированным "
+                                        "оценкам");
+}
+
+LLM_TEST(Variants, FinalSoftcapSquashesEveryLogitBeforeTheLoss) {
+  // Предел выходных логитов проверяется двумя способами сразу.
+  //
+  // Первый: ни один логит не выходит за предел. Сторож непустоты к нему —
+  // та же модель без предела, у которой логиты за эту границу выходят.
+  //
+  // Второй, и он сильнее: при пределе, стремящемся к нулю, все логиты
+  // обращаются в почти нуль, то есть предсказание становится равномерным, а
+  // потеря — логарифмом размера словаря. Это точное число, и оно показывает,
+  // что предел применён ДО потери, а не после или мимо.
+  ModelConfig capped = base_config();
+  capped.final_logit_softcap = 2.0f;
+  capped.validate();
+  ModelConfig plain = base_config();
+
+  const std::vector<int32_t> ids = random_ids(6, plain.vocab_size, 7731);
+
+  Model with_cap(capped, 44);
+  Model without(plain, 44);
+  // Таблица эмбеддингов разгоняется, иначе логиты малы сами по себе и предел
+  // 2.0 не трогал бы ничего.
+  const auto scatter = [](Model* model) {
+    std::vector<llm::nn::NamedParameter> params = model->parameters();
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      llm::Tensor& value = params[i].value->value();
+      for (int64_t k = 0; k < value.numel(); ++k) {
+        value.data()[k] *= 30.0f;
+      }
+    }
+  };
+  scatter(&with_cap);
+  scatter(&without);
+
+  const Var capped_logits = with_cap.forward(ids, 1, 6);
+  const Var plain_logits = without.forward(ids, 1, 6);
+  bool anything_past_the_limit = false;
+  for (int64_t k = 0; k < capped_logits.value().numel(); ++k) {
+    LLM_CHECK_MSG(
+        std::fabs(capped_logits.value().data()[k]) <= 2.0f,
+        "логит " << capped_logits.value().data()[k] << " вышел за предел");
+    if (std::fabs(plain_logits.value().data()[k]) > 2.0f) {
+      anything_past_the_limit = true;
+    }
+  }
+  // Сторож: без предела логиты обязаны за него выходить, иначе проверка
+  // прошла бы и у кода, который предел не применяет вовсе.
+  LLM_CHECK_MSG(anything_past_the_limit,
+                "без предела логиты и так уложились в него — проверять нечего");
+
+  // Предел, стремящийся к нулю: потеря обязана стать логарифмом словаря.
+  ModelConfig flattened = base_config();
+  flattened.final_logit_softcap = 1e-6f;
+  flattened.validate();
+  Model flat(flattened, 44);
+  scatter(&flat);
+  const Var loss = flat.loss(ids, 1, 6);
+  const double uniform = std::log(static_cast<double>(flattened.vocab_size));
+  LLM_EXPECT_NEAR(loss.value().data()[0], uniform, 1e-4);
+}
+
+LLM_TEST(Variants, SoftcapIsPartOfConfigIdentityAndRefusals) {
+  // Пределы два, и каждый проверяется отдельно: в сравнении конфигураций они
+  // лежат двумя слагаемыми, и выпадение любого из них делает чекпоинт с
+  // другим пределом принятым молча. Сторож sizeof тут бесполезен —
+  // размер изменился, но от выпадения слагаемого он не защищает.
+  ModelConfig plain = base_config();
+
+  ModelConfig attention_capped = plain;
+  attention_capped.attn_logit_softcap = 50.0f;
+  LLM_CHECK(!(plain == attention_capped));
+  LLM_CHECK(plain != attention_capped);
+
+  ModelConfig final_capped = plain;
+  final_capped.final_logit_softcap = 30.0f;
+  LLM_CHECK(!(plain == final_capped));
+  LLM_CHECK(plain != final_capped);
+
+  // И два разных предела — тоже разные конфигурации, по каждому полю
+  // отдельно.
+  ModelConfig other_attention = attention_capped;
+  other_attention.attn_logit_softcap = 20.0f;
+  LLM_CHECK(attention_capped != other_attention);
+  ModelConfig other_final = final_capped;
+  other_final.final_logit_softcap = 20.0f;
+  LLM_CHECK(final_capped != other_final);
+
+  // Отрицательный предел отвергается: тангенс нечётен, и знак предела молча
+  // ничего не менял бы.
+  ModelConfig negative = plain;
+  negative.attn_logit_softcap = -50.0f;
+  LLM_EXPECT_THROWS(negative.validate());
+  ModelConfig negative_final = plain;
+  negative_final.final_logit_softcap = -1.0f;
+  LLM_EXPECT_THROWS(negative_final.validate());
+
+  // Бесконечный — тоже: cap * tanh(x / cap) при бесконечном пределе даёт
+  // 0 * inf, то есть NaN на всех логитах сразу.
+  ModelConfig infinite = plain;
+  infinite.attn_logit_softcap = std::numeric_limits<float>::infinity();
+  LLM_EXPECT_THROWS(infinite.validate());
+  ModelConfig infinite_final = plain;
+  infinite_final.final_logit_softcap = std::numeric_limits<float>::infinity();
+  LLM_EXPECT_THROWS(infinite_final.validate());
+}
+
+LLM_TEST(Variants, SoftcapIsRefusedByForeignLayout) {
+  // Пределы — поля Gemma 2, и в описании llama или qwen их негде назвать.
+  // Молча потерять предел значило бы отдать модель, которая у чужого кода
+  // считает логиты без ограничения.
+  ModelConfig attention_capped = base_config();
+  attention_capped.attn_logit_softcap = 50.0f;
+  attention_capped.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(attention_capped));
+
+  ModelConfig final_capped = base_config();
+  final_capped.final_logit_softcap = 30.0f;
+  final_capped.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(final_capped));
+
+  // Сторож непустоты: без пределов та же конфигурация записывается.
+  LLM_CHECK(!llm::serialize::hf_config_json(base_config()).empty());
 }
 
 LLM_TEST(Variants, AttentionGateIsPartOfConfigIdentity) {

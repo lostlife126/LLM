@@ -552,6 +552,13 @@ class Model {
   // и признак.
   std::vector<NamedParameter> collect_parameters(Prepared prepared);
 
+  // Выходная проекция: из скрытого состояния в логиты словаря. Отдельным
+  // методом потому, что путей у неё четыре — связанные эмбеддинги в трёх
+  // раскладках и отдельная голова, — а мягкий предел логитов нужен один и
+  // поверх любого из них. Пока это был набор return'ов в середине forward,
+  // забыть предел на одном из путей было бы проще всего.
+  autograd::Var project_logits(const autograd::Var& hidden) const;
+
   ModelConfig config_;
   autograd::Var token_embedding_;
   autograd::Var position_embedding_;  // только при обучаемых позициях

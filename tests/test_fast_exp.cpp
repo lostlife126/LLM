@@ -214,6 +214,111 @@ LLM_TEST(FastExp, Sigmoid) {
   LLM_CHECK_MSG(worst < 3e-7, "наибольшая погрешность сигмоиды " << worst);
 }
 
+LLM_TEST(FastExp, TanhIsAccurateAbsolutelyAndNotRelatively) {
+  // Тангенс считается тождеством 2 * sigmoid(2x) - 1, и у этого способа есть
+  // названная в ops/fast_exp.h граница: около нуля вычитание единицы убивает
+  // старшие разряды, и ответ верен АБСОЛЮТНО, а не относительно.
+  //
+  // Проверяются оба утверждения сразу, и второе — не меньше первого. Пороги
+  // снятые: 1.8e-07 и 1.4e-03 на этих отрезках, взято с запасом вдвое. А
+  // нижняя граница относительной ошибки около нуля стоит здесь затем, чтобы
+  // случайное «улучшение», которое сделает тангенс точным относительно,
+  // уронило тест и заставило перечитать комментарий, а не прошло молча.
+  llm::Rng rng(4120);
+  std::vector<float> wide;
+  std::vector<float> narrow;
+  std::vector<float> tiny;
+  for (int i = 0; i < 2000; ++i) {
+    wide.push_back(rng.uniform(-40.0f, 40.0f));
+    narrow.push_back(rng.uniform(-1.0f, 1.0f));
+    tiny.push_back(rng.uniform(-1e-5f, 1e-5f));
+  }
+
+  struct Case {
+    std::vector<float>* input;
+    double absolute;
+    const char* name;
+  };
+  const Case cases[] = {{&wide, 4e-7, "[-40, 40]"},
+                        {&narrow, 4e-7, "[-1, 1]"},
+                        {&tiny, 4e-7, "[-1e-5, 1e-5]"}};
+  for (int c = 0; c < 3; ++c) {
+    const std::vector<float>& input = *cases[c].input;
+    std::vector<float> actual(input.size(), 0.0f);
+    llm::ops::tanh_array(input.data(), actual.data(),
+                         static_cast<std::int64_t>(input.size()));
+    double worst = 0.0;
+    bool anything_nonzero = false;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+      const double expected = std::tanh(static_cast<double>(input[i]));
+      worst = std::max(worst, std::fabs(actual[i] - expected));
+      if (std::fabs(actual[i]) > 1e-12f) {
+        anything_nonzero = true;
+      }
+    }
+    // Сторож непустоты: нулевой выход прошёл бы проверку абсолютной ошибки на
+    // отрезке около нуля сам собой.
+    LLM_CHECK_MSG(anything_nonzero, cases[c].name << ": выход нулевой");
+    LLM_CHECK_MSG(
+        worst < cases[c].absolute,
+        cases[c].name << ": абсолютная погрешность тангенса " << worst);
+  }
+
+  // Относительная ошибка на малых аргументах ОБЯЗАНА быть большой — это и
+  // есть названная граница способа. Если она когда-нибудь станет малой,
+  // значит ядро переписали, и комментарий в ops/fast_exp.h устарел.
+  std::vector<float> relative_actual(tiny.size(), 0.0f);
+  llm::ops::tanh_array(tiny.data(), relative_actual.data(),
+                       static_cast<std::int64_t>(tiny.size()));
+  double worst_relative = 0.0;
+  for (std::size_t i = 0; i < tiny.size(); ++i) {
+    const double expected = std::tanh(static_cast<double>(tiny[i]));
+    if (std::fabs(expected) > 1e-12) {
+      worst_relative =
+          std::max(worst_relative, std::fabs(relative_actual[i] - expected) /
+                                       std::fabs(expected));
+    }
+  }
+  LLM_CHECK_MSG(worst_relative > 1e-3,
+                "относительная погрешность тангенса около нуля оказалась "
+                "малой ("
+                    << worst_relative
+                    << ") — ядро переписали, перечитайте ops/fast_exp.h");
+}
+
+LLM_TEST(FastExp, TanhIsOddAndExactAtZero) {
+  // Нуль и нечётность — два свойства, которые видно без эталона. Нечётность
+  // здесь не точная: 2 * sigmoid(2x) - 1 считается через одну и ту же
+  // сигмоиду, но округления у +x и -x разные. Порог снят: наибольшее
+  // расхождение 1.2e-07.
+  float zero = 0.0f;
+  float at_zero = 123.0f;
+  llm::ops::tanh_array(&zero, &at_zero, 1);
+  LLM_CHECK_MSG(at_zero == 0.0f, "tanh(0) вышел " << at_zero);
+
+  llm::Rng rng(4121);
+  for (int i = 0; i < 200; ++i) {
+    const float x = rng.uniform(-20.0f, 20.0f);
+    const float minus_x = -x;
+    float positive = 0.0f;
+    float negative = 0.0f;
+    llm::ops::tanh_array(&x, &positive, 1);
+    llm::ops::tanh_array(&minus_x, &negative, 1);
+    LLM_EXPECT_NEAR(positive, -negative, 3e-7);
+  }
+
+  // Насыщение: за пределами области тангенс обязан быть единицей ровно, а не
+  // чуть больше её. Логиты, ограниченные значением больше предела, — это
+  // ровно то, чего ограничение не должно допускать.
+  const float far[] = {20.0f, 40.0f, 100.0f, 1e20f};
+  std::vector<float> saturated(4, 0.0f);
+  llm::ops::tanh_array(far, saturated.data(), 4);
+  for (int i = 0; i < 4; ++i) {
+    LLM_CHECK_MSG(saturated[i] == 1.0f,
+                  "tanh(" << far[i] << ") вышел " << saturated[i]);
+  }
+}
+
 LLM_TEST(FastExp, KernelsWithFusedMultiplyAgreeBitForBit) {
   // Длины подобраны так, чтобы попасть и в полные векторы, и в хвосты обоих
   // ядер: 8 у AVX2, 16 у AVX-512. Хвост считается тем же ядром через

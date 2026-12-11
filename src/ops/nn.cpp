@@ -817,6 +817,50 @@ Tensor gelu(const Tensor& input) {
   return out;
 }
 
+Tensor softcap(const Tensor& input, float scale, float cap) {
+  LLM_CHECK_MSG(cap > 0.0f, "предел логитов должен быть положительным");
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+
+  // Границы кусков на результат не влияют: тангенс поэлементный, и хвост куска
+  // считается тем же кодом, что и середина. Иначе результат зависел бы от
+  // числа потоков.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      // Деление, а не умножение на обратное: у них деление
+      // (modeling_gemma2.py:196), а обратное к 50 в float неточно, и
+      // расхождение пошло бы в тангенс.
+      y[i] = x[i] * scale / cap;
+    }
+    tanh_array(y + begin, y + begin, end - begin);
+    for (int64_t i = begin; i < end; ++i) {
+      y[i] *= cap;
+    }
+  });
+  return out;
+}
+
+Tensor softcap_backward(const Tensor& grad_output, const Tensor& output,
+                        float scale, float cap) {
+  LLM_CHECK_MSG(cap > 0.0f, "предел логитов должен быть положительным");
+  Tensor grad_holder;
+  Tensor output_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* y = dense_data(output, &output_holder);
+  Tensor out = Tensor::uninitialized(output.shape());
+  float* dx = out.data();
+  parallel_range(output.numel(), kElementGrain,
+                 [&](int64_t begin, int64_t end) {
+                   for (int64_t i = begin; i < end; ++i) {
+                     const float t = y[i] / cap;
+                     dx[i] = g[i] * (1.0f - t * t) * scale;
+                   }
+                 });
+  return out;
+}
+
 Tensor gelu_backward(const Tensor& grad_output, const Tensor& input) {
   Tensor grad_holder;
   Tensor input_holder;
