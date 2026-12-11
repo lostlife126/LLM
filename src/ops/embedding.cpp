@@ -30,43 +30,58 @@ Tensor embedding(const Tensor& weight, const std::vector<int32_t>& ids) {
   return out;
 }
 
-Tensor embedding_backward(const Tensor& grad_output,
-                          const std::vector<int32_t>& ids, int64_t vocab_size) {
-  LLM_CHECK_MSG(grad_output.rank() == 2,
-                "градиент эмбеддинга должен быть матрицей");
-  LLM_CHECK_EQ(grad_output.dim(0), static_cast<int64_t>(ids.size()));
-  const int64_t dim = grad_output.dim(1);
+void add_rows(const Tensor& rows, const std::vector<int32_t>& indices,
+              Tensor* out) {
+  LLM_CHECK_MSG(rows.rank() == 2, "рассеиваемые строки должны быть матрицей");
+  LLM_CHECK(out != nullptr);
+  LLM_CHECK_MSG(out->rank() == 2, "цель рассеивания должна быть матрицей");
+  LLM_CHECK(out->is_contiguous());
+  LLM_CHECK_EQ(rows.dim(0), static_cast<int64_t>(indices.size()));
+  LLM_CHECK_EQ(rows.dim(1), out->dim(1));
 
-  const Tensor dense = grad_output.contiguous();
-  const float* grad = dense.data();
+  const int64_t dim = out->dim(1);
+  const int64_t total = out->dim(0);
 
-  Tensor out = Tensor::zeros(Shape({vocab_size, dim}));
-  float* table = out.data();
+  const Tensor dense = rows.contiguous();
+  const float* source_data = dense.data();
+  float* target_data = out->data();
 
-  for (std::size_t position = 0; position < ids.size(); ++position) {
-    LLM_CHECK_MSG(
-        ids[position] >= 0 && ids[position] < vocab_size,
-        "токен " << ids[position] << " вне словаря размера " << vocab_size);
+  // Проверка всех индексов ДО записи: иначе выход за границы обнаружился бы
+  // посреди накопления, и цель осталась бы частично изменённой.
+  for (std::size_t position = 0; position < indices.size(); ++position) {
+    LLM_CHECK_MSG(indices[position] >= 0 && indices[position] < total,
+                  "строка " << indices[position] << " вне тензора из " << total
+                            << " строк");
   }
 
-  // Делится по столбцам таблицы, а не по позициям, и это единственное деление,
-  // которое здесь работает. Два токена в батче могут оказаться одинаковыми, и
-  // тогда по позициям потоки писали бы в одну и ту же строку. По столбцам
-  // ячейки у потоков не пересекаются вовсе, а порядок сложения внутри столбца
-  // остаётся порядком позиций — то есть результат не зависит от числа ядер.
-  // Зерно в столбцах: работы на столбец ровно столько, сколько позиций.
+  // Делится по столбцам, а не по строкам, и это единственное деление, которое
+  // здесь работает. Два индекса могут оказаться одинаковыми, и тогда по
+  // строкам потоки писали бы в одну и ту же строку цели. По столбцам ячейки у
+  // потоков не пересекаются вовсе, а порядок сложения внутри столбца остаётся
+  // порядком строк — то есть результат не зависит от числа ядер.
+  // Зерно в столбцах: работы на столбец ровно столько, сколько строк.
   const int64_t grain = std::max<int64_t>(
-      1,
-      kElementGrain / std::max<int64_t>(static_cast<int64_t>(ids.size()), 1));
+      1, kElementGrain /
+             std::max<int64_t>(static_cast<int64_t>(indices.size()), 1));
   parallel_range(dim, grain, [&](int64_t first, int64_t last) {
-    for (std::size_t position = 0; position < ids.size(); ++position) {
-      const float* source = grad + static_cast<int64_t>(position) * dim;
-      float* target = table + ids[position] * dim;
+    for (std::size_t position = 0; position < indices.size(); ++position) {
+      const float* source = source_data + static_cast<int64_t>(position) * dim;
+      float* target = target_data + indices[position] * dim;
       for (int64_t i = first; i < last; ++i) {
         target[i] += source[i];
       }
     }
   });
+}
+
+Tensor embedding_backward(const Tensor& grad_output,
+                          const std::vector<int32_t>& ids, int64_t vocab_size) {
+  LLM_CHECK_MSG(grad_output.rank() == 2,
+                "градиент эмбеддинга должен быть матрицей");
+  LLM_CHECK_EQ(grad_output.dim(0), static_cast<int64_t>(ids.size()));
+
+  Tensor out = Tensor::zeros(Shape({vocab_size, grad_output.dim(1)}));
+  add_rows(grad_output, ids, &out);
   return out;
 }
 

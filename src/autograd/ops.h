@@ -13,6 +13,7 @@
 #ifndef LLM_AUTOGRAD_OPS_H_
 #define LLM_AUTOGRAD_OPS_H_
 
+#include <cstdint>
 #include <vector>
 
 #include "autograd/node.h"
@@ -53,6 +54,34 @@ Var transpose(const Var& input, int axis_a, int axis_b);
 Var permute(const Var& input, const std::vector<int>& order);
 Var slice(const Var& input, int axis, int64_t start, int64_t count);
 Var cat(const std::vector<Var>& parts, int axis);
+
+// --- Выбор строк по индексам ---
+//
+// Нужны разреженному FFN: роутер направляет каждый токен к нескольким
+// экспертам, и эксперт считает только свои токены. take_rows собирает его
+// подматрицу, combine_rows складывает выходы всех экспертов обратно.
+
+// out[m] = input[indices[m]]. Вход — матрица, результат той же ширины.
+//
+// Ядро здесь то же, что у таблицы эмбеддингов (ops::embedding): операция одна
+// и та же, различается только смысл индексов — там токены, здесь номера
+// строк. Отдельное имя затем, что на месте вызова видно, о чём речь.
+Var take_rows(const Var& input, const std::vector<int32_t>& indices);
+
+// Обратное рассеивание с накоплением: результат формы (rows, ширина частей),
+// out[indices[p][m]] += parts[p][m].
+//
+// Одной операцией на все части, а не цепочкой сложений, именно из-за ленты: у
+// цепочки в ней остался бы промежуточный тензор полного размера на каждую
+// часть, то есть при 128 экспертах — 128 копий активаций слоя.
+//
+// Порядок сложения задан: части по порядку, внутри части — по порядку строк.
+// Он не зависит ни от числа потоков, ни от того, в каком порядке роутер
+// выбрал экспертов, и это существенно: суммирование float не ассоциативно, и
+// без заданного порядка результат менялся бы от запуска к запуску.
+Var combine_rows(const std::vector<Var>& parts,
+                 const std::vector<std::vector<int32_t>>& indices,
+                 int64_t rows);
 
 }  // namespace autograd
 }  // namespace llm

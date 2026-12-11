@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "ops/elementwise.h"
+#include "ops/embedding.h"
 #include "ops/matmul.h"
 #include "ops/reduce.h"
 
@@ -359,6 +360,79 @@ Var cat(const std::vector<Var>& parts, int axis) {
           if (targets[i]) {
             targets[i]->accumulate(
                 grad.slice(normalized, offsets[i], counts[i]));
+          }
+        }
+      });
+}
+
+Var take_rows(const Var& input, const std::vector<int32_t>& indices) {
+  LLM_CHECK_MSG(input.shape().rank() == 2,
+                "выбор строк определён для матрицы, а ранг входа "
+                    << input.shape().rank());
+  Tensor value = ops::embedding(input.value(), indices);
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const NodePtr node = input.node();
+  const int64_t rows = input.shape().dim(0);
+  return Var::from_op(
+      std::move(value), "take_rows", {node},
+      [node, indices, rows](const Tensor& grad) {
+        // Строка входа получает сумму градиентов всех мест, где
+        // была выбрана: один токен роутер направляет к
+        // нескольким экспертам, и строка входа у них общая.
+        node->accumulate(ops::embedding_backward(grad, indices, rows));
+      });
+}
+
+Var combine_rows(const std::vector<Var>& parts,
+                 const std::vector<std::vector<int32_t>>& indices,
+                 int64_t rows) {
+  LLM_CHECK_MSG(!parts.empty(), "combine_rows без частей");
+  LLM_CHECK_EQ(parts.size(), indices.size());
+  LLM_CHECK_GT(rows, static_cast<int64_t>(0));
+
+  const int64_t dim =
+      parts[0].shape().rank() == 2 ? parts[0].shape().dim(1) : 0;
+  LLM_CHECK_MSG(dim > 0, "части должны быть матрицами непустой ширины");
+
+  Tensor value = Tensor::zeros(Shape({rows, dim}));
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    LLM_CHECK_MSG(
+        parts[i].shape().rank() == 2,
+        "часть " << i << ": ранг " << parts[i].shape().rank() << " вместо 2");
+    LLM_CHECK_MSG(parts[i].shape().dim(1) == dim,
+                  "часть " << i << ": ширина " << parts[i].shape().dim(1)
+                           << " вместо " << dim);
+    ops::add_rows(parts[i].value(), indices[i], &value);
+  }
+
+  bool any_grad = false;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    any_grad = any_grad || parts[i].requires_grad();
+  }
+  if (!grad_enabled() || !any_grad) {
+    return Var::constant(std::move(value));
+  }
+
+  std::vector<NodePtr> inputs;
+  std::vector<NodePtr> targets;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const NodePtr node = parts[i].requires_grad() ? parts[i].node() : nullptr;
+    targets.push_back(node);
+    if (node) {
+      inputs.push_back(node);
+    }
+  }
+
+  return Var::from_op(
+      std::move(value), "combine_rows", std::move(inputs),
+      [targets, indices](const Tensor& grad) {
+        // Обратное к рассеиванию — выбор: строка части влияла ровно на одну
+        // строку результата, и оттуда же приходит её градиент.
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+          if (targets[i]) {
+            targets[i]->accumulate(ops::embedding(grad, indices[i]));
           }
         }
       });

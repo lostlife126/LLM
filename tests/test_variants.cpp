@@ -119,6 +119,29 @@ std::vector<ModelConfig> all_variants() {
   windowed.sliding_window = 3;
   windowed.full_attention_layers = 1;
   variants.push_back(windowed);
+
+  // Разреженный FFN — три варианта, а не один. Нормировка весов роутера и
+  // общий эксперт меняют разные вещи: первая — только числа, второй — ещё и
+  // набор весов, поэтому через чекпоинт и подсчёт параметров они проходят
+  // по-разному.
+  ModelConfig moe = base_config();
+  moe.moe_experts = 4;
+  moe.moe_experts_per_token = 2;
+  moe.moe_hidden = 8;
+  moe.moe_period = 1;
+  variants.push_back(moe);
+
+  ModelConfig moe_renorm = moe;
+  moe_renorm.moe_normalize_weights = true;
+  variants.push_back(moe_renorm);
+
+  // Период два: разреженным становится только второй слой из двух, то есть в
+  // стеке оказываются оба вида FFN сразу. Общий эксперт здесь же — так
+  // проверяется и разнородность стека, и его веса.
+  ModelConfig moe_mixed = moe;
+  moe_mixed.moe_period = 2;
+  moe_mixed.moe_shared_hidden = 6;
+  variants.push_back(moe_mixed);
   return variants;
 }
 
@@ -1606,4 +1629,212 @@ LLM_TEST(Variants, EachLayerTakesItsOwnWindow) {
                                   "случайные числа");
     }
   }
+}
+
+LLM_TEST(Variants, SparseFfnIsPartOfConfigIdentity) {
+  // У разреженного FFN шесть полей, и каждое обязано участвовать в сравнении
+  // конфигураций. Сторож размера структуры тут не помощник: пять полей целые
+  // и размер изменили, а шестое — bool, и он лёг в зазор выравнивания, то
+  // есть добавился БЕЗ изменения размера. Поэтому поля различаются по одному
+  // за раз, и каждое — своей проверкой.
+  ModelConfig base = base_config();
+  base.moe_experts = 4;
+  base.moe_experts_per_token = 2;
+  base.moe_hidden = 8;
+  base.moe_period = 1;
+  base.validate();
+
+  // Плотный FFN от разреженного отличается.
+  LLM_CHECK_MSG(!(base_config() == base),
+                "плотный и разреженный FFN сочтены равными");
+
+  {
+    ModelConfig other = base;
+    other.moe_experts = 8;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other), "разное число экспертов сочтено равным");
+  }
+  {
+    ModelConfig other = base;
+    other.moe_experts_per_token = 3;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other),
+                  "разное число экспертов на токен сочтено равным");
+  }
+  {
+    ModelConfig other = base;
+    other.moe_hidden = 16;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other), "разная ширина эксперта сочтена равной");
+  }
+  {
+    ModelConfig other = base;
+    other.moe_shared_hidden = 8;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other),
+                  "наличие общего эксперта сочтено тем же, что его отсутствие");
+  }
+  {
+    ModelConfig other = base;
+    other.moe_period = 2;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other),
+                  "разный период разреженных слоёв сочтён равным");
+  }
+  {
+    ModelConfig other = base;
+    other.moe_normalize_weights = true;
+    other.validate();
+    LLM_CHECK_MSG(!(base == other),
+                  "нормировка весов роутера сочтена тем же, что её отсутствие");
+  }
+}
+
+LLM_TEST(Variants, SparsePeriodPicksLastLayerOfEachGroup) {
+  // Схема выбора слоёв — та же, что у периода полного внимания:
+  // (layer + 1) % period == 0. При обратном выборе (layer % period == 0)
+  // разреженным оказался бы ПЕРВЫЙ слой группы, веса встали бы на другие
+  // слои, и модель заработала бы, считая не то.
+  //
+  // Проверяется по именам собранных параметров: у разреженного слоя есть
+  // роутер, у плотного его нет. Это надёжнее подсчёта параметров — тот мог бы
+  // совпасть случайно.
+  ModelConfig config = base_config();
+  config.n_layers = 4;
+  config.moe_experts = 3;
+  config.moe_experts_per_token = 1;
+  config.moe_hidden = 8;
+  config.moe_period = 2;
+  config.validate();
+
+  LLM_CHECK(!config.layer_is_sparse(0));
+  LLM_CHECK(config.layer_is_sparse(1));
+  LLM_CHECK(!config.layer_is_sparse(2));
+  LLM_CHECK(config.layer_is_sparse(3));
+
+  Model model(config, 5);
+  const std::vector<llm::nn::NamedParameter> params = model.parameters();
+  bool router[4] = {false, false, false, false};
+  bool dense[4] = {false, false, false, false};
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    for (int layer = 0; layer < 4; ++layer) {
+      std::ostringstream prefix;
+      prefix << "block." << layer << ".";
+      if (params[i].name.compare(0, prefix.str().size(), prefix.str()) != 0) {
+        continue;
+      }
+      if (params[i].name == prefix.str() + "moe.router.weight") {
+        router[layer] = true;
+      }
+      if (params[i].name == prefix.str() + "mlp.up.weight") {
+        dense[layer] = true;
+      }
+    }
+  }
+  for (int layer = 0; layer < 4; ++layer) {
+    const bool sparse = layer % 2 == 1;
+    LLM_CHECK_MSG(router[layer] == sparse,
+                  "слой " << layer << ": роутер " << router[layer]
+                          << ", а ожидалось " << sparse);
+    LLM_CHECK_MSG(dense[layer] == !sparse,
+                  "слой " << layer << ": плотный FFN " << dense[layer]
+                          << ", а ожидалось " << !sparse);
+  }
+}
+
+LLM_TEST(Variants, SparseFfnRefusesImpossibleSchemes) {
+  {
+    // Период без экспертов ни на что не влияет.
+    ModelConfig config = base_config();
+    config.moe_period = 2;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Ширина эксперта без экспертов — то же самое.
+    ModelConfig config = base_config();
+    config.moe_hidden = 8;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Нормировка весов роутера без экспертов — тоже.
+    ModelConfig config = base_config();
+    config.moe_normalize_weights = true;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Общий эксперт без экспертов — тоже. Отдельной проверкой, потому что он
+    // мог бы показаться осмысленным и сам по себе: это же обычный FFN.
+    ModelConfig config = base_config();
+    config.moe_shared_hidden = 8;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Эксперты без периода не попали бы ни в один слой.
+    ModelConfig config = base_config();
+    config.moe_experts = 4;
+    config.moe_experts_per_token = 2;
+    config.moe_hidden = 8;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Период больше числа слоёв не оставил бы ни одного разреженного.
+    ModelConfig config = base_config();
+    config.n_layers = 2;
+    config.moe_experts = 4;
+    config.moe_experts_per_token = 2;
+    config.moe_hidden = 8;
+    config.moe_period = 3;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Экспертов на токен больше, чем экспертов всего.
+    ModelConfig config = base_config();
+    config.moe_experts = 4;
+    config.moe_experts_per_token = 5;
+    config.moe_hidden = 8;
+    config.moe_period = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Ни одного эксперта на токен.
+    ModelConfig config = base_config();
+    config.moe_experts = 4;
+    config.moe_experts_per_token = 0;
+    config.moe_hidden = 8;
+    config.moe_period = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Пустая ширина эксперта.
+    ModelConfig config = base_config();
+    config.moe_experts = 4;
+    config.moe_experts_per_token = 2;
+    config.moe_hidden = 0;
+    config.moe_period = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Отрицательное число экспертов.
+    ModelConfig config = base_config();
+    config.moe_experts = -1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+}
+
+LLM_TEST(Variants, SparseFfnRefusesLoraAdapters) {
+  // Адаптеры описаны для проекций плотного FFN. Молча пропустить разреженный
+  // слой значило бы дообучать модель, часть которой не дообучается вовсе, и
+  // узнать об этом было бы неоткуда.
+  ModelConfig config = base_config();
+  config.moe_experts = 4;
+  config.moe_experts_per_token = 2;
+  config.moe_hidden = 8;
+  config.moe_period = 1;
+  config.validate();
+
+  Model model(config, 7);
+  llm::nn::LoraConfig lora;
+  lora.rank = 2;
+  lora.alpha = 2.0f;
+  LLM_EXPECT_THROWS(model.enable_lora(lora));
 }

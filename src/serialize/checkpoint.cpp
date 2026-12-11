@@ -11,7 +11,7 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion = 12;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 13;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -19,7 +19,8 @@ const uint32_t kVersion = 12;  // 2 — развилки, 3 — QK-норма и
                                // 9 — размерности линейного внимания,
                                // 10 — самостоятельная размерность головы,
                                // 11 — свободные члены у проекций q, k, v,
-                               // 12 — скользящее окно внимания
+                               // 12 — скользящее окно внимания,
+                               // 13 — разреженный FFN
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -103,6 +104,13 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.attention_qkv_bias ? 1 : 0);
   write_pod<int64_t>(file, config.sliding_window);
   write_pod<int64_t>(file, config.full_attention_layers);
+  write_pod<int64_t>(file, config.moe_experts);
+  write_pod<int64_t>(file, config.moe_experts_per_token);
+  write_pod<int64_t>(file, config.moe_hidden);
+  write_pod<int64_t>(file, config.moe_shared_hidden);
+  write_pod<int64_t>(file, config.moe_period);
+  write_pod<uint8_t>(file, config.moe_normalize_weights ? 1 : 0);
+  write_pod<float>(file, config.moe_balance_coef);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -185,6 +193,19 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // Нули — окна нет, то есть прежнее поведение.
     config.sliding_window = read_pod<int64_t>(file, path);
     config.full_attention_layers = read_pod<int64_t>(file, path);
+  }
+  if (version >= 13) {
+    // Нули — экспертов нет, FFN плотный, то есть прежнее поведение. Проверка
+    // согласованности остаётся за validate: при нулевом числе экспертов она
+    // требует нулей и у остальных полей, и испорченный файл на этом
+    // остановится, а не соберёт модель с экспертами нулевой ширины.
+    config.moe_experts = read_pod<int64_t>(file, path);
+    config.moe_experts_per_token = read_pod<int64_t>(file, path);
+    config.moe_hidden = read_pod<int64_t>(file, path);
+    config.moe_shared_hidden = read_pod<int64_t>(file, path);
+    config.moe_period = read_pod<int64_t>(file, path);
+    config.moe_normalize_weights = read_pod<uint8_t>(file, path) != 0;
+    config.moe_balance_coef = read_pod<float>(file, path);
   }
   config.validate();
   return config;

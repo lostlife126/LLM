@@ -117,6 +117,50 @@ void ModelConfig::validate() const {
                                                       "что отсутствие окна");
   }
 
+  // Разреженный FFN. Проверяется в обе стороны: число без слоёв и слои без
+  // числа — два способа написать одно и то же, и расходятся они молча.
+  LLM_CHECK_MSG(moe_experts >= 0,
+                "экспертов " << moe_experts << " отрицательное число");
+  LLM_CHECK_MSG(moe_period >= 0,
+                "период разреженных слоёв " << moe_period << " отрицателен");
+  if (moe_experts == 0) {
+    LLM_CHECK_MSG(moe_period == 0,
+                  "задан период разреженных слоёв "
+                      << moe_period
+                      << ", но экспертов нет — период ни на что не влияет");
+    LLM_CHECK_MSG(moe_experts_per_token == 0 && moe_hidden == 0 &&
+                      moe_shared_hidden == 0 && !moe_normalize_weights &&
+                      moe_balance_coef == 0.0f,
+                  "заданы размеры разреженного FFN, но экспертов нет — они ни "
+                  "на что не влияют");
+  } else {
+    LLM_CHECK_MSG(moe_period >= 1,
+                  "экспертов " << moe_experts
+                               << ", но период разреженных слоёв нулевой: ни "
+                                  "одного разреженного слоя не вышло бы");
+    LLM_CHECK_MSG(moe_period <= n_layers,
+                  "период разреженных слоёв "
+                      << moe_period << " больше числа слоёв " << n_layers
+                      << ": ни одного разреженного слоя не осталось бы");
+    LLM_CHECK_MSG(moe_experts_per_token >= 1, "экспертов на токен "
+                                                  << moe_experts_per_token
+                                                  << ": ни одного не выбрано");
+    LLM_CHECK_MSG(moe_experts_per_token <= moe_experts,
+                  "экспертов на токен " << moe_experts_per_token
+                                        << " больше, чем экспертов всего "
+                                        << moe_experts);
+    LLM_CHECK_MSG(moe_hidden > 0, "ширина эксперта " << moe_hidden << " пуста");
+    LLM_CHECK_MSG(moe_shared_hidden >= 0, "ширина общего эксперта "
+                                              << moe_shared_hidden
+                                              << " отрицательна");
+    LLM_CHECK_MSG(moe_balance_coef >= 0.0f,
+                  "коэффициент балансировки "
+                      << moe_balance_coef
+                      << " отрицателен: штраф стал бы поощрением");
+    LLM_CHECK_MSG(std::isfinite(moe_balance_coef),
+                  "коэффициент балансировки не конечен: " << moe_balance_coef);
+  }
+
   // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
   // и так, и признак там не делал бы ничего — то есть молча ничего.
   LLM_CHECK_MSG(!zero_centered_norm || norm == NormKind::kRmsNorm,
@@ -218,11 +262,13 @@ int64_t ModelConfig::parameter_count() const {
                          + linear_v_head_dim();  // вес нормировки
 
   const int64_t ffn_weights = ffn_matrix_count() * d_model * ffn_hidden;
+  const int64_t sparse_ffn_weights = moe_parameter_count();
   const int64_t block_norms = 2 * norm_parameter_count();
 
   // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
   for (int64_t layer = 0; layer < n_layers; ++layer) {
-    total += ffn_weights + block_norms;
+    total += block_norms;
+    total += layer_is_sparse(layer) ? sparse_ffn_weights : ffn_weights;
     if (layer_kind(layer) == LayerKind::kAttention) {
       total += attention + qk_norm_parameter_count();
     } else {
@@ -273,6 +319,19 @@ std::string ModelConfig::to_string() const {
   }
   if (sliding_window != 0) {
     oss << " window=" << sliding_window << " after=" << full_attention_layers;
+  }
+  if (moe_experts != 0) {
+    oss << " moe=" << moe_experts_per_token << "/" << moe_experts << "x"
+        << moe_hidden << " every=" << moe_period;
+    if (moe_shared_hidden != 0) {
+      oss << " shared=" << moe_shared_hidden;
+    }
+    if (moe_normalize_weights) {
+      oss << " renorm";
+    }
+    if (moe_balance_coef > 0.0f) {
+      oss << " balance=" << moe_balance_coef;
+    }
   }
   if (z_loss_coef > 0.0f) {
     oss << " z_loss=" << z_loss_coef;
@@ -398,11 +457,63 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.linear_value_heads == rhs.linear_value_heads &&
          lhs.linear_key_head_dim == rhs.linear_key_head_dim &&
          lhs.linear_value_head_dim == rhs.linear_value_head_dim &&
-         lhs.linear_conv_kernel == rhs.linear_conv_kernel;
+         lhs.linear_conv_kernel == rhs.linear_conv_kernel &&
+         lhs.moe_experts == rhs.moe_experts &&
+         lhs.moe_experts_per_token == rhs.moe_experts_per_token &&
+         lhs.moe_hidden == rhs.moe_hidden &&
+         lhs.moe_shared_hidden == rhs.moe_shared_hidden &&
+         lhs.moe_period == rhs.moe_period &&
+         lhs.moe_normalize_weights == rhs.moe_normalize_weights &&
+         lhs.moe_balance_coef == rhs.moe_balance_coef;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {
   return !(lhs == rhs);
+}
+
+ModelConfig ModelConfig::moe() {
+  ModelConfig config;
+  // Всё до разреженного FFN — как у tiny, чтобы сравнение отвечало на один
+  // вопрос.
+  config.vocab_size = 4096;
+  config.d_model = 256;
+  config.n_layers = 4;
+  config.n_heads = 8;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 128;
+
+  // Ширина плотного FFN. Плотных слоёв в этом пресете нет вовсе — период
+  // единица, разреженные все, — поэтому число ни на что не влияет. Оставлено
+  // как у tiny намеренно: так сравнение конфигураций показывает именно
+  // отличие по разреженному FFN. Та же избыточность есть и у них:
+  // intermediate_size стоит в конфигурации Qwen3-MoE
+  // (configuration_qwen3_moe.py:103) и при decoder_sparse_step = 1 тоже не
+  // используется ни одним слоем.
+  config.ffn_hidden = 704;
+
+  config.moe_experts = 16;
+  config.moe_experts_per_token = 4;
+  // 4 * 176 = 704, ровно ширина FFN у tiny.
+  config.moe_hidden = 176;
+  config.moe_period = 1;
+
+  // Нормировка весов включена, и это НЕ то, что по умолчанию у Qwen3-MoE
+  // (norm_topk_prob там ложь, configuration_qwen3_moe.py:109). Довод свой:
+  // без неё веса четырёх выбранных из шестнадцати в сумме дают около четверти,
+  // то есть выход слоя систематически вчетверо меньше входа, и остаточному
+  // потоку достаётся почти ничего. У Qwen3.5-MoE деление стоит в коде всегда
+  // (modeling_qwen3_5_moe.py:988) — то есть выбор между двумя их же
+  // выпусками, а не выдумка.
+  config.moe_normalize_weights = true;
+
+  // Коэффициент балансировки — их, router_aux_loss_coef = 0.001
+  // (configuration_qwen3_moe.py:111). Своим замером он не подбирался: на
+  // игрушечной модели заметный эффект давал 0.05, но переносить это число на
+  // пресет не на чем — нужен прогон обучения, а не рассуждение.
+  config.moe_balance_coef = 0.001f;
+
+  config.validate();
+  return config;
 }
 
 ModelConfig ModelConfig::by_name(const std::string& name) {
@@ -420,6 +531,9 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
   }
   if (name == "qwen") {
     return qwen();
+  }
+  if (name == "moe") {
+    return moe();
   }
   LLM_CHECK_MSG(false, "неизвестный пресет '"
                            << name

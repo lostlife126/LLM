@@ -34,6 +34,34 @@ struct NamedParameter {
   autograd::Var* value;
 };
 
+// Что роутер разреженного слоя решил на этом прямом проходе.
+//
+// Нужно вспомогательным потерям балансировки — и только им. Обычный прямой
+// проход эти величины не собирает: держать в ленте по тензору
+// (токенов, экспертов) на каждый разреженный слой имеет смысл лишь тогда,
+// когда через него пойдёт градиент.
+//
+// Две величины, а не одна, потому что они разной природы. Вероятности —
+// узел графа: по ним градиент идёт к весу роутера, и именно через них штраф
+// действует. Числа назначений — постоянные: выбор лучших k дискретен, и
+// производной у него нет вовсе.
+struct RouterRecord {
+  autograd::Var probabilities;  // (токенов, экспертов)
+  Tensor assignments;  // (экспертов,) — сколько токенов досталось каждому
+};
+
+using RouterTrace = std::vector<RouterRecord>;
+
+// Штраф балансировки экспертов из Switch Transformer: E * sum_e f_e * P_e,
+// усреднённый по разреженным слоям. Разбор — в теле; коротко: f_e — доля
+// назначений, доставшихся эксперту e, P_e — средняя вероятность, которую ему
+// выдал роутер, и градиент идёт только через вторую.
+//
+// Снаружи она ради проверок: на собранном руками следе видно и значение при
+// равновесии, и значение при схлопывании, а через модель такой след не
+// подстроишь — роутер линеен, и логиты зависят от входа.
+autograd::Var router_balance(const RouterTrace& trace, int64_t experts);
+
 // Что делать при обходе параметров с копиями, подготовленными для инференса.
 //
 // Обход отдаёт наружу ИЗМЕНЯЕМЫЕ ссылки на веса, и получивший их волен вес
@@ -245,7 +273,12 @@ class Attention {
 class Mlp {
  public:
   Mlp() {}
-  Mlp(const ModelConfig& config, Rng* rng);
+  // hidden — ширина скрытого слоя; ноль означает «взять config.ffn_hidden».
+  // Явная ширина нужна разреженному FFN: эксперты там узкие, а общий эксперт
+  // шириной со свой собственный, и обе ширины — поля конфигурации, не
+  // совпадающие с ffn_hidden. То же сигнальное значение, что у полей
+  // конфигурации с нулём.
+  Mlp(const ModelConfig& config, Rng* rng, int64_t hidden = 0);
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr) const;
@@ -318,17 +351,63 @@ class LinearAttention {
   autograd::Var norm_weight_;  // вес вентильной нормировки
 };
 
+// Разреженный FFN: роутер, эксперты и, если он есть, общий эксперт.
+//
+// Устройство. Роутер — это одна матрица (d_model, экспертов) без свободного
+// члена. По её выходу берётся softmax по ВСЕМ экспертам, и только потом из
+// полученных вероятностей выбираются k наибольших. Порядок именно такой, и он
+// существен: softmax после выбора дал бы веса, в сумме равные единице всегда,
+// а здесь сумма меньше единицы и тем меньше, чем больше экспертов осталось за
+// бортом. Их softmax стоит до выбора (modeling_qwen3_moe.py:259-268), и
+// поведение воспроизводится их, а не то, которое кажется разумным.
+//
+// Выход слоя — сумма выходов выбранных экспертов, взвешенная их
+// вероятностями, плюс — при непустой ширине — выход общего эксперта,
+// умноженный на сигмоиду его вентиля.
+//
+// Как считается. Токены, попавшие к одному эксперту, собираются в подматрицу
+// (take_rows), эксперт считает только её, результат рассеивается обратно
+// (combine_rows). Работы выходит столько, сколько у k плотных FFN, а не у
+// всех экспертов, — в этом весь смысл устройства.
+//
+// Дообучения адаптерами здесь нет по той же причине, что и у линейного
+// внимания: LoraConfig описывает проекции плотного FFN, и натягивать их имена
+// на экспертов значило бы обещать то, чего не проверяли.
+class MoeMlp {
+ public:
+  MoeMlp() {}
+  MoeMlp(const ModelConfig& config, Rng* rng);
+
+  autograd::Var forward(const autograd::Var& input,
+                        ForwardStats* stats = nullptr,
+                        RouterTrace* trace = nullptr) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+
+  void freeze();
+  void pack_half();
+
+ private:
+  ModelConfig config_;
+  Linear router_;
+  std::vector<Mlp> experts_;
+  // Общий эксперт и его вентиль существуют только при непустой ширине.
+  Mlp shared_;
+  Linear shared_gate_;
+};
+
 class Block {
  public:
   Block() {}
-  // kind — чем слой смешивает позиции. Передаётся отдельно от конфигурации,
-  // потому что это свойство СЛОЯ, а не модели: в гибридном стеке слои разные,
-  // а конфигурация одна.
-  Block(const ModelConfig& config, LayerKind kind, Rng* rng);
+  // kind — чем слой смешивает позиции, sparse — разреженный ли у него FFN.
+  // Оба передаются отдельно от конфигурации, потому что это свойства СЛОЯ, а
+  // не модели: в разнородном стеке слои разные, а конфигурация одна.
+  Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng);
 
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        RouterTrace* trace = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -343,6 +422,10 @@ class Block {
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
                     KvCache* cache, int64_t layer, ForwardStats* stats) const;
 
+  // FFN слоя: плотный или разреженный.
+  autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
+                             RouterTrace* trace) const;
+
   ModelConfig config_;
   LayerKind kind_ = LayerKind::kAttention;
   Norm attention_norm_;
@@ -352,7 +435,11 @@ class Block {
   // указатель с владением, а памяти пустой слой не занимает.
   Attention attention_;
   LinearAttention linear_attention_;
+  // Как и у смешивания позиций: заведены оба, веса получает только тот, чей
+  // вид выбран для этого слоя.
   Mlp mlp_;
+  MoeMlp moe_mlp_;
+  bool sparse_ = false;
 };
 
 class Model {
@@ -365,8 +452,8 @@ class Model {
   // Возвращает логиты формы (batch, seq, vocab).
   autograd::Var forward(const std::vector<int32_t>& ids, int64_t batch,
                         int64_t seq, int64_t position_offset = 0,
-                        KvCache* cache = nullptr,
-                        ForwardStats* stats = nullptr) const;
+                        KvCache* cache = nullptr, ForwardStats* stats = nullptr,
+                        RouterTrace* trace = nullptr) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).

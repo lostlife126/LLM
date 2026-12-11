@@ -497,7 +497,8 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   // внимания, версия 9 — пять размерностей линейного внимания, версия 10 —
   // самостоятельная размерность головы, версия 11 — байт свободных членов у
   // проекций запроса, ключа и значения, версия 12 — скользящее окно внимания
-  // и число первых слоёв полного.
+  // и число первых слоёв полного, версия 13 — пять размерностей разреженного
+  // FFN, байт нормировки весов роутера и коэффициент балансировки.
   const std::size_t v2_fields = 4;
   const std::size_t v3_fields = 1 + 4;
   const std::size_t v4_fields = 4;
@@ -509,9 +510,10 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   const std::size_t v10_fields = 8;
   const std::size_t v11_fields = 1;
   const std::size_t v12_fields = 2 * 8;
+  const std::size_t v13_fields = 5 * 8 + 1 + 4;
   const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
                             v6_fields + v7_fields + v8_fields + v9_fields +
-                            v10_fields + v11_fields + v12_fields;
+                            v10_fields + v11_fields + v12_fields + v13_fields;
   LLM_CHECK_GT(bytes.size(), after_v1 + added);
   bytes[4] = 1;  // версия 1
   bytes[5] = 0;

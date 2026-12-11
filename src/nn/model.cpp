@@ -11,6 +11,7 @@
 #include "ops/loss.h"
 #include "ops/matmul.h"
 #include "ops/nn.h"
+#include "ops/top_k.h"
 
 namespace llm {
 namespace nn {
@@ -39,6 +40,55 @@ float residual_init_std(const ModelConfig& config) {
 }
 
 }  // namespace
+
+// Штраф балансировки из Switch Transformer: E * sum_e f_e * P_e.
+//
+//   f_e — доля назначений, попавших к эксперту e: сколько токенов он получил,
+//         делённое на число токенов. Сумма f_e по экспертам равна числу
+//         экспертов на токен, а не единице, — так в их реализации
+//         (modeling_qwen3_moe.py:555-560), где счётчик не делится на k.
+//   P_e — средняя по токенам вероятность, которую роутер выдал эксперту e.
+//         Сумма по экспертам равна единице.
+//
+// Градиент идёт только через P_e: назначения дискретны. При ровных
+// вероятностях величина равна k при любых назначениях — E * (1/E) * sum f_e, —
+// а перекос её повышает: вероятность растёт как раз у тех экспертов, которым и
+// так достаётся больше токенов. Строгой нижней границей k не является: на
+// обученной модели замер давал 1.9945 при k = 2.
+//
+// Отличие от их кода названо честно: они складывают счётчики и вероятности по
+// ВСЕМ слоям и делят на общее число строк, то есть штрафуют сводную
+// статистику стека (там же, :542-573). Здесь штраф считается послойно и
+// усредняется. Это строже: сводная статистика может оказаться ровной при
+// перекосе в каждом отдельном слое, и за таким перекосом их штраф не следит.
+// Величина при равновесии у обоих одна и та же — k, — поэтому коэффициент
+// переносится без пересчёта.
+Var router_balance(const RouterTrace& trace, int64_t experts) {
+  LLM_CHECK(!trace.empty());
+  Var total;
+  for (std::size_t layer = 0; layer < trace.size(); ++layer) {
+    const RouterRecord& record = trace[layer];
+    const int64_t tokens = record.probabilities.shape().dim(0);
+    LLM_CHECK_GT(tokens, static_cast<int64_t>(0));
+    LLM_CHECK_EQ(record.assignments.numel(), experts);
+
+    Tensor fractions = Tensor::uninitialized(Shape({experts}));
+    for (int64_t expert = 0; expert < experts; ++expert) {
+      fractions.data()[expert] =
+          record.assignments.data()[expert] / static_cast<float>(tokens);
+    }
+    const Var mean_probability =
+        autograd::mean(record.probabilities, std::vector<int>({0}), false);
+    const Var term = autograd::sum_all(
+        autograd::mul(mean_probability, Var::constant(std::move(fractions))));
+    total = layer == 0 ? term : autograd::add(total, term);
+  }
+  // Множитель E из определения и деление на число слоёв из усреднения.
+  return autograd::mul_scalar(
+      total, static_cast<float>(experts) / static_cast<float>(trace.size()));
+}
+
+namespace {}  // namespace
 
 Norm::Norm(const ModelConfig& config, Rng* rng)
     : kind_(config.norm),
@@ -480,13 +530,15 @@ void Attention::collect(const std::string& prefix,
   output_.collect(prefix + ".output", out, prepared);
 }
 
-Mlp::Mlp(const ModelConfig& config, Rng* rng) : kind_(config.ffn) {
+Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden)
+    : kind_(config.ffn) {
+  const int64_t width = hidden != 0 ? hidden : config.ffn_hidden;
+  LLM_CHECK_MSG(width > 0, "ширина FFN " << width << " пуста");
   if (kind_ == FfnKind::kSwiGlu) {
-    gate_ = Linear(config.d_model, config.ffn_hidden, config.init_std, rng);
+    gate_ = Linear(config.d_model, width, config.init_std, rng);
   }
-  up_ = Linear(config.d_model, config.ffn_hidden, config.init_std, rng);
-  down_ =
-      Linear(config.ffn_hidden, config.d_model, residual_init_std(config), rng);
+  up_ = Linear(config.d_model, width, config.init_std, rng);
+  down_ = Linear(width, config.d_model, residual_init_std(config), rng);
 }
 
 Var Mlp::forward(const Var& input, ForwardStats* stats) const {
@@ -755,11 +807,209 @@ void LinearAttention::pack_half() {
   output_.pack_half();
 }
 
-Block::Block(const ModelConfig& config, LayerKind kind, Rng* rng)
+MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng) : config_(config) {
+  LLM_CHECK_GT(config.moe_experts, static_cast<int64_t>(0));
+
+  // Роутер — одна матрица без свободного члена: у них это nn.Parameter, а не
+  // Linear (modeling_qwen3_moe.py:257), то есть свободного члена там нет.
+  //
+  // Инициализация РАЗНАЯ, и это сознательно. У них вес роутера заводится
+  // нулями (там же), то есть на первом шаге все вероятности равны буквально, и
+  // выбор лучших k достаётся первым k экспертам у КАЖДОГО токена. Для
+  // дообучения готовой модели это безразлично — вес всё равно придёт из файла,
+  // — а обучение с нуля такой старт замедляет: остальные эксперты не получают
+  // ни одного токена, пока балансировка не разведёт логиты. Обычный разброс
+  // init_std разводит их сразу, и ничего не ломает: при загрузке чужих весов
+  // инициализация всё равно затирается.
+  router_ = Linear(config.d_model, config.moe_experts, config.init_std, rng);
+
+  experts_.reserve(static_cast<std::size_t>(config.moe_experts));
+  for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
+    experts_.push_back(Mlp(config, rng, config.moe_hidden));
+  }
+
+  if (config.moe_shared_hidden != 0) {
+    shared_ = Mlp(config, rng, config.moe_shared_hidden);
+    // Вентиль общего эксперта — одно число на токен.
+    shared_gate_ = Linear(config.d_model, 1, config.init_std, rng);
+  }
+}
+
+Var MoeMlp::forward(const Var& input, ForwardStats* stats,
+                    RouterTrace* trace) const {
+  // Диагностика вентилей SwiGLU экспертам не передаётся намеренно: в ней по
+  // одному значению на слой, а здесь слоёв-экспертов много, и k значений от
+  // одного слоя смешались бы с значениями остальных.
+  (void)stats;
+
+  const Shape shape = input.shape();
+  const int64_t width = shape.dim(shape.rank() - 1);
+  LLM_CHECK_EQ(width, config_.d_model);
+  const int64_t tokens = input.value().numel() / width;
+  if (tokens == 0) {
+    // Следа тоже не остаётся: записать сюда тензор на нуле строк значило бы
+    // отдать потерям балансировки деление на нуль.
+
+    // Пустой вход: ни одного токена роутеру не досталось. Тождество здесь
+    // верно — результат той же формы и так пуст.
+    return input;
+  }
+
+  const int64_t experts = config_.moe_experts;
+  const int64_t chosen = config_.moe_experts_per_token;
+  const Var flat = autograd::reshape(input, Shape({tokens, width}));
+
+  // Softmax по ВСЕМ экспертам, и только потом выбор лучших. Порядок их
+  // (modeling_qwen3_moe.py:262-264): веса выбранных в сумме дают меньше
+  // единицы, и ровно это потом правит (или не правит) moe_normalize_weights.
+  //
+  // Честно про этот порядок: на САМ ВЫБОР он не влияет вовсе. Softmax строго
+  // монотонен, поэтому k наибольших вероятностей — это те же k наибольших
+  // логитов, и правило разрешения равенств у них тоже одно. Порядок меняет
+  // только ВЕСА, и выбор здесь сделан ради сходства с их кодом, а не ради
+  // другого результата.
+  const Var logits = router_.forward(flat);
+  const Var probabilities = autograd::softmax(logits);
+
+  std::vector<std::int32_t> choice;
+  ops::top_k_rows(probabilities.value(), chosen, &choice);
+
+  // Кому что досталось. Маска выбранного заводится ТОЛЬКО при нормировке, и
+  // это не экономия на спичках: ниже вес каждого эксперта достаётся выбором
+  // ячейки, то есть невыбранных вероятностей слой не касается вовсе — ни на
+  // прямом проходе, ни на обратном. Единственное место, где нужны именно
+  // нули на месте невыбранных, — это ЗНАМЕНАТЕЛЬ нормировки: сумма по всей
+  // строке обязана быть суммой выбранных, а не единицей.
+  std::vector<std::vector<std::int32_t>> expert_rows(
+      static_cast<std::size_t>(experts));
+  std::vector<std::vector<std::int32_t>> expert_cells(
+      static_cast<std::size_t>(experts));
+  Tensor mask;
+  if (config_.moe_normalize_weights) {
+    mask = Tensor::zeros(Shape({tokens, experts}));
+  }
+  for (int64_t token = 0; token < tokens; ++token) {
+    for (int64_t slot = 0; slot < chosen; ++slot) {
+      const int64_t expert =
+          choice[static_cast<std::size_t>(token * chosen + slot)];
+      if (mask.defined()) {
+        mask.data()[token * experts + expert] = 1.0f;
+      }
+      expert_rows[static_cast<std::size_t>(expert)].push_back(
+          static_cast<std::int32_t>(token));
+      // Номер ячейки веса в развёрнутом виде: так вес эксперта достаётся тем
+      // же выбором строк, без вырезания столбца.
+      expert_cells[static_cast<std::size_t>(expert)].push_back(
+          static_cast<std::int32_t>(token * experts + expert));
+    }
+  }
+
+  // Выбор дискретный, и градиента у него нет: маска — постоянная. Умножение на
+  // неё и есть обратный проход выбора, до невыбранных вероятностей градиент не
+  // доходит. У softmax, однако, он размазывается по всем логитам сразу,
+  // поэтому вес роутера получает градиент целиком, а не только выбранными
+  // столбцами.
+  Var weights = probabilities;
+  if (config_.moe_normalize_weights) {
+    weights = autograd::mul(probabilities, Var::constant(std::move(mask)));
+    weights = autograd::div(
+        weights, autograd::sum(weights, std::vector<int>({1}), true));
+  }
+  const Var flat_weights =
+      autograd::reshape(weights, Shape({tokens * experts, 1}));
+
+  // Каждый эксперт считает только свои токены. Эксперты обходятся по
+  // возрастанию номера, и в этом же порядке их выходы складываются — порядок
+  // задан, иначе результат зависел бы от того, как роутер разложил токены.
+  std::vector<Var> parts;
+  std::vector<std::vector<std::int32_t>> parts_rows;
+  for (int64_t expert = 0; expert < experts; ++expert) {
+    const std::vector<std::int32_t>& rows =
+        expert_rows[static_cast<std::size_t>(expert)];
+    if (rows.empty()) {
+      continue;
+    }
+    const Var mine = autograd::take_rows(flat, rows);
+    const Var computed =
+        experts_[static_cast<std::size_t>(expert)].forward(mine, nullptr);
+    const Var weight = autograd::take_rows(
+        flat_weights, expert_cells[static_cast<std::size_t>(expert)]);
+    parts.push_back(autograd::mul(computed, weight));
+    parts_rows.push_back(rows);
+  }
+  Var combined = autograd::combine_rows(parts, parts_rows, tokens);
+
+  if (trace != nullptr) {
+    // Числа назначений считаются здесь, а не из маски: маска заводится только
+    // при нормировке, а след нужен независимо от неё.
+    RouterRecord record;
+    record.probabilities = probabilities;
+    record.assignments = Tensor::zeros(Shape({experts}));
+    for (int64_t expert = 0; expert < experts; ++expert) {
+      record.assignments.data()[expert] = static_cast<float>(
+          expert_rows[static_cast<std::size_t>(expert)].size());
+    }
+    trace->push_back(record);
+  }
+
+  if (config_.moe_shared_hidden != 0) {
+    // Общий эксперт считает КАЖДЫЙ токен, и его выход умножается на сигмоиду
+    // отдельного вентиля — по одному числу на токен
+    // (modeling_qwen3_5_moe.py:1008).
+    const Var gate = autograd::sigmoid(shared_gate_.forward(flat));
+    const Var shared = autograd::mul(gate, shared_.forward(flat, nullptr));
+    combined = autograd::add(combined, shared);
+  }
+
+  return autograd::reshape(combined, shape);
+}
+
+void MoeMlp::freeze() {
+  router_.freeze();
+  for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
+    experts_[expert].freeze();
+  }
+  if (config_.moe_shared_hidden != 0) {
+    shared_.freeze();
+    shared_gate_.freeze();
+  }
+}
+
+void MoeMlp::pack_half() {
+  router_.pack_half();
+  for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
+    experts_[expert].pack_half();
+  }
+  if (config_.moe_shared_hidden != 0) {
+    shared_.pack_half();
+    shared_gate_.pack_half();
+  }
+}
+
+void MoeMlp::collect(const std::string& prefix,
+                     std::vector<NamedParameter>* out, Prepared prepared) {
+  router_.collect(prefix + ".router", out, prepared);
+  for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
+    std::ostringstream name;
+    name << prefix << ".expert" << expert;
+    experts_[expert].collect(name.str(), out, prepared);
+  }
+  if (config_.moe_shared_hidden != 0) {
+    // Внимание к именам: ".shared.gate" — это вентиль SwiGLU ВНУТРИ общего
+    // эксперта, а ".shared_gate" — сигмоидный вентиль, решающий, сколько его
+    // выхода пропустить. Разница в одной точке, а величины совершенно разные:
+    // первая формы (d_model, ширина эксперта), вторая — (d_model, 1).
+    shared_.collect(prefix + ".shared", out, prepared);
+    shared_gate_.collect(prefix + ".shared_gate", out, prepared);
+  }
+}
+
+Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng)
     : config_(config),
       kind_(kind),
       attention_norm_(config, rng),
-      mlp_norm_(config, rng) {
+      mlp_norm_(config, rng),
+      sparse_(sparse) {
   // Генератор тратится только на тот вид смешивания, который выбран. Это не
   // экономия: веса рисуются подряд, и если бы заводились оба, поток
   // случайных чисел зависел бы от существования неиспользуемого слоя — то
@@ -770,7 +1020,21 @@ Block::Block(const ModelConfig& config, LayerKind kind, Rng* rng)
   } else {
     attention_ = Attention(config, rng);
   }
-  mlp_ = Mlp(config, rng);
+  // Та же причина, что и у смешивания позиций: веса рисуются подряд, и если
+  // заводить оба вида FFN, поток случайных чисел зависел бы от существования
+  // неиспользуемого слоя.
+  if (sparse_) {
+    moe_mlp_ = MoeMlp(config, rng);
+  } else {
+    mlp_ = Mlp(config, rng);
+  }
+}
+
+// Прямой проход FFN слоя — плотного или разреженного.
+Var Block::feed_forward(const Var& input, ForwardStats* stats,
+                        RouterTrace* trace) const {
+  return sparse_ ? moe_mlp_.forward(input, stats, trace)
+                 : mlp_.forward(input, stats);
 }
 
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
@@ -798,7 +1062,8 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
-                   int64_t layer, ForwardStats* stats) const {
+                   int64_t layer, ForwardStats* stats,
+                   RouterTrace* trace) const {
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
@@ -808,7 +1073,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
-        dropout(mlp_.forward(after_attention, stats), config_.dropout);
+        dropout(feed_forward(after_attention, stats, trace), config_.dropout);
     output = mlp_norm_.forward(autograd::add(after_attention, transformed));
   } else {
     // Пре-нормировка: путь остатка от выхода к входу — чистое сложение.
@@ -820,7 +1085,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                                  config_.dropout);
     const Var after_attention = autograd::add(input, attended);
     const Var transformed =
-        dropout(mlp_.forward(mlp_norm_.forward(after_attention), stats),
+        dropout(feed_forward(mlp_norm_.forward(after_attention), stats, trace),
                 config_.dropout);
     output = autograd::add(after_attention, transformed);
   }
@@ -835,12 +1100,14 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
 }
 
 void Block::enable_lora(const LoraConfig& config, Rng* rng) {
-  // Адаптеры описаны для проекций обычного внимания; у линейного слоя другие
-  // проекции, и натягивать на них те же имена значило бы обещать то, чего не
-  // проверяли.
+  // Адаптеры описаны для проекций обычного внимания и плотного FFN; у
+  // линейного слоя и у экспертов другие проекции, и натягивать на них те же
+  // имена значило бы обещать то, чего не проверяли.
   LLM_CHECK_MSG(kind_ == LayerKind::kAttention,
                 "дообучение адаптерами для слоёв линейного внимания не "
                 "описано");
+  LLM_CHECK_MSG(!sparse_,
+                "дообучение адаптерами для разреженного FFN не описано");
   attention_.enable_lora(config, rng);
   mlp_.enable_lora(config, rng);
 }
@@ -858,7 +1125,11 @@ void Block::freeze() {
   } else {
     attention_.freeze();
   }
-  mlp_.freeze();
+  if (sparse_) {
+    moe_mlp_.freeze();
+  } else {
+    mlp_.freeze();
+  }
 }
 
 void Block::pack_half() {
@@ -867,7 +1138,11 @@ void Block::pack_half() {
   } else {
     attention_.pack_half();
   }
-  mlp_.pack_half();
+  if (sparse_) {
+    moe_mlp_.pack_half();
+  } else {
+    mlp_.pack_half();
+  }
 }
 
 void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
@@ -879,7 +1154,11 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
     attention_.collect(prefix + ".attention", out, prepared);
   }
   mlp_norm_.collect(prefix + ".mlp_norm", out);
-  mlp_.collect(prefix + ".mlp", out, prepared);
+  if (sparse_) {
+    moe_mlp_.collect(prefix + ".moe", out, prepared);
+  } else {
+    mlp_.collect(prefix + ".mlp", out, prepared);
+  }
 }
 
 Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
@@ -899,7 +1178,8 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
   }
 
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-    blocks_.push_back(Block(config, config.layer_kind(layer), &rng));
+    blocks_.push_back(Block(config, config.layer_kind(layer),
+                            config.layer_is_sparse(layer), &rng));
   }
 
   final_norm_ = Norm(config, &rng);
@@ -910,8 +1190,8 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
 }
 
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
-                   int64_t position_offset, KvCache* cache,
-                   ForwardStats* stats) const {
+                   int64_t position_offset, KvCache* cache, ForwardStats* stats,
+                   RouterTrace* trace) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -943,7 +1223,7 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
-                                    static_cast<int64_t>(layer), stats);
+                                    static_cast<int64_t>(layer), stats, trace);
   }
   // Длина кэша сдвигается один раз, после всех слоёв: они дописывают один и
   // тот же блок позиций, и сдвиг внутри цикла сбил бы отсчёт для следующего
@@ -992,7 +1272,15 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   LLM_CHECK_MSG(seq >= 2,
                 "для предсказания следующего токена нужно хотя бы два");
 
-  const Var logits = forward(ids, batch, seq, 0, nullptr, stats);
+  // След роутеров нужен штрафу балансировки, а при диагностике — ещё и
+  // отчёту: по его величине видно, пользуется ли модель всеми экспертами.
+  // Вне этих двух случаев он не собирается: это тензор (токенов, экспертов) на
+  // каждый разреженный слой, и держать его в ленте даром незачем.
+  RouterTrace trace;
+  const bool want_trace = config_.moe_experts != 0 &&
+                          (config_.moe_balance_coef > 0.0f || stats != nullptr);
+  const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
+                             want_trace ? &trace : nullptr);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
   const Var flat = autograd::reshape(
@@ -1038,14 +1326,26 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   if (stats != nullptr) {
     stats->cross_entropy = *cross_entropy.value().data();
   }
-  if (config_.z_loss_coef <= 0.0f) {
-    return cross_entropy;
+
+  Var total = cross_entropy;
+  if (config_.z_loss_coef > 0.0f) {
+    // Оптимизируется сумма, а отчитываемся по чистой перекрёстной энтропии:
+    // сравнивать прогоны надо по одной и той же величине.
+    total = autograd::add(total, autograd::mul_scalar(autograd::z_loss(flat),
+                                                      config_.z_loss_coef));
   }
-  // Оптимизируется сумма, а отчитываемся по чистой перекрёстной энтропии:
-  // сравнивать прогоны надо по одной и той же величине.
-  return autograd::add(
-      cross_entropy,
-      autograd::mul_scalar(autograd::z_loss(flat), config_.z_loss_coef));
+
+  if (!trace.empty()) {
+    const Var balance = router_balance(trace, config_.moe_experts);
+    if (stats != nullptr) {
+      stats->moe_balance = *balance.value().data();
+    }
+    if (config_.moe_balance_coef > 0.0f) {
+      total = autograd::add(
+          total, autograd::mul_scalar(balance, config_.moe_balance_coef));
+    }
+  }
+  return total;
 }
 
 void Model::prepare_inference() {

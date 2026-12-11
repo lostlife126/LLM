@@ -98,6 +98,7 @@ add_library(llm_core
   src/ops/micro_kernel.cpp
   src/ops/matmul.cpp
   src/ops/reduce.cpp
+  src/ops/top_k.cpp
   src/nn/config.cpp
   src/nn/dropout.cpp
   src/nn/kv_cache.cpp
@@ -209,6 +210,7 @@ add_executable(llm_tests
   tests/test_matmul.cpp
   tests/test_measure.cpp
   tests/test_model.cpp
+  tests/test_moe.cpp
   tests/test_nn.cpp
   tests/test_random.cpp
   tests/test_shape.cpp
@@ -260,6 +262,7 @@ set(LLM_TEST_SUITES
   Matmul
   Measure
   Model
+  Moe
   Nn
   Pretokenize
   Quantize

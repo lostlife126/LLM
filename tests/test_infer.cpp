@@ -511,6 +511,34 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
     c.validate();
     variants.push_back(Variant{"скользящее окно", c});
   }
+  {
+    // Разреженный FFN на кэше проверять стоит по своей причине: при генерации
+    // роутер получает РОВНО ОДИН токен, а при пересчёте — всю
+    // последовательность сразу. Выбор экспертов обязан выйти тот же, и это
+    // верно лишь потому, что он делается по строке независимо от остальных.
+    // Нормировка весов включена: с ней на пути появляется ещё и сумма по
+    // строке, то есть редукция, которой на одном токене легко разойтись с
+    // редукцией на многих.
+    ModelConfig c = test_config();
+    c.moe_experts = 6;
+    c.moe_experts_per_token = 2;
+    c.moe_hidden = 8;
+    c.moe_period = 1;
+    c.moe_normalize_weights = true;
+    c.validate();
+    variants.push_back(Variant{"разреженный FFN", c});
+  }
+  {
+    // И разнородный стек: период два оставляет и плотные слои, и разреженные.
+    ModelConfig c = test_config();
+    c.moe_experts = 6;
+    c.moe_experts_per_token = 2;
+    c.moe_hidden = 8;
+    c.moe_period = 2;
+    c.moe_shared_hidden = 6;
+    c.validate();
+    variants.push_back(Variant{"разреженный FFN через слой", c});
+  }
 
   // Сколько значений реально сверено. Без этого счётчика проверка пуста при
   // нулевом числе шагов: размеры сойдутся (оба нуля), внутренний цикл не
