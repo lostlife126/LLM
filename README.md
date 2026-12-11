@@ -286,6 +286,24 @@ ctest --test-dir build-debug --output-on-failure
 Отдельный запуск набора: `./build/llm_tests Storage`.
 Замер производительности: `./build/bench_gemm`.
 
+Сборка под aarch64 — та, что идёт на Raspberry Pi, — проверяется кросс-сборкой
+и эмуляцией. Нужны два пакета, и без них эта проверка попросту не делается:
+
+```sh
+apt-get install -y --no-install-recommends g++-aarch64-linux-gnu qemu-user-static
+
+cmake -S . -B build-arm -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64.cmake
+cmake --build build-arm -j
+qemu-aarch64-static -L /usr/aarch64-linux-gnu ./build-arm/llm_tests
+qemu-aarch64-static -L /usr/aarch64-linux-gnu ./build-arm/fingerprint
+```
+
+Эмуляция проверяет правильность, но не скорость: время под ней не значит
+ничего, и замеры снимаются на самой машине. Зато она проверяет главное —
+что отпечаток ядер совпадает с x86, то есть обещание «результат не зависит от
+машины» держится не на рассуждении.
+
 ## Данные и словарь
 
 Корпус в репозиторий не входит. Скачать и обучить словарь:
