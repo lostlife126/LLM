@@ -196,6 +196,99 @@ Layout check_window(const nn::ModelConfig& shape, Layout layout,
   return layout;
 }
 
+// Разреженный FFN: что из его развилок чужое описание ВЫРАЖАЕТ.
+//
+// Здесь не косметика, а три жёстких соответствия, и каждое следует из их
+// кода, а не из вкуса:
+//
+//   * общий эксперт у Qwen2-MoE и Qwen3.5-MoE есть ВСЕГДА — блок заводит его
+//     без условий (modeling_qwen2_moe.py:337, modeling_qwen3_5_moe.py:1000),
+//     и ширина его в их описании поле с ненулевым значением по умолчанию;
+//   * у Qwen3-MoE его нет вовсе: в блоке только роутер и эксперты
+//     (modeling_qwen3_moe.py:271-275);
+//   * у Qwen3.5-MoE разреженный слой каждый и деление весов роутера на их
+//     сумму безусловно (там же, :1046 и :988), а полей decoder_sparse_step и
+//     norm_topk_prob их класс не объявляет.
+//
+// Записать нашу модель, нарушающую любое из них, означало бы файл, который
+// при чтении даёт ДРУГУЮ модель. Форма при этом сойдётся не всегда, а вот
+// нормировка весов роутера — величина, от которой формы не зависят вовсе.
+void check_moe(const nn::ModelConfig& shape, Layout layout, const char* what) {
+  if (shape.moe_experts == 0) {
+    return;
+  }
+  LLM_CHECK_MSG(layout != Layout::kLlama,
+                what << ": разреженного FFN у Llama не бывает, и записать его "
+                        "в её описание нечем");
+  const bool shared = shape.moe_shared_hidden != 0;
+  if (layout == Layout::kQwen3) {
+    LLM_CHECK_MSG(!shared,
+                  what << ": у Qwen3-MoE общего эксперта нет вовсе, а у этой "
+                          "модели он шириной "
+                       << shape.moe_shared_hidden
+                       << ". Набор прочих развилок указывает именно на "
+                          "Qwen3-MoE (одна нормировка запросов с ключами), и "
+                          "записать общего эксперта в её описание нечем");
+  } else {
+    LLM_CHECK_MSG(shared,
+                  what << ": у этого семейства общий эксперт есть всегда, а у "
+                          "модели его нет. Прочитав такой файл обратно, мы "
+                          "получили бы модель с общим экспертом — то есть не "
+                          "ту, которую записывали");
+  }
+  if (layout == Layout::kQwen2) {
+    // Скользящее окно у Qwen2-MoE устроено иначе, чем у Qwen2: скользящими
+    // объявляются слои с ЧЁТНЫМ номером и только до max_window_layers
+    // (configuration_qwen2_moe.py:86-93). Нашей схемой «окно у слоёв начиная
+    // с такого-то» это не выражается, и чтение такой файл отвергает — значит
+    // и записывать его нельзя.
+    LLM_CHECK_MSG(
+        shape.sliding_window == 0,
+        what << ": у Qwen2-MoE скользящими объявляются слои через "
+                "один, а наша схема — «начиная с такого-то». Записать "
+                "окно в описание этого семейства нечем");
+  }
+  if (layout == Layout::kQwen3) {
+    // А у Qwen3-MoE окно включается на все слои сразу, и поля
+    // max_window_layers их класс не объявляет (modeling_qwen3_moe.py:473).
+    LLM_CHECK_MSG(shape.sliding_window == 0 || shape.full_attention_layers == 0,
+                  what << ": у Qwen3-MoE окно включается на ВСЕ слои сразу, а "
+                          "у этой модели первых слоёв полного внимания "
+                       << shape.full_attention_layers
+                       << ". Записать такую схему в описание этого семейства "
+                          "нечем");
+  }
+  if (layout == Layout::kQwen35) {
+    LLM_CHECK_MSG(shape.moe_period == 1,
+                  what << ": у Qwen3.5-MoE разреженный слой каждый, а у этой "
+                          "модели период "
+                       << shape.moe_period
+                       << ". Поля decoder_sparse_step их описание не знает");
+    LLM_CHECK_MSG(shape.moe_normalize_weights,
+                  what << ": у Qwen3.5-MoE веса роутера делятся на свою сумму "
+                          "всегда, а у этой модели нормировки нет. Поля "
+                          "norm_topk_prob их описание не знает, то есть "
+                          "выключить её в файле нечем");
+    LLM_CHECK_MSG(shape.ffn_hidden == shape.moe_hidden,
+                  what << ": у Qwen3.5-MoE нет поля intermediate_size — "
+                          "плотных слоёв там не бывает. Чтение берёт ширину "
+                          "плотного FFN равной ширине эксперта, поэтому "
+                          "записать модель, у которой они разные ("
+                       << shape.ffn_hidden << " и " << shape.moe_hidden
+                       << "), значило бы прочитать обратно другую");
+  }
+}
+
+// Окно и разреженный FFN — независимые решения, и проверяются они по
+// отдельности. Собрано в одну обёртку затем, чтобы ни один выход из
+// check_layout не оказался без одной из двух проверок.
+Layout check_rest(const nn::ModelConfig& shape, Layout layout,
+                  const char* what) {
+  check_window(shape, layout, what);
+  check_moe(shape, layout, what);
+  return layout;
+}
+
 Layout check_layout(const nn::ModelConfig& shape, const char* what) {
   LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
                     shape.position == nn::PositionKind::kRope &&
@@ -216,25 +309,25 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                           "ключами, ни нулевого центра веса, ни вентиля на "
                           "выходе внимания, ни линейных слоёв. Такого "
                           "сочетания чужая раскладка не выражает");
-    return check_window(shape, Layout::kQwen2, what);
+    return check_rest(shape, Layout::kQwen2, what);
   }
 
   // Llama: ни одного из признаков и никаких линейных слоёв.
   if (!shape.qk_norm && !shape.zero_centered_norm &&
       !shape.attention_output_gate && !linear) {
-    return check_window(shape, Layout::kLlama, what);
+    return check_rest(shape, Layout::kLlama, what);
   }
   // Qwen3: только нормировка запросов с ключами. Нормировка там обычная, с
   // весом от единицы, и линейных слоёв не бывает.
   if (shape.qk_norm && !shape.zero_centered_norm &&
       !shape.attention_output_gate && !linear) {
-    return check_window(shape, Layout::kQwen3, what);
+    return check_rest(shape, Layout::kQwen3, what);
   }
   // Qwen3.5: все три признака. Линейные слои при этом могут быть, а могут и
   // не быть — схема слоёв записывается отдельно, списком.
   if (shape.qk_norm && shape.zero_centered_norm &&
       shape.attention_output_gate) {
-    return check_window(shape, Layout::kQwen35, what);
+    return check_rest(shape, Layout::kQwen35, what);
   }
 
   LLM_CHECK_MSG(
@@ -346,6 +439,28 @@ const LinearNames kLinearPlain[] = {
     {"norm.weight", "norm"},
 };
 
+// Три матрицы FFN. Имена одни и те же у плотного слоя, у эксперта и у общего
+// эксперта — различаются только приставки, — поэтому выписаны однажды.
+const LinearNames kFfnMatrices[] = {
+    {"gate_proj.weight", "gate.weight"},
+    {"up_proj.weight", "up.weight"},
+    {"down_proj.weight", "down.weight"},
+};
+
+// Приставка эксперта с номером expert у них.
+std::string expert_prefix(int64_t expert) {
+  std::ostringstream out;
+  out << "experts." << expert << ".";
+  return out.str();
+}
+
+// И у нас.
+std::string our_expert_prefix(int64_t expert) {
+  std::ostringstream out;
+  out << "expert" << expert << ".";
+  return out.str();
+}
+
 }  // namespace
 
 HfImportReport import_hf_weights(const SafeTensors& file,
@@ -372,7 +487,13 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.rope_rotary_dim == config.model.rope_rotary_dim &&
           shape.attention_qkv_bias == config.model.attention_qkv_bias &&
           shape.sliding_window == config.model.sliding_window &&
-          shape.full_attention_layers == config.model.full_attention_layers,
+          shape.full_attention_layers == config.model.full_attention_layers &&
+          shape.moe_experts == config.model.moe_experts &&
+          shape.moe_experts_per_token == config.model.moe_experts_per_token &&
+          shape.moe_hidden == config.model.moe_hidden &&
+          shape.moe_shared_hidden == config.model.moe_shared_hidden &&
+          shape.moe_period == config.model.moe_period &&
+          shape.moe_normalize_weights == config.model.moe_normalize_weights,
       "модель собрана с другими развилками, чем описано в "
       "config.json");
   if (shape.full_attention_period != 0) {
@@ -498,10 +619,44 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     plain(source + "post_attention_layernorm.weight",
           target + "mlp_norm.weight");
 
-    // FFN одинаков у слоя любого вида.
-    transposed(source + "mlp.gate_proj.weight", target + "mlp.gate.weight");
-    transposed(source + "mlp.up_proj.weight", target + "mlp.up.weight");
-    transposed(source + "mlp.down_proj.weight", target + "mlp.down.weight");
+    // FFN не зависит от вида смешивания позиций, но зависит от того,
+    // разреженный он у этого слоя или плотный. В разнородном стеке бывают оба,
+    // и имена у них разные: плотный лежит прямо в mlp, а у разреженного под
+    // mlp оказываются роутер, эксперты и общий эксперт.
+    const std::string mlp_from = source + "mlp.";
+    if (shape.layer_is_sparse(layer)) {
+      const std::string mlp_to = target + "moe.";
+      // Роутер у них зовётся gate, и это ловушка: gate_proj внутри эксперта —
+      // совсем другая матрица, вентиль SwiGLU. Здесь именно роутер, матрица
+      // (экспертов, d_model).
+      transposed(mlp_from + "gate.weight", mlp_to + "router.weight");
+      for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
+        const std::string from = mlp_from + expert_prefix(expert);
+        const std::string to = mlp_to + our_expert_prefix(expert);
+        for (std::size_t i = 0;
+             i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+          transposed(from + kFfnMatrices[i].theirs, to + kFfnMatrices[i].ours);
+        }
+      }
+      if (shape.moe_shared_hidden != 0) {
+        for (std::size_t i = 0;
+             i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+          transposed(mlp_from + "shared_expert." + kFfnMatrices[i].theirs,
+                     mlp_to + "shared." + kFfnMatrices[i].ours);
+        }
+        // Сигмоидный вентиль общего эксперта: одно число на токен, матрица
+        // (1, d_model) у них. Имя отличается от общего эксперта одной точкой,
+        // и перепутать их легко — у нас разбор этого стоит у MoeMlp::collect.
+        transposed(mlp_from + "shared_expert_gate.weight",
+                   mlp_to + "shared_gate.weight");
+      }
+    } else {
+      for (std::size_t i = 0;
+           i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+        transposed(mlp_from + kFfnMatrices[i].theirs,
+                   target + "mlp." + kFfnMatrices[i].ours);
+      }
+    }
   }
 
   plain("model.norm.weight", "final_norm.weight");
@@ -636,11 +791,35 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
 
     plain(source + "mlp_norm.weight",
           destination + "post_attention_layernorm.weight");
-    transposed(source + "mlp.gate.weight",
-               destination + "mlp.gate_proj.weight");
-    transposed(source + "mlp.up.weight", destination + "mlp.up_proj.weight");
-    transposed(source + "mlp.down.weight",
-               destination + "mlp.down_proj.weight");
+
+    const std::string mlp_to = destination + "mlp.";
+    if (shape.layer_is_sparse(layer)) {
+      const std::string mlp_from = source + "moe.";
+      transposed(mlp_from + "router.weight", mlp_to + "gate.weight");
+      for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
+        const std::string from = mlp_from + our_expert_prefix(expert);
+        const std::string to = mlp_to + expert_prefix(expert);
+        for (std::size_t i = 0;
+             i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+          transposed(from + kFfnMatrices[i].ours, to + kFfnMatrices[i].theirs);
+        }
+      }
+      if (shape.moe_shared_hidden != 0) {
+        for (std::size_t i = 0;
+             i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+          transposed(mlp_from + "shared." + kFfnMatrices[i].ours,
+                     mlp_to + "shared_expert." + kFfnMatrices[i].theirs);
+        }
+        transposed(mlp_from + "shared_gate.weight",
+                   mlp_to + "shared_expert_gate.weight");
+      }
+    } else {
+      for (std::size_t i = 0;
+           i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+        transposed(source + "mlp." + kFfnMatrices[i].ours,
+                   mlp_to + kFfnMatrices[i].theirs);
+      }
+    }
   }
 
   plain("final_norm.weight", "model.norm.weight");
@@ -691,21 +870,35 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // не объявляют. Поэтому где можно — одно условие на оба семейства.
   const bool qwen = layout != Layout::kLlama;
   const bool hybrid = layout == Layout::kQwen35;
-  // Поля окна объявлены у Qwen2 и Qwen3; у Qwen3.5 их нет, и его конфигурация
-  // с окном до сюда не доходит — её отвергает check_layout.
-  const bool windowed = layout == Layout::kQwen2 || layout == Layout::kQwen3;
+  const bool moe = config.moe_experts != 0;
+  // Поля окна объявлены у Qwen2, Qwen3 и Qwen3-MoE; у Qwen3.5 их нет, и его
+  // конфигурация с окном до сюда не доходит — её отвергает check_layout. У
+  // Qwen2-MoE поля есть, но схема другая, через слой, и такая конфигурация до
+  // сюда тоже не доходит.
+  const bool windowed =
+      (layout == Layout::kQwen2 && !moe) || layout == Layout::kQwen3;
+  // А вот max_window_layers есть только у плотных выпусков: у Qwen3-MoE окно
+  // включается на все слои сразу, и поля этого их класс не объявляет
+  // (configuration_qwen3_moe.py:53-80). Число первых полных слоёв там обязано
+  // быть нулевым, за этим следит check_moe.
+  const bool window_layers_field = windowed && !moe;
+  // Список видов слоёв объявлен у Qwen2, Qwen3, Qwen3.5 и Qwen2-MoE, а вот
+  // Qwen3MoeConfig его не объявляет (configuration_qwen3_moe.py:53-80): схема
+  // слоёв там одна на всю модель. Поля, которого в их описании нет, здесь не
+  // появляется — по тому же доводу, что и с mlp_bias.
+  const bool layer_list = qwen && !(layout == Layout::kQwen3 && moe);
 
   const char* architecture = "LlamaForCausalLM";
   const char* type_name = "llama";
   if (layout == Layout::kQwen2) {
-    architecture = "Qwen2ForCausalLM";
-    type_name = "qwen2";
+    architecture = moe ? "Qwen2MoeForCausalLM" : "Qwen2ForCausalLM";
+    type_name = moe ? "qwen2_moe" : "qwen2";
   } else if (layout == Layout::kQwen3) {
-    architecture = "Qwen3ForCausalLM";
-    type_name = "qwen3";
+    architecture = moe ? "Qwen3MoeForCausalLM" : "Qwen3ForCausalLM";
+    type_name = moe ? "qwen3_moe" : "qwen3";
   } else if (layout == Layout::kQwen35) {
-    architecture = "Qwen3_5ForCausalLM";
-    type_name = "qwen3_5_text";
+    architecture = moe ? "Qwen3_5MoeForCausalLM" : "Qwen3_5ForCausalLM";
+    type_name = moe ? "qwen3_5_moe_text" : "qwen3_5_text";
   }
 
   std::ostringstream out;
@@ -718,6 +911,11 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     // нет в их описании, здесь не появляется.
     out << "  \"attention_bias\": false,\n";
   }
+  if (moe && !hybrid) {
+    // Шага и нормировки весов роутера нет только у Qwen3.5-MoE: там
+    // разреженный слой каждый, а деление безусловно.
+    out << "  \"decoder_sparse_step\": " << config.moe_period << ",\n";
+  }
   if (qwen || config.attention_head_dim != 0) {
     // Их классы Qwen объявляют head_dim отдельным полем — для них он
     // записывается всегда, чтобы файл выглядел как настоящий. А если
@@ -728,8 +926,12 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   }
   out << "  \"hidden_act\": \"silu\",\n";
   out << "  \"hidden_size\": " << config.d_model << ",\n";
-  out << "  \"intermediate_size\": " << config.ffn_hidden << ",\n";
-  if (qwen) {
+  if (!(hybrid && moe)) {
+    // У Qwen3.5-MoE этого поля нет вовсе: плотных слоёв там не бывает.
+    // Равенство ширин проверяет check_moe, поэтому ничего не теряется.
+    out << "  \"intermediate_size\": " << config.ffn_hidden << ",\n";
+  }
+  if (layer_list) {
     // Схема слоёв записывается списком по слоям: период — наша запись, и
     // снаружи её никто не понимает. Правило то же, что у них: полным
     // оказывается ПОСЛЕДНИЙ слой каждой группы. У Qwen3 список выходит целиком
@@ -757,10 +959,13 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     out << "  \"linear_value_head_dim\": " << config.linear_v_head_dim()
         << ",\n";
   }
-  if (windowed && config.sliding_window != 0) {
+  if (window_layers_field && config.sliding_window != 0) {
     out << "  \"max_window_layers\": " << config.full_attention_layers << ",\n";
   }
   out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
+  if (moe) {
+    out << "  \"moe_intermediate_size\": " << config.moe_hidden << ",\n";
+  }
   if (!qwen) {
     // mlp_bias не объявляют ни Qwen3_5TextConfig
     // (configuration_qwen3_5.py:81-104), ни Qwen3Config
@@ -771,9 +976,25 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     out << "  \"mlp_bias\": false,\n";
   }
   out << "  \"model_type\": \"" << type_name << "\",\n";
+  if (moe && !hybrid) {
+    out << "  \"norm_topk_prob\": "
+        << (config.moe_normalize_weights ? "true" : "false") << ",\n";
+  }
   out << "  \"num_attention_heads\": " << config.n_heads << ",\n";
+  if (moe) {
+    out << "  \"num_experts\": " << config.moe_experts << ",\n";
+    out << "  \"num_experts_per_tok\": " << config.moe_experts_per_token
+        << ",\n";
+  }
   out << "  \"num_hidden_layers\": " << config.n_layers << ",\n";
   out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";
+  if (moe) {
+    // Признак и коэффициент пишутся парой: у них коэффициент действует только
+    // при включённом признаке, и нулю коэффициента соответствует выключенный
+    // признак. Так величина возвращается чтением той же самой.
+    out << "  \"output_router_logits\": "
+        << (config.moe_balance_coef > 0.0f ? "true" : "false") << ",\n";
+  }
   if (config.rope_rotary_dim != 0) {
     // Доля, а не число координат: так это записано у них. Обратно она
     // умножается на размерность головы, и exact_float следит за тем, чтобы
@@ -782,13 +1003,29 @@ std::string hf_config_json(const nn::ModelConfig& config) {
                          static_cast<float>(config.head_dim());
     out << "  \"partial_rotary_factor\": " << exact_float(factor) << ",\n";
   }
+  if (layout == Layout::kQwen2 && moe) {
+    // У Qwen2-MoE свободные члены у проекций включаются ПОЛЕМ, а не зашиты в
+    // код, как у Qwen2 (configuration_qwen2_moe.py:101). Пишется оно всегда:
+    // их значение по умолчанию — истина, и модель без свободных членов без
+    // этого поля прочиталась бы обратно с ними.
+    out << "  \"qkv_bias\": " << (config.attention_qkv_bias ? "true" : "false")
+        << ",\n";
+  }
   out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
   out << "  \"rope_theta\": " << exact_float(config.rope_theta) << ",\n";
+  if (moe) {
+    out << "  \"router_aux_loss_coef\": "
+        << exact_float(config.moe_balance_coef) << ",\n";
+  }
   if (windowed && config.sliding_window != 0) {
     // Пишутся оба поля, и флаг обязателен: по их разбору число без флага
     // ничего не значит (configuration_qwen3.py:86), а наше чтение такую пару
     // отвергает, чтобы не гадать за автора.
     out << "  \"sliding_window\": " << config.sliding_window << ",\n";
+  }
+  if (moe && config.moe_shared_hidden != 0) {
+    out << "  \"shared_expert_intermediate_size\": " << config.moe_shared_hidden
+        << ",\n";
   }
   out << "  \"tie_word_embeddings\": "
       << (config.tie_embeddings ? "true" : "false") << ",\n";

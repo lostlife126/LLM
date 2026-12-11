@@ -1060,3 +1060,47 @@ LLM_TEST(Moe, PresetDoesTheSameWorkPerTokenAsTiny) {
                 "по факту " << model.parameter_count() << ", по формуле "
                             << moe.parameter_count());
 }
+
+LLM_TEST(Moe, HalfPrecisionForwardWorksForSparseFfn) {
+  // Половинная разрядность применяется ко ВСЕМ линейным слоям, и у
+  // разреженного FFN их много: роутер, по три на эксперта, три на общего
+  // эксперта и его вентиль. Забытая проекция здесь не упала бы — она просто
+  // считалась бы в обычной разрядности, — зато ошибка в форме при упаковке
+  // падает, и этот путь иначе не проверяется ничем: сам по себе он включается
+  // только в генерации.
+  //
+  // Честно про предел: забытую проекцию не ловит НИЧТО, и не из-за слабости
+  // проверок. Упаковка обязана не менять значений — на весах, представимых в
+  // половинной разрядности, упакованный и обычный путь дают одно и то же
+  // побайтово, — поэтому по выходу её наличие неотличимо в принципе. То же
+  // верно и для такой же проверки плотной модели в test_model.cpp.
+  //
+  // Сверка не побайтовая намеренно: веса здесь не округлены до представимых в
+  // половинной разрядности, поэтому расхождение законно. Проверяется, что оно
+  // мало — то есть что считается то же самое.
+  llm::nn::ModelConfig config = balance_config();
+  config.moe_shared_hidden = 12;
+  config.validate();
+
+  llm::nn::Model model(config, 31);
+  const std::vector<std::int32_t> ids = random_ids(2 * 6, config.vocab_size, 5);
+  const llm::Tensor before = model.forward(ids, 2, 6).value().contiguous();
+  model.pack_half();
+  const llm::Tensor after = model.forward(ids, 2, 6).value().contiguous();
+
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  double scale = 0.0;
+  double worst = 0.0;
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    const double magnitude = std::fabs(before.data()[i]);
+    scale = magnitude > scale ? magnitude : scale;
+    const double difference =
+        std::fabs(static_cast<double>(after.data()[i]) - before.data()[i]);
+    worst = difference > worst ? difference : worst;
+  }
+  // Сторож непустоты: нулевые логиты сверялись бы сами с собой.
+  LLM_CHECK_MSG(scale > 1e-3, "логиты почти нулевые: сверять нечего");
+  LLM_CHECK_MSG(worst < 0.05 * scale, "половинная разрядность разошлась на "
+                                          << worst << " при масштабе "
+                                          << scale);
+}

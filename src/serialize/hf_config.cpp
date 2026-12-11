@@ -17,6 +17,13 @@ namespace {
 // внимания» — это свойства семейства, и узнать их можно только по model_type.
 // Отсюда и цена ошибки в этом месте: веса встанут, модель заработает, а
 // считать будет не то.
+// Разреженный FFN идёт сюда отдельным признаком, а не четвёртым-пятым-шестым
+// значением перечисления. Причина в том, что он и есть отдельное решение:
+// Qwen3-MoE — это Qwen3 с разреженным FFN и ничем больше (то же внимание, те
+// же нормировки, modeling_qwen3_moe.py:126-150 против modeling_qwen3.py), а
+// Qwen3.5-MoE — Qwen3.5 с ним же. Заведи их отдельными семействами, и каждую
+// развилку пришлось бы перечислять дважды, причём забытое перечисление молча
+// дало бы модель с чужими нормировками.
 enum class Family { kLlama, kQwen2, kQwen3, kQwen35 };
 
 // Поля, которые ничего не меняют в вычислении: сведения о том, чем модель
@@ -135,7 +142,16 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 "не прочитать. Нужен текстовый выпуск модели, у него "
                 "model_type=\"qwen3_5_text\"");
 
+  LLM_CHECK_MSG(
+      model_type != "qwen3_5_moe",
+      origin << ": это описание многомодальной модели с разреженным FFN. "
+                "Текстовая часть лежит в поле text_config, и её model_type — "
+                "\"qwen3_5_moe_text\"; рядом с ней зрительная башня, которой "
+                "у нас нет вовсе");
+
   Family family = Family::kLlama;
+  // Разреженный ли FFN. Признак отдельный; разбор у объявления Family.
+  bool moe = false;
   if (model_type == "llama") {
     family = Family::kLlama;
   } else if (model_type == "qwen2") {
@@ -146,14 +162,25 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     family = Family::kQwen3;
   } else if (model_type == "qwen3_5_text") {
     family = Family::kQwen35;
+  } else if (model_type == "qwen2_moe") {
+    family = Family::kQwen2;
+    moe = true;
+  } else if (model_type == "qwen3_moe") {
+    family = Family::kQwen3;
+    moe = true;
+  } else if (model_type == "qwen3_5_moe_text") {
+    family = Family::kQwen35;
+    moe = true;
   } else {
-    LLM_CHECK_MSG(false,
-                  origin << ": model_type=\"" << model_type
-                         << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
-                            "(это же и Qwen2.5), \"qwen3\" и "
-                            "\"qwen3_5_text\". Другие семейства отличаются не "
-                            "только именами весов: например, у Gemma "
-                            "нормировка умножает на (1 + вес)");
+    LLM_CHECK_MSG(false, origin
+                             << ": model_type=\"" << model_type
+                             << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
+                                "(это же и Qwen2.5), \"qwen3\", "
+                                "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
+                                "\"qwen3_moe\", \"qwen3_5_moe_text\". Другие "
+                                "семейства отличаются не только именами весов: "
+                                "например, у Gemma нормировка умножает на "
+                                "(1 + вес)");
   }
 
   const JsonValue architectures = take("architectures");
@@ -170,7 +197,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   model.n_heads = require("num_attention_heads").integer();
   const JsonValue kv_heads = take("num_key_value_heads");
   model.n_kv_heads = given(kv_heads) ? kv_heads.integer() : model.n_heads;
-  model.ffn_hidden = require("intermediate_size").integer();
+  // У Qwen3.5-MoE поля intermediate_size нет вовсе: плотных слоёв там не
+  // бывает, разреженный каждый (modeling_qwen3_5_moe.py:1046), и ширине
+  // плотного FFN в их описании просто нет места. Заполняется она ниже,
+  // шириной эксперта; здесь поле не отмечается прочитанным намеренно — если
+  // оно в файле есть, общая проверка в конце его отвергнет, и это правильно:
+  // в описании этого семейства его быть не может.
+  if (!(family == Family::kQwen35 && moe)) {
+    model.ffn_hidden = require("intermediate_size").integer();
+  }
   model.norm_eps = static_cast<float>(require("rms_norm_eps").number());
 
   const JsonValue tied = take("tie_word_embeddings");
@@ -225,6 +260,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // отсюда и признак по семейству. Выходной проекции это не касается: там
   // bias=False (184).
   model.attention_qkv_bias = family == Family::kQwen2;
+  if (family == Family::kQwen2 && moe) {
+    // А у Qwen2-MoE это именно ПОЛЕ, qkv_bias, со значением по умолчанию
+    // «истина» (configuration_qwen2_moe.py:101), и проекции его читают
+    // (modeling_qwen2_moe.py:222-224). Отличие от Qwen2 тонкое — там та же
+    // истина, но зашитая в код, — и ошибиться здесь значит получить модель, у
+    // которой либо не хватает свободных членов, либо они лишние.
+    const JsonValue qkv = take("qkv_bias");
+    model.attention_qkv_bias = given(qkv) ? truthy(qkv) : true;
+  }
 
   if (family != Family::kLlama) {
     // Скользящее окно внимания. Включается флагом, и тогда слои начиная с
@@ -249,20 +293,49 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       LLM_CHECK_MSG(model.sliding_window > 0, origin << ": окно "
                                                      << model.sliding_window
                                                      << " не положительно");
-      // Их значение по умолчанию — 28 (configuration_qwen3.py:59).
-      const int64_t first_sliding =
-          given(window_layers) ? window_layers.integer() : 28;
-      LLM_CHECK_MSG(first_sliding >= 0, origin << ": max_window_layers "
-                                               << first_sliding
-                                               << " отрицательно");
-      if (first_sliding >= model.n_layers) {
-        // Скользящих слоёв не осталось ни одного, то есть окна фактически нет.
-        // Их разбор в этом случае выдаёт список целиком из full_attention, и мы
-        // записываем то же одним способом: нулём. Иначе у «окна нет»
-        // оказалось бы два написания.
-        model.sliding_window = 0;
+
+      // Схема «какие слои скользящие» у трёх семейств РАЗНАЯ, и это тот
+      // случай, когда одинаковые поля означают разное.
+      LLM_CHECK_MSG(
+          !(family == Family::kQwen2 && moe),
+          origin << ": у Qwen2-MoE скользящими объявляются слои с ЧЁТНЫМ "
+                    "номером, и только до max_window_layers: условие "
+                    "(i + 1) % 2 и i < max_window_layers "
+                    "(configuration_qwen2_moe.py:86-93). Наша схема — «окно у "
+                    "слоёв начиная с такого-то», и через слой она не "
+                    "выражается вовсе. Подогнать молча нельзя: модель смотрела "
+                    "бы в окно не теми слоями");
+
+      if (family == Family::kQwen3 && moe) {
+        // У Qwen3-MoE окно включается на ВСЕ слои сразу: маска выбирается
+        // одним условием на модель, config.sliding_window is None
+        // (modeling_qwen3_moe.py:473), и поля max_window_layers их класс не
+        // объявляет вовсе. Значит первых слоёв полного внимания ноль.
+        LLM_CHECK_MSG(
+            !given(window_layers) || window_layers.integer() == 0,
+            origin << ": задано max_window_layers="
+                   << (given(window_layers) ? window_layers.integer() : 0)
+                   << ", но у Qwen3-MoE этого поля нет в описании и их код его "
+                      "не читает: окно включается на все слои сразу. Принять "
+                      "файл значило бы собрать модель не с той схемой слоёв, "
+                      "чем задумано автором файла");
+        model.full_attention_layers = 0;
       } else {
-        model.full_attention_layers = first_sliding;
+        // Их значение по умолчанию — 28 (configuration_qwen3.py:59).
+        const int64_t first_sliding =
+            given(window_layers) ? window_layers.integer() : 28;
+        LLM_CHECK_MSG(first_sliding >= 0, origin << ": max_window_layers "
+                                                 << first_sliding
+                                                 << " отрицательно");
+        if (first_sliding >= model.n_layers) {
+          // Скользящих слоёв не осталось ни одного, то есть окна фактически
+          // нет. Их разбор в этом случае выдаёт список целиком из
+          // full_attention, и мы записываем то же одним способом: нулём. Иначе
+          // у «окна нет» оказалось бы два написания.
+          model.sliding_window = 0;
+        } else {
+          model.full_attention_layers = first_sliding;
+        }
       }
     }
   }
@@ -385,6 +458,136 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       model.linear_value_head_dim =
           given(v_head_dim) ? v_head_dim.integer() : 128;
       model.linear_conv_kernel = given(conv_kernel) ? conv_kernel.integer() : 4;
+    }
+  }
+
+  // --- разреженный FFN ---
+
+  if (moe) {
+    // Числа по умолчанию — их, по одному набору на семейство
+    // (configuration_qwen2_moe.py:68-77, configuration_qwen3_moe.py:70-77,
+    // configuration_qwen3_5_moe.py:105-110). Полагаться на них приходится
+    // только для файла, где поля опущены, а веса в таком случае всё равно не
+    // сойдутся по форме — то есть ошибка будет видна, а не молчалива.
+    const bool qwen2_moe = family == Family::kQwen2;
+    const bool qwen35_moe = family == Family::kQwen35;
+    LLM_CHECK_MSG(family != Family::kLlama,
+                  origin << ": разреженного FFN у Llama не бывает");
+
+    const JsonValue experts = take("num_experts");
+    // То же число у Qwen3-MoE законно и под именем num_local_experts: в их
+    // классе стоит attribute_map, и обращение к num_experts перенаправляется
+    // на него (configuration_qwen3_moe.py:26-28, механизм —
+    // __getattribute__ в configuration_utils.py:664-667). Значит в файле
+    // встречается любое из двух имён: выложенные ранее модели пользуются
+    // первым, а запись нынешней версии transformers даёт второе.
+    const JsonValue local_experts =
+        family == Family::kQwen3 ? take("num_local_experts") : JsonValue();
+    if (given(experts) && given(local_experts)) {
+      LLM_CHECK_MSG(experts.integer() == local_experts.integer(),
+                    origin << ": num_experts=" << experts.integer()
+                           << " и num_local_experts=" << local_experts.integer()
+                           << " — это два имени одного числа, и они "
+                              "разошлись");
+    }
+    const int64_t default_experts = qwen2_moe ? 60 : (qwen35_moe ? 256 : 128);
+    if (given(experts)) {
+      model.moe_experts = experts.integer();
+    } else if (given(local_experts)) {
+      model.moe_experts = local_experts.integer();
+    } else {
+      model.moe_experts = default_experts;
+    }
+    LLM_CHECK_MSG(model.moe_experts > 0,
+                  origin << ": экспертов " << model.moe_experts
+                         << ". У семейства с разреженным FFN это означало бы "
+                            "слой без FFN вовсе: их код собирает разреженный "
+                            "блок без всяких условий");
+
+    const JsonValue per_token = take("num_experts_per_tok");
+    model.moe_experts_per_token =
+        given(per_token) ? per_token.integer() : (qwen2_moe ? 4 : 8);
+
+    const JsonValue expert_width = take("moe_intermediate_size");
+    const int64_t default_width = qwen2_moe ? 1408 : (qwen35_moe ? 512 : 768);
+    model.moe_hidden =
+        given(expert_width) ? expert_width.integer() : default_width;
+
+    // Общий эксперт. У Qwen2-MoE и Qwen3.5-MoE он есть ВСЕГДА: это поле их
+    // класса с ненулевым значением по умолчанию, и блок заводит его без
+    // условий (modeling_qwen2_moe.py:337, modeling_qwen3_5_moe.py:1000). А у
+    // Qwen3-MoE его нет вовсе — в их блоке только роутер и эксперты
+    // (modeling_qwen3_moe.py:271-275), — и поля такого их класс не объявляет.
+    if (qwen2_moe || qwen35_moe) {
+      const JsonValue shared = take("shared_expert_intermediate_size");
+      model.moe_shared_hidden =
+          given(shared) ? shared.integer() : (qwen2_moe ? 5632 : 512);
+      LLM_CHECK_MSG(model.moe_shared_hidden > 0,
+                    origin << ": ширина общего эксперта "
+                           << model.moe_shared_hidden
+                           << ". У этого семейства общий эксперт есть всегда, "
+                              "и нулевой ширины у него не бывает");
+    }
+
+    if (qwen35_moe) {
+      // Разреженный слой у Qwen3.5-MoE каждый: блок заводится без условий
+      // (modeling_qwen3_5_moe.py:1046), и поля decoder_sparse_step их класс не
+      // объявляет.
+      model.moe_period = 1;
+      // Деление весов на их сумму там тоже без условий
+      // (modeling_qwen3_5_moe.py:988), и поля norm_topk_prob нет.
+      model.moe_normalize_weights = true;
+      // Плотных слоёв нет, и ширина плотного FFN ни на что не влияет. Чтобы у
+      // неё было ОДНО написание, а не произвольное число, она берётся равной
+      // ширине эксперта. Обратная запись требует того же равенства — иначе
+      // круговая проверка разошлась бы на поле, которого в их описании нет.
+      model.ffn_hidden = model.moe_hidden;
+    } else {
+      const JsonValue step = take("decoder_sparse_step");
+      model.moe_period = given(step) ? step.integer() : 1;
+      LLM_CHECK_MSG(model.moe_period >= 1,
+                    origin << ": decoder_sparse_step=" << model.moe_period
+                           << ", а их выбор слоя — (i + 1) % step == 0, то "
+                              "есть шаг обязан быть положительным");
+      LLM_CHECK_MSG(model.moe_period <= model.n_layers,
+                    origin << ": decoder_sparse_step=" << model.moe_period
+                           << " при " << model.n_layers
+                           << " слоях не оставляет ни одного разреженного "
+                              "слоя. У них это законно — модель выходит "
+                              "плотной, — а у нас «эксперты есть, но ни в "
+                              "одном слое» не выражается");
+
+      const JsonValue norm_topk = take("norm_topk_prob");
+      model.moe_normalize_weights = truthy(norm_topk);
+
+      // Список слоёв, которым разреженный FFN не достаётся, несмотря на шаг
+      // (modeling_qwen3_moe.py:310-315). Пустой список — их значение по
+      // умолчанию, и он ничего не меняет.
+      const JsonValue only_dense = take("mlp_only_layers");
+      if (given(only_dense)) {
+        LLM_CHECK_MSG(only_dense.is_array(),
+                      origin << ": mlp_only_layers не массив");
+        LLM_CHECK_MSG(only_dense.size() == 0,
+                      origin << ": в mlp_only_layers " << only_dense.size()
+                             << " слоёв. Это список исключений из шага, а у "
+                                "нас схема слоёв задаётся одним периодом и "
+                                "списка исключений не знает");
+      }
+    }
+
+    // Коэффициент вспомогательных потерь балансировки. Действует он у них
+    // только при включённом output_router_logits: без него вспомогательное
+    // слагаемое к потерям не добавляется вовсе, то есть коэффициент ни на что
+    // не влияет. Поэтому читаются оба поля, и нулю коэффициента соответствует
+    // выключенный признак.
+    const JsonValue router_logits = take("output_router_logits");
+    const JsonValue aux = take("router_aux_loss_coef");
+    if (truthy(router_logits)) {
+      model.moe_balance_coef =
+          given(aux) ? static_cast<float>(aux.number()) : 0.001f;
+      LLM_CHECK_MSG(model.moe_balance_coef >= 0.0f,
+                    origin << ": router_aux_loss_coef="
+                           << model.moe_balance_coef << " отрицателен");
     }
   }
 

@@ -2185,3 +2185,744 @@ LLM_TEST(Hf, WindowBeyondAllLayersReadsAsNoWindow) {
   LLM_CHECK_EQ(kept.model.sliding_window, static_cast<int64_t>(64));
   LLM_CHECK_EQ(kept.model.full_attention_layers, static_cast<int64_t>(3));
 }
+
+// --- Разреженный FFN в чужих описаниях ---
+//
+// Три семейства, и различаются они не только именем. У Qwen3-MoE общего
+// эксперта нет вовсе, у двух других он есть всегда; у Qwen3.5-MoE нет полей
+// decoder_sparse_step и norm_topk_prob, потому что разреженный слой там
+// каждый и нормировка весов безусловна. Ошибка в любом из этих мест даёт
+// работающую модель с неправильными ответами.
+
+namespace {
+
+// Добавляет поля к готовому описанию, со сторожем от ловушки, на которую этот
+// файл уже попадался дважды: если поле есть и в основе, и в добавке, то в
+// JSON оно встречается ДВА раза, разбор берёт первое, добавка молча не
+// действует — и тест проходит, ничего не проверив.
+std::string json_with(const std::string& base, const std::string& extra) {
+  LLM_CHECK(!base.empty() && base[base.size() - 1] == '}');
+  LLM_CHECK(extra.empty() || extra[0] == ',');
+  // Имена полей добавки: всё между кавычками перед двоеточием.
+  for (std::size_t i = 0; i + 1 < extra.size(); ++i) {
+    if (extra[i] != '"') {
+      continue;
+    }
+    const std::size_t close = extra.find('"', i + 1);
+    if (close == std::string::npos || close + 1 >= extra.size() ||
+        extra[close + 1] != ':') {
+      continue;
+    }
+    const std::string key = extra.substr(i, close + 2 - i);
+    LLM_CHECK_MSG(base.find(key) == std::string::npos,
+                  "поле " << key
+                          << " уже есть в основе описания: в JSON оно "
+                             "встретится дважды, и добавка молча не "
+                             "подействует");
+    i = close + 1;
+  }
+  return base.substr(0, base.size() - 1) + extra + "}";
+}
+
+// Основа описания Qwen3-MoE. Полей разреженного FFN здесь ровно столько,
+// сколько нужно, чтобы описание было осмысленным: остальные добавляются
+// через json_with, и из-за сторожа выше их нельзя добавить дважды.
+std::string qwen3_moe_base() {
+  return std::string("{") +
+         "\"architectures\":[\"Qwen3MoeForCausalLM\"],"
+         "\"model_type\":\"qwen3_moe\","
+         "\"vocab_size\":1024,"
+         "\"hidden_size\":256,"
+         "\"intermediate_size\":768,"
+         "\"num_hidden_layers\":4,"
+         "\"num_attention_heads\":8,"
+         "\"num_key_value_heads\":2,"
+         "\"hidden_act\":\"silu\","
+         "\"rms_norm_eps\":1e-06,"
+         "\"tie_word_embeddings\":false,"
+         "\"moe_intermediate_size\":96,"
+         "\"num_experts\":8,"
+         "\"num_experts_per_tok\":2,"
+         "\"rope_parameters\":{\"rope_type\":\"default\","
+         "\"rope_theta\":1000000.0}}";
+}
+
+std::string qwen3_moe_config(const std::string& extra) {
+  return json_with(qwen3_moe_base(), extra);
+}
+
+}  // namespace
+
+LLM_TEST(Hf, ReadsQwen3MoeConfig) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(qwen3_moe_config(""), "Qwen3-MoE", 1024);
+
+  LLM_CHECK_EQ(config.model.moe_experts, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(config.model.moe_experts_per_token, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.model.moe_hidden, static_cast<int64_t>(96));
+  // Шага и нормировки весов в основе описания нет — проверяются их значения
+  // по умолчанию (configuration_qwen3_moe.py:70, 74), а чтение самих полей —
+  // ниже.
+  LLM_CHECK_EQ(config.model.moe_period, static_cast<int64_t>(1));
+  LLM_CHECK(!config.model.moe_normalize_weights);
+  // Общего эксперта у Qwen3-MoE нет вовсе: в их блоке только роутер и
+  // эксперты (modeling_qwen3_moe.py:271-275).
+  LLM_CHECK_EQ(config.model.moe_shared_hidden, static_cast<int64_t>(0));
+  // Ширина плотного FFN прочитана и осталась своей: при шаге 1 плотных слоёв
+  // нет, но поле у них объявлено, и терять его незачем.
+  LLM_CHECK_EQ(config.model.ffn_hidden, static_cast<int64_t>(768));
+
+  // Развилки — те же, что у плотного Qwen3: нормировка запросов с ключами
+  // есть, нулевого центра и вентиля нет.
+  LLM_CHECK(config.model.qk_norm);
+  LLM_CHECK(!config.model.zero_centered_norm);
+  LLM_CHECK(!config.model.attention_output_gate);
+  LLM_CHECK(!config.model.attention_qkv_bias);
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(0));
+  config.model.validate();
+
+  // Второе имя того же числа: у Qwen3-MoE стоит attribute_map, и
+  // num_local_experts означает то же, что num_experts
+  // (configuration_qwen3_moe.py:26-28).
+  const std::string aliased =
+      "{\"model_type\":\"qwen3_moe\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"num_local_experts\":5,"
+      "\"num_experts_per_tok\":2,\"moe_intermediate_size\":8}";
+  const HfConfig alias = llm::serialize::parse_hf_config(aliased, "п", 64);
+  LLM_CHECK_EQ(alias.model.moe_experts, static_cast<int64_t>(5));
+
+  // А два имени с разными числами — отказ: гадать, которое верно, нельзя.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"num_local_experts\":7"), "п", 512));
+  // Совпадающие — можно.
+  const HfConfig agreed = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"num_local_experts\":8"), "п", 512);
+  LLM_CHECK_EQ(agreed.model.moe_experts, static_cast<int64_t>(8));
+
+  // Шаг больше единицы — разреженным становится каждый второй слой.
+  const HfConfig stepped = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"decoder_sparse_step\":2"), "п", 512);
+  LLM_CHECK_EQ(stepped.model.moe_period, static_cast<int64_t>(2));
+  LLM_CHECK(!stepped.model.layer_is_sparse(0));
+  LLM_CHECK(stepped.model.layer_is_sparse(1));
+
+  // Нормировка весов роутера — поле, и оно читается.
+  const HfConfig renormed = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"norm_topk_prob\":true"), "п", 512);
+  LLM_CHECK(renormed.model.moe_normalize_weights);
+
+  // Общего эксперта у этого семейства нет, и поле для него — признак того,
+  // что модель не Qwen3-MoE.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"shared_expert_intermediate_size\":64"), "п", 512));
+}
+
+LLM_TEST(Hf, Qwen3MoeBalanceCoefficientNeedsTheFlag) {
+  // Коэффициент вспомогательных потерь у них действует только при включённом
+  // output_router_logits: без флага слагаемое к потерям не добавляется вовсе.
+  // Значит коэффициент без флага — это ноль, а не число из файла.
+  const HfConfig quiet = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"router_aux_loss_coef\":0.01"), "п", 512);
+  LLM_EXPECT_NEAR(quiet.model.moe_balance_coef, 0.0, 1e-9);
+
+  const HfConfig loud = llm::serialize::parse_hf_config(
+      qwen3_moe_config(
+          ",\"router_aux_loss_coef\":0.01,\"output_router_logits\":true"),
+      "п", 512);
+  LLM_EXPECT_NEAR(loud.model.moe_balance_coef, 0.01, 1e-9);
+
+  // Флаг без числа берёт их значение по умолчанию
+  // (configuration_qwen3_moe.py:111).
+  const HfConfig defaulted = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"output_router_logits\":true"), "п", 512);
+  LLM_EXPECT_NEAR(defaulted.model.moe_balance_coef, 0.001, 1e-9);
+}
+
+LLM_TEST(Hf, Qwen3MoeWindowCoversEveryLayer) {
+  // У Qwen3-MoE окно включается на ВСЕ слои сразу: маска выбирается одним
+  // условием на модель (modeling_qwen3_moe.py:473), а поля max_window_layers
+  // их класс не объявляет. Схема «первые слои полные» здесь не при чём, и
+  // число первых полных слоёв обязано выйти нулевым.
+  const HfConfig windowed = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"use_sliding_window\":true,\"sliding_window\":64"),
+      "п", 512);
+  LLM_CHECK_EQ(windowed.model.sliding_window, static_cast<int64_t>(64));
+  LLM_CHECK_EQ(windowed.model.full_attention_layers, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(windowed.model.layer_window(0), static_cast<int64_t>(64));
+  windowed.model.validate();
+
+  // А max_window_layers при включённом окне — отказ: их код это поле не
+  // читает, и принять файл значило бы собрать модель не с той схемой слоёв,
+  // чем задумал автор файла.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"use_sliding_window\":true,\"sliding_window\":64,"
+                       "\"max_window_layers\":2"),
+      "п", 512));
+  // Ноль допустим: он означает то же, что и отсутствие поля.
+  const HfConfig zero = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"use_sliding_window\":true,\"sliding_window\":64,"
+                       "\"max_window_layers\":0"),
+      "п", 512);
+  LLM_CHECK_EQ(zero.model.full_attention_layers, static_cast<int64_t>(0));
+}
+
+LLM_TEST(Hf, ReadsQwen2MoeConfig) {
+  const std::string text =
+      "{\"architectures\":[\"Qwen2MoeForCausalLM\"],"
+      "\"model_type\":\"qwen2_moe\",\"vocab_size\":1024,\"hidden_size\":256,"
+      "\"intermediate_size\":768,\"num_hidden_layers\":4,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":2,"
+      "\"rms_norm_eps\":1e-06,\"decoder_sparse_step\":1,"
+      "\"moe_intermediate_size\":96,"
+      "\"shared_expert_intermediate_size\":192,\"num_experts\":8,"
+      "\"num_experts_per_tok\":4,\"norm_topk_prob\":true}";
+  const HfConfig config =
+      llm::serialize::parse_hf_config(text, "Qwen2-MoE", 1024);
+
+  LLM_CHECK_EQ(config.model.moe_experts, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(config.model.moe_shared_hidden, static_cast<int64_t>(192));
+  LLM_CHECK(config.model.moe_normalize_weights);
+  // Свободные члены у проекций: у Qwen2-MoE это ПОЛЕ со значением по
+  // умолчанию «истина» (configuration_qwen2_moe.py:101), а не зашитая в код
+  // истина, как у Qwen2.
+  LLM_CHECK(config.model.attention_qkv_bias);
+  // И никакой нормировки запросов с ключами — это семейство Qwen2.
+  LLM_CHECK(!config.model.qk_norm);
+  config.model.validate();
+
+  // Поле выключает их так же, как включает.
+  const std::string without = json_with(text, ",\"qkv_bias\":false");
+  const HfConfig plain = llm::serialize::parse_hf_config(without, "п", 1024);
+  LLM_CHECK(!plain.model.attention_qkv_bias);
+
+  // Скользящее окно у Qwen2-MoE устроено иначе: скользящими объявляются слои
+  // с чётным номером и только до max_window_layers
+  // (configuration_qwen2_moe.py:86-93). Через слой наша схема не выражается,
+  // и файл обязан быть отвергнут.
+  const std::string windowed =
+      json_with(text,
+                ",\"use_sliding_window\":true,\"sliding_window\":64,"
+                "\"max_window_layers\":2");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(windowed, "п", 1024));
+}
+
+LLM_TEST(Hf, ReadsQwen35MoeConfig) {
+  // У Qwen3.5-MoE нет полей intermediate_size, decoder_sparse_step и
+  // norm_topk_prob вовсе: плотных слоёв не бывает, разреженный каждый, а
+  // деление весов роутера на их сумму стоит в коде безусловно.
+  const std::string text =
+      "{\"architectures\":[\"Qwen3_5MoeForCausalLM\"],"
+      "\"model_type\":\"qwen3_5_moe_text\",\"vocab_size\":1024,"
+      "\"hidden_size\":256,\"num_hidden_layers\":4,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":2,"
+      "\"head_dim\":32,\"rms_norm_eps\":1e-06,"
+      "\"moe_intermediate_size\":96,"
+      "\"shared_expert_intermediate_size\":96,\"num_experts\":8,"
+      "\"num_experts_per_tok\":2,\"linear_num_key_heads\":8,"
+      "\"linear_num_value_heads\":16,\"linear_key_head_dim\":16,"
+      "\"linear_value_head_dim\":16,\"linear_conv_kernel_dim\":4}";
+  const HfConfig config =
+      llm::serialize::parse_hf_config(text, "Qwen3.5-MoE", 1024);
+
+  LLM_CHECK_EQ(config.model.moe_experts, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(config.model.moe_period, static_cast<int64_t>(1));
+  LLM_CHECK(config.model.moe_normalize_weights);
+  LLM_CHECK_EQ(config.model.moe_shared_hidden, static_cast<int64_t>(96));
+  // Ширина плотного FFN взята равной ширине эксперта: плотных слоёв нет, и у
+  // числа должно быть одно написание, а не произвольное.
+  LLM_CHECK_EQ(config.model.ffn_hidden, config.model.moe_hidden);
+
+  // Все развилки Qwen3.5 на месте: это то же семейство плюс разреженный FFN.
+  LLM_CHECK(config.model.qk_norm);
+  LLM_CHECK(config.model.zero_centered_norm);
+  LLM_CHECK(config.model.attention_output_gate);
+  LLM_CHECK_EQ(config.model.full_attention_period, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.model.rope_rotary_dim, static_cast<int64_t>(8));
+  config.model.validate();
+
+  // Поля, которых у этого семейства нет, означают, что модель не та.
+  const std::string with_step = json_with(text, ",\"decoder_sparse_step\":2");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(with_step, "п", 1024));
+  const std::string with_norm = json_with(text, ",\"norm_topk_prob\":true");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(with_norm, "п", 1024));
+  const std::string with_dense = json_with(text, ",\"intermediate_size\":512");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(with_dense, "п", 1024));
+
+  // И многомодальный выпуск отвергается с указанием текстового.
+  const std::string multimodal =
+      "{\"model_type\":\"qwen3_5_moe\",\"vocab_size\":32}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(multimodal, "п", 64));
+}
+
+LLM_TEST(Hf, SparseFfnFieldsRefusedInDenseFamilies) {
+  // Поля разреженного FFN у плотной модели означают, что модель не плотная.
+  // Молча пропустить их нельзя: модель собралась бы с одним FFN на слой
+  // вместо восьми экспертов, веса не нашлись бы — но это в лучшем случае, а в
+  // худшем файл содержал бы и те и другие.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen2_config(",\"num_experts\":8"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen2_config(",\"moe_intermediate_size\":96"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen2_config(",\"decoder_sparse_step\":1"), "п", 512));
+  // И у Llama тоже.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"num_experts\":4}",
+      "п", 64));
+}
+
+LLM_TEST(Hf, SparseFfnRefusesSchemesWeCannotRepresent) {
+  // Список исключений из шага одним периодом не выражается.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[0]"), "п", 512));
+  // Пустой список — их значение по умолчанию, и он ничего не меняет.
+  const HfConfig empty = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[]"), "п", 512);
+  LLM_CHECK_EQ(empty.model.moe_period, static_cast<int64_t>(1));
+
+  // Шаг, при котором не осталось ни одного разреженного слоя. У них модель
+  // выходит плотной, а у нас «эксперты есть, но ни в одном слое» не
+  // выражается.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"decoder_sparse_step\":5"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"decoder_sparse_step\":0"), "п", 512));
+  // Нулевое число экспертов.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"num_experts\":0"), "п", 512));
+}
+
+// --- Разреженный FFN: перенос весов ---
+
+namespace {
+
+// Модель в раскладке Qwen3-MoE: развилки Qwen3 плюс разреженный FFN без
+// общего эксперта.
+llm::nn::ModelConfig small_qwen3_moe() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;
+  config.n_layers = 2;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.tie_embeddings = false;
+  config.qk_norm = true;
+  config.moe_experts = 3;
+  config.moe_experts_per_token = 2;
+  config.moe_hidden = 16;
+  config.moe_period = 1;
+  config.moe_normalize_weights = true;
+  config.validate();
+  return config;
+}
+
+// Модель в раскладке Qwen2-MoE: свободные члены у проекций, общий эксперт,
+// шаг два — то есть в стеке оба вида FFN.
+llm::nn::ModelConfig small_qwen2_moe() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;
+  config.n_layers = 4;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.tie_embeddings = false;
+  config.attention_qkv_bias = true;
+  config.moe_experts = 3;
+  config.moe_experts_per_token = 1;
+  config.moe_hidden = 16;
+  config.moe_shared_hidden = 20;
+  config.moe_period = 2;
+  config.validate();
+  return config;
+}
+
+// Модель в раскладке Qwen3.5-MoE: гибридный стек плюс разреженный FFN с общим
+// экспертом на каждом слое.
+llm::nn::ModelConfig small_qwen35_moe() {
+  llm::nn::ModelConfig config = small_qwen();
+  config.moe_experts = 3;
+  config.moe_experts_per_token = 2;
+  config.moe_hidden = 40;  // у этого семейства обязано совпадать с ffn_hidden
+  config.moe_shared_hidden = 20;
+  config.moe_period = 1;
+  config.moe_normalize_weights = true;
+  config.validate();
+  return config;
+}
+
+// Сквозная проверка: запись в чужой раскладке, чтение обратно, те же логиты
+// побитово. Вынесена в функцию — три семейства проверяются одним и тем же
+// способом, и расхождение между проверками скрыло бы разницу между
+// семействами.
+void expect_round_trip(const llm::nn::ModelConfig& config, const char* path,
+                       int64_t batch, int64_t seq) {
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 90210);
+
+  std::vector<int32_t> ids;
+  for (int64_t i = 0; i < batch * seq; ++i) {
+    ids.push_back(static_cast<int32_t>((i * 7 + 1) % config.vocab_size));
+  }
+  const llm::Tensor before =
+      source.forward(ids, batch, seq).value().contiguous();
+
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+  llm::serialize::write_safetensors(path, exported);
+
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  // Описание обязано вернуть ту же конфигурацию целиком, а не только размеры:
+  // нормировка весов роутера и коэффициент балансировки на формы не влияют.
+  LLM_CHECK_MSG(read.model == config, "описание вернуло другую конфигурацию: "
+                                          << read.model.to_string()
+                                          << " вместо " << config.to_string());
+  llm::nn::Model restored(read.model, 1);
+
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+  const llm::Tensor after =
+      restored.forward(ids, batch, seq).value().contiguous();
+  LLM_CHECK_EQ(before.numel(), after.numel());
+  float spread = 0.0f;
+  for (int64_t i = 1; i < before.numel(); ++i) {
+    spread = std::max(spread, std::fabs(before.data()[i] - before.data()[0]));
+  }
+  LLM_CHECK_MSG(spread > 1e-3f,
+                "логиты почти одинаковы (" << spread << "): сверять нечего");
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                  "логит " << i << " разошёлся: " << before.data()[i]
+                           << " против " << after.data()[i]);
+  }
+  std::remove(path);
+}
+
+}  // namespace
+
+LLM_TEST(Hf, Qwen3MoeWeightsSurviveRoundTripThroughForeignLayout) {
+  expect_round_trip(small_qwen3_moe(), "/tmp/llm_hf_qwen3_moe.safetensors", 2,
+                    3);
+}
+
+LLM_TEST(Hf, Qwen2MoeWeightsSurviveRoundTripThroughForeignLayout) {
+  // Шаг два: половина слоёв разреженная, половина плотная. Самый
+  // содержательный случай — имена у двух видов FFN разные, и перепутать их
+  // значит прочитать чужой тензор.
+  expect_round_trip(small_qwen2_moe(), "/tmp/llm_hf_qwen2_moe.safetensors", 2,
+                    3);
+}
+
+LLM_TEST(Hf, Qwen35MoeWeightsSurviveRoundTripThroughForeignLayout) {
+  expect_round_trip(small_qwen35_moe(), "/tmp/llm_hf_qwen35_moe.safetensors", 2,
+                    3);
+}
+
+LLM_TEST(Hf, SparseFfnNamesAreWhatTheirCodeExpects) {
+  // Круговая проверка слепа к ошибке, сделанной ОДИНАКОВО при записи и при
+  // чтении: перестановка сокращается, имя сокращается, и логиты сходятся. На
+  // этом месте проект попадался трижды. Поэтому ожидаемые имена выписаны
+  // здесь буквально, по их коду:
+  //
+  //   mlp.gate.weight                       — роутер
+  //   (Qwen3MoeTopKRouter.weight,
+  //                                           modeling_qwen3_moe.py:257)
+  //   mlp.experts.{e}.gate_proj.weight      — вентиль SwiGLU эксперта e
+  //   mlp.experts.{e}.up_proj.weight        — (имена из
+  //   mlp.experts.{e}.down_proj.weight       conversion_mapping.py:1540-1554)
+  //   mlp.shared_expert.{gate,up,down}_proj.weight — общий эксперт
+  //   mlp.shared_expert_gate.weight         — его сигмоидный вентиль
+  //
+  // Главная ловушка здесь — слово gate. Оно означает ТРИ разные матрицы:
+  // роутер (mlp.gate), вентиль SwiGLU внутри эксперта (gate_proj) и вентиль
+  // общего эксперта (shared_expert_gate). Перепутать их легко, а последствие
+  // тихое.
+  llm::nn::ModelConfig config = small_qwen2_moe();
+  config.n_layers = 2;
+  config.moe_period = 1;  // оба слоя разреженные
+  config.validate();
+
+  llm::nn::Model model(config, 7);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&model);
+
+  const char* const expected[] = {
+      "model.layers.0.mlp.gate.weight",
+      "model.layers.0.mlp.experts.0.gate_proj.weight",
+      "model.layers.0.mlp.experts.0.up_proj.weight",
+      "model.layers.0.mlp.experts.0.down_proj.weight",
+      "model.layers.0.mlp.experts.1.gate_proj.weight",
+      "model.layers.0.mlp.experts.2.down_proj.weight",
+      "model.layers.0.mlp.shared_expert.gate_proj.weight",
+      "model.layers.0.mlp.shared_expert.up_proj.weight",
+      "model.layers.0.mlp.shared_expert.down_proj.weight",
+      "model.layers.0.mlp.shared_expert_gate.weight",
+      "model.layers.1.mlp.experts.2.up_proj.weight",
+  };
+  const std::size_t count = sizeof(expected) / sizeof(expected[0]);
+  for (std::size_t i = 0; i < count; ++i) {
+    bool found = false;
+    for (std::size_t j = 0; j < exported.size(); ++j) {
+      found = found || exported[j].name == expected[i];
+    }
+    LLM_CHECK_MSG(found, "в записи нет тензора " << expected[i]);
+  }
+
+  // И формы — тоже буквально. Их Linear(in, out) хранит вес как (out, in),
+  // поэтому роутер это (экспертов, d_model), а вентиль общего эксперта —
+  // (1, d_model). Ошибка в транспонировании роутера при одинаковых числах
+  // прошла бы молча, поэтому числа здесь нарочно разные: экспертов 3, d_model
+  // 24.
+  const auto shape_of = [&exported](const std::string& name) {
+    for (std::size_t j = 0; j < exported.size(); ++j) {
+      if (exported[j].name == name) {
+        return exported[j].value.shape();
+      }
+    }
+    LLM_CHECK_MSG(false, "в записи нет тензора " << name);
+    return llm::Shape();
+  };
+  LLM_CHECK(shape_of("model.layers.0.mlp.gate.weight") ==
+            llm::Shape({config.moe_experts, config.d_model}));
+  LLM_CHECK(shape_of("model.layers.0.mlp.shared_expert_gate.weight") ==
+            llm::Shape({1, config.d_model}));
+  LLM_CHECK(shape_of("model.layers.0.mlp.experts.0.gate_proj.weight") ==
+            llm::Shape({config.moe_hidden, config.d_model}));
+  LLM_CHECK(shape_of("model.layers.0.mlp.experts.0.down_proj.weight") ==
+            llm::Shape({config.d_model, config.moe_hidden}));
+  LLM_CHECK(shape_of("model.layers.0.mlp.shared_expert.up_proj.weight") ==
+            llm::Shape({config.moe_shared_hidden, config.d_model}));
+
+  // Плотного FFN в этой модели нет ни на одном слое, и его имён быть не
+  // должно: иначе мы записали бы и то и другое, а прочитали бы одно.
+  for (std::size_t j = 0; j < exported.size(); ++j) {
+    LLM_CHECK_MSG(
+        exported[j].name.find("mlp.gate_proj.weight") == std::string::npos,
+        "в записи оказался плотный FFN: " << exported[j].name);
+  }
+}
+
+LLM_TEST(Hf, ForeignLayoutRefusesSparseSchemesItCannotWrite) {
+  // Чего чужое описание не выражает — то и записывать нельзя: прочитав такой
+  // файл, мы получили бы другую модель, а круговая проверка этого не
+  // заметила бы.
+  {
+    // Разреженного FFN у Llama не бывает.
+    llm::nn::ModelConfig config = small_llama();
+    config.moe_experts = 3;
+    config.moe_experts_per_token = 1;
+    config.moe_hidden = 16;
+    config.moe_period = 1;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // У Qwen3-MoE общего эксперта нет вовсе.
+    llm::nn::ModelConfig config = small_qwen3_moe();
+    config.moe_shared_hidden = 16;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // А у Qwen2-MoE и Qwen3.5-MoE он есть всегда.
+    llm::nn::ModelConfig config = small_qwen2_moe();
+    config.moe_shared_hidden = 0;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // У Qwen3.5-MoE разреженный слой каждый.
+    llm::nn::ModelConfig config = small_qwen35_moe();
+    config.moe_period = 2;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // И нормировка весов роутера у него безусловна.
+    llm::nn::ModelConfig config = small_qwen35_moe();
+    config.moe_normalize_weights = false;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // Ширина плотного FFN у Qwen3.5-MoE в описании отсутствует, поэтому
+    // расходиться с шириной эксперта ей нельзя.
+    llm::nn::ModelConfig config = small_qwen35_moe();
+    config.ffn_hidden = 48;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  }
+  {
+    // Окно у Qwen2-MoE задаётся через слой, у Qwen3-MoE — на все слои сразу;
+    // ни то, ни другое нашей схемой не записывается.
+    llm::nn::ModelConfig config = small_qwen2_moe();
+    config.sliding_window = 4;
+    config.full_attention_layers = 1;
+    config.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+
+    llm::nn::ModelConfig third = small_qwen3_moe();
+    third.sliding_window = 4;
+    third.full_attention_layers = 1;
+    third.validate();
+    LLM_EXPECT_THROWS(llm::serialize::hf_config_json(third));
+  }
+  // Сторожи непустоты: сами конфигурации обязаны записываться, иначе отказы
+  // выше ничего не значили бы.
+  llm::serialize::hf_config_json(small_qwen3_moe());
+  llm::serialize::hf_config_json(small_qwen2_moe());
+  llm::serialize::hf_config_json(small_qwen35_moe());
+}
+
+LLM_TEST(Hf, Qwen3MoeWindowOnEveryLayerRoundTrips) {
+  // Окно, включённое на все слои сразу, — единственная схема окна, которую
+  // Qwen3-MoE выражает. Она обязана проходить круговую проверку, иначе отказы
+  // на прочих схемах выглядели бы запретом окна вообще.
+  llm::nn::ModelConfig config = small_qwen3_moe();
+  config.sliding_window = 3;
+  config.full_attention_layers = 0;
+  config.validate();
+  expect_round_trip(config, "/tmp/llm_hf_qwen3_moe_window.safetensors", 2, 4);
+}
+
+LLM_TEST(Hf, SparseFfnKeepsEachExpertWithItsOwnNumber) {
+  // Соответствие номеров: наш эксперт e обязан стать их экспертом e, а
+  // столбец e веса роутера — их строкой e. Круговая проверка этого НЕ ловит:
+  // перестановка номеров, сделанная одинаково при записи и при чтении,
+  // сокращается, и логиты сходятся. А модель при этом считала бы не то —
+  // роутер выбирал бы эксперта по одному номеру, а веса брались бы по
+  // другому.
+  //
+  // Поэтому эксперты здесь помечены: все веса эксперта e заполнены числом
+  // e + 1, а столбец e роутера — числом 100 + e. Ожидаемое выписано по номеру,
+  // а не получено тем же кодом.
+  llm::nn::ModelConfig config = small_qwen3_moe();
+  config.n_layers = 1;
+  config.moe_experts = 4;
+  config.validate();
+
+  llm::nn::Model model(config, 11);
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  const auto fill = [&params](const std::string& name, float value) {
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      if (params[i].name == name) {
+        llm::Tensor& weight = params[i].value->value();
+        for (int64_t j = 0; j < weight.numel(); ++j) {
+          weight.data()[j] = value;
+        }
+        return;
+      }
+    }
+    LLM_CHECK_MSG(false, "в модели нет параметра " << name);
+  };
+
+  for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
+    std::ostringstream prefix;
+    prefix << "block.0.moe.expert" << expert << ".";
+    fill(prefix.str() + "gate.weight", static_cast<float>(expert + 1));
+    fill(prefix.str() + "up.weight", static_cast<float>(expert + 1));
+    fill(prefix.str() + "down.weight", static_cast<float>(expert + 1));
+  }
+  // Вес роутера у нас (d_model, экспертов): столбец — это эксперт.
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name != "block.0.moe.router.weight") {
+      continue;
+    }
+    llm::Tensor& weight = params[i].value->value();
+    LLM_CHECK(weight.shape() ==
+              llm::Shape({config.d_model, config.moe_experts}));
+    for (int64_t row = 0; row < weight.dim(0); ++row) {
+      for (int64_t column = 0; column < weight.dim(1); ++column) {
+        weight(row, column) = static_cast<float>(100 + column);
+      }
+    }
+  }
+
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&model);
+  const auto find = [&exported](const std::string& name) {
+    for (std::size_t j = 0; j < exported.size(); ++j) {
+      if (exported[j].name == name) {
+        return exported[j].value;
+      }
+    }
+    LLM_CHECK_MSG(false, "в записи нет тензора " << name);
+    return llm::Tensor();
+  };
+
+  const char* const matrices[3] = {"gate_proj.weight", "up_proj.weight",
+                                   "down_proj.weight"};
+  for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
+    for (int m = 0; m < 3; ++m) {
+      std::ostringstream name;
+      name << "model.layers.0.mlp.experts." << expert << "." << matrices[m];
+      const llm::Tensor value = find(name.str());
+      for (int64_t j = 0; j < value.numel(); ++j) {
+        LLM_CHECK_MSG(value.data()[j] == static_cast<float>(expert + 1),
+                      name.str()
+                          << ": элемент " << j << " равен " << value.data()[j]
+                          << ", а эксперт помечен " << expert + 1
+                          << " — номера экспертов переставлены");
+      }
+    }
+  }
+
+  // Роутер: их строка e обязана быть нашим столбцом e, то есть заполнена
+  // числом 100 + e.
+  const llm::Tensor router = find("model.layers.0.mlp.gate.weight");
+  LLM_CHECK(router.shape() == llm::Shape({config.moe_experts, config.d_model}));
+  for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
+    for (int64_t column = 0; column < config.d_model; ++column) {
+      LLM_CHECK_MSG(router(expert, column) == static_cast<float>(100 + expert),
+                    "строка " << expert << " роутера равна "
+                              << router(expert, column) << ", а ожидалось "
+                              << 100 + expert
+                              << ": либо транспонирование не то, либо номера "
+                                 "экспертов переставлены");
+    }
+  }
+
+  // И обратно: чтение обязано вернуть метки на свои места.
+  const std::string path = "/tmp/llm_hf_moe_numbering.safetensors";
+  llm::serialize::write_safetensors(path, exported);
+  const HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  llm::serialize::import_hf_weights(file, read, &restored);
+  std::remove(path.c_str());
+
+  std::vector<llm::nn::NamedParameter> back = restored.parameters();
+  for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
+    std::ostringstream name;
+    name << "block.0.moe.expert" << expert << ".gate.weight";
+    bool checked = false;
+    for (std::size_t i = 0; i < back.size(); ++i) {
+      if (back[i].name != name.str()) {
+        continue;
+      }
+      const llm::Tensor& weight = back[i].value->value();
+      for (int64_t j = 0; j < weight.numel(); ++j) {
+        LLM_CHECK_MSG(weight.data()[j] == static_cast<float>(expert + 1),
+                      name.str() << " после чтения равен " << weight.data()[j]
+                                 << " вместо " << expert + 1);
+      }
+      checked = true;
+    }
+    LLM_CHECK(checked);
+  }
+}
