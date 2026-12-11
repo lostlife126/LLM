@@ -1025,6 +1025,33 @@ LLM_TEST(Moe, BalanceCoefficientActuallyBalances) {
                     << with << ", без него " << without);
 }
 
+LLM_TEST(Moe, NanoPresetDoesTheSameWorkPerTokenAsNano) {
+  // То же правило подбора, что у пресета moe, и проверяется оно отдельно: два
+  // пресета — две возможности ошибиться в множителях.
+  const llm::nn::ModelConfig moe = llm::nn::ModelConfig::moe_nano();
+  const llm::nn::ModelConfig nano = llm::nn::ModelConfig::nano();
+
+  LLM_CHECK_MSG(moe.moe_experts_per_token * moe.moe_hidden == nano.ffn_hidden,
+                "работа на токен разошлась: " << moe.moe_experts_per_token
+                                              << " * " << moe.moe_hidden
+                                              << " вместо " << nano.ffn_hidden);
+  LLM_CHECK(moe.vocab_size == nano.vocab_size);
+  LLM_CHECK(moe.d_model == nano.d_model);
+  LLM_CHECK(moe.n_layers == nano.n_layers);
+  LLM_CHECK(moe.n_heads == nano.n_heads);
+  LLM_CHECK(moe.n_kv_heads == nano.n_kv_heads);
+  LLM_CHECK(moe.max_seq_len == nano.max_seq_len);
+  LLM_CHECK_MSG(moe.parameter_count() > 2 * nano.parameter_count(),
+                "параметров у moe_nano " << moe.parameter_count() << " против "
+                                         << nano.parameter_count()
+                                         << " у nano");
+
+  llm::nn::Model model(moe, 1);
+  LLM_CHECK_MSG(model.parameter_count() == moe.parameter_count(),
+                "по факту " << model.parameter_count() << ", по формуле "
+                            << moe.parameter_count());
+}
+
 LLM_TEST(Moe, PresetDoesTheSameWorkPerTokenAsTiny) {
   // Пресет moe сравнивается с tiny по РАБОТЕ, а не по числу параметров: в этом
   // весь смысл разреженного FFN. Условие выписано как равенство произведения

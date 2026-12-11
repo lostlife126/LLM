@@ -188,6 +188,17 @@ void print_diagnostics(const nn::ForwardStats& stats,
   // нуля ничего не меняет в предсказаниях и виден только здесь. Это то, что
   // штрафует Z-loss, — и по этому числу видно, есть ли что штрафовать.
   std::printf("  log Z выходных логитов %+.2f\n", stats.log_z);
+
+  // Мера неравномерности роутера. Ноль означает, что разреженных слоёв нет
+  // вовсе, поэтому печатается только при ненулевой величине.
+  //
+  // Печатается вместе с границами, потому что само число ничего не говорит:
+  // осмысленно оно только по отношению к числу экспертов на токен (это
+  // равномерное распределение) и к числу экспертов (это полное схлопывание на
+  // те же k экспертов). Разбор — у router_balance в nn/model.cpp.
+  if (stats.moe_balance != 0.0f) {
+    std::printf("  неравномерность роутера %.3f\n", stats.moe_balance);
+  }
   std::printf("\n");
 }
 
@@ -232,6 +243,7 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
   double accuracy_total = 0.0;
   double entropy_total = 0.0;
   double log_z_total = 0.0;
+  double balance_total = 0.0;
   std::vector<double> quarter_totals(4, 0.0);
   nn::ForwardStats last_batch_stats;
 
@@ -250,6 +262,7 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
       accuracy_total += batch_stats.top1_accuracy;
       entropy_total += batch_stats.prediction_entropy;
       log_z_total += batch_stats.log_z;
+      balance_total += batch_stats.moe_balance;
       for (std::size_t i = 0; i < batch_stats.loss_by_quarter.size() && i < 4;
            ++i) {
         quarter_totals[i] += batch_stats.loss_by_quarter[i];
@@ -266,6 +279,10 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
     stats->top1_accuracy = static_cast<float>(accuracy_total / denominator);
     stats->prediction_entropy = static_cast<float>(entropy_total / denominator);
     stats->log_z = static_cast<float>(log_z_total / denominator);
+    // Неравномерность роутера усредняется, а не берётся с последнего батча:
+    // она зависит от текста — на одном батче эксперты могут разложиться ровнее,
+    // чем на другом, — и по одному батчу о схлопывании судить нельзя.
+    stats->moe_balance = static_cast<float>(balance_total / denominator);
     stats->loss_by_quarter.clear();
     for (std::size_t i = 0; i < 4; ++i) {
       stats->loss_by_quarter.push_back(

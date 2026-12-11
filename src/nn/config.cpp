@@ -524,6 +524,29 @@ ModelConfig ModelConfig::moe() {
   return config;
 }
 
+ModelConfig ModelConfig::moe_nano() {
+  ModelConfig config;
+  // Всё до разреженного FFN — как у nano.
+  config.vocab_size = 1024;
+  config.d_model = 128;
+  config.n_layers = 4;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 64;
+  config.ffn_hidden = 352;
+
+  config.moe_experts = 16;
+  config.moe_experts_per_token = 4;
+  // 4 * 88 = 352, ровно ширина FFN у nano.
+  config.moe_hidden = 88;
+  config.moe_period = 1;
+  config.moe_normalize_weights = true;
+  config.moe_balance_coef = 0.001f;
+
+  config.validate();
+  return config;
+}
+
 ModelConfig ModelConfig::by_name(const std::string& name) {
   if (name == "ablation") {
     return ablation();
@@ -542,6 +565,9 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
   }
   if (name == "moe") {
     return moe();
+  }
+  if (name == "moe_nano") {
+    return moe_nano();
   }
   LLM_CHECK_MSG(false, "неизвестный пресет '"
                            << name
