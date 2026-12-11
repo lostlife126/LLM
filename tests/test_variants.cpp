@@ -14,6 +14,7 @@
 #include "ops/loss.h"
 #include "ops/nn.h"
 #include "serialize/checkpoint.h"
+#include "serialize/hf_import.h"
 #include "testing.h"
 #include "train/trainer.h"
 
@@ -158,6 +159,20 @@ std::vector<ModelConfig> all_variants() {
   rope_yarn.rope_beta_fast = 16.0f;
   rope_yarn.rope_attention_factor = 1.25f;
   variants.push_back(rope_yarn);
+
+  // Сэндвич-нормировка: на слой четыре нормировки вместо двух. Подсчёт
+  // параметров и чекпоинт обязаны это видеть.
+  ModelConfig sandwich = base_config();
+  sandwich.sandwich_norm = true;
+  variants.push_back(sandwich);
+
+  // Вторая схема окна: каждый второй слой полный. От первой схемы она
+  // отличается набором слоёв, а не числами, поэтому через чекпоинт и подсчёт
+  // параметров обязана проходить отдельно.
+  ModelConfig window_period = base_config();
+  window_period.sliding_window = 3;
+  window_period.sliding_window_period = 2;
+  variants.push_back(window_period);
 
   ModelConfig rope_llama3 = base_config();
   rope_llama3.rope_scaling = llm::ops::RopeScaling::kLlama3;
@@ -2016,4 +2031,252 @@ LLM_TEST(Variants, RopeScalingRefusesNumbersThatAffectNothing) {
     config.rope_scaling_factor = 4.0f;
     LLM_EXPECT_THROWS(config.validate());
   }
+}
+
+LLM_TEST(Variants, WindowPeriodPicksEveryNthLayerAsFull) {
+  // Схем окна две, и выражают они РАЗНЫЕ наборы слоёв. Проверяется это прямо:
+  // при четырёх слоях «первые два полных» дают полными слои 0 и 1, а «каждый
+  // второй полный» — слои 1 и 3. Перепутать схемы значит оставить слои с чужим
+  // полем зрения: формы те же, веса встанут, а ответы будут другими.
+  ModelConfig prefix = base_config();
+  prefix.n_layers = 4;
+  prefix.sliding_window = 3;
+  prefix.full_attention_layers = 2;
+  prefix.validate();
+  LLM_CHECK_EQ(prefix.layer_window(0), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(prefix.layer_window(1), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(prefix.layer_window(2), static_cast<int64_t>(3));
+  LLM_CHECK_EQ(prefix.layer_window(3), static_cast<int64_t>(3));
+
+  ModelConfig periodic = base_config();
+  periodic.n_layers = 4;
+  periodic.sliding_window = 3;
+  periodic.sliding_window_period = 2;
+  periodic.validate();
+  // Полным оказывается ПОСЛЕДНИЙ слой каждой группы — то же условие, что у
+  // них: (i + 1) % pattern == 0 (configuration_gemma2.py:94-97).
+  LLM_CHECK_EQ(periodic.layer_window(0), static_cast<int64_t>(3));
+  LLM_CHECK_EQ(periodic.layer_window(1), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(periodic.layer_window(2), static_cast<int64_t>(3));
+  LLM_CHECK_EQ(periodic.layer_window(3), static_cast<int64_t>(0));
+
+  // Период шесть, как у Gemma 3: при шести слоях полным будет только
+  // последний.
+  ModelConfig gemma3_like = base_config();
+  gemma3_like.n_layers = 6;
+  gemma3_like.sliding_window = 2;
+  gemma3_like.sliding_window_period = 6;
+  gemma3_like.validate();
+  for (int64_t layer = 0; layer < 5; ++layer) {
+    LLM_CHECK_MSG(gemma3_like.layer_window(layer) == 2,
+                  "слой " << layer << " должен быть скользящим");
+  }
+  LLM_CHECK_EQ(gemma3_like.layer_window(5), static_cast<int64_t>(0));
+}
+
+LLM_TEST(Variants, WindowPeriodIsPartOfConfigIdentityAndRefusesNonsense) {
+  // Четыре слоя, а не два: иначе период четыре не прошёл бы проверку, и
+  // сравнить две схемы при прочих равных было бы нечем.
+  ModelConfig periodic = base_config();
+  periodic.n_layers = 4;
+  periodic.sliding_window = 3;
+  periodic.sliding_window_period = 2;
+  periodic.validate();
+
+  // Различие ровно в ОДНОМ поле: два периода при прочих равных. Первая версия
+  // этой проверки сравнивала схему с периодом и схему с числом первых полных
+  // слоёв — там различались два поля сразу, и выпадение периода из сравнения
+  // проходило молча. На той же ловушке проект попадался со скользящим окном.
+  ModelConfig other_period = periodic;
+  other_period.sliding_window_period = 4;
+  other_period.validate();
+  LLM_CHECK_MSG(!(periodic == other_period),
+                "конфигурации с разным периодом окна сочтены равными");
+
+  // И схема с периодом отличается от схемы с числом первых полных слоёв.
+  ModelConfig prefix = base_config();
+  prefix.n_layers = 4;
+  prefix.sliding_window = 3;
+  prefix.full_attention_layers = 1;
+  prefix.validate();
+  LLM_CHECK_MSG(!(periodic == prefix), "две схемы окна сочтены равными");
+
+  {
+    // Период без окна ни на что не влияет.
+    ModelConfig config = base_config();
+    config.sliding_window_period = 2;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Обе схемы сразу: по записи не видно, какая действует.
+    ModelConfig config = base_config();
+    config.sliding_window = 3;
+    config.sliding_window_period = 2;
+    config.full_attention_layers = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Период единица означал бы, что полны все слои, то есть окна нет.
+    ModelConfig config = base_config();
+    config.sliding_window = 3;
+    config.sliding_window_period = 1;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Период больше числа слоёв не оставил бы ни одного полного.
+    ModelConfig config = base_config();
+    config.n_layers = 2;
+    config.sliding_window = 3;
+    config.sliding_window_period = 3;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+}
+
+LLM_TEST(Variants, WindowPeriodIsRefusedByForeignLayout) {
+  // Чего чужое описание не выражает, то и записывать нельзя. У qwen2 и qwen3
+  // поле одно — max_window_layers, то есть «первые N полных»; схема Gemma
+  // выражается у них списком layer_types, а наше чтение этого списка выводит
+  // из него только первую схему. Пока это так, запись отказывается: иначе мы
+  // записали бы файл, который сами не прочитаем.
+  // Нормировка запросов с ключами здесь обязательна: без неё набор развилок
+  // указывает на Llama, у которой окна не бывает вовсе, и отказ случился бы по
+  // другой причине. На этом и попались при первом написании проверки.
+  ModelConfig config = base_config();
+  config.qk_norm = true;
+  config.sliding_window = 3;
+  config.sliding_window_period = 2;
+  config.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+
+  // Сторож непустоты: первая схема при тех же развилках записывается.
+  ModelConfig prefix = base_config();
+  prefix.qk_norm = true;
+  prefix.sliding_window = 3;
+  prefix.full_attention_layers = 1;
+  prefix.validate();
+  llm::serialize::hf_config_json(prefix);
+}
+
+LLM_TEST(Variants, SandwichNormAddsTwoNormsPerLayer) {
+  // Признак добавляет по две нормировки на слой, и видно это по именам
+  // собранных параметров. Проверка по именам, а не по их числу: совпасть по
+  // числу можно случайно, а имя означает конкретное место в слое.
+  ModelConfig config = base_config();
+  config.n_layers = 2;
+  config.sandwich_norm = true;
+  config.validate();
+
+  Model model(config, 5);
+  const std::vector<llm::nn::NamedParameter> params = model.parameters();
+  const char* const expected[4] = {
+      "block.0.attention_post_norm.weight", "block.0.mlp_post_norm.weight",
+      "block.1.attention_post_norm.weight", "block.1.mlp_post_norm.weight"};
+  for (int i = 0; i < 4; ++i) {
+    bool found = false;
+    for (std::size_t j = 0; j < params.size(); ++j) {
+      found = found || params[j].name == expected[i];
+    }
+    LLM_CHECK_MSG(found, "нет параметра " << expected[i]);
+  }
+
+  // А без признака их быть не должно.
+  ModelConfig plain = base_config();
+  plain.n_layers = 2;
+  plain.validate();
+  Model without(plain, 5);
+  const std::vector<llm::nn::NamedParameter> plain_params =
+      without.parameters();
+  for (std::size_t j = 0; j < plain_params.size(); ++j) {
+    LLM_CHECK_MSG(
+        plain_params[j].name.find("post_norm") == std::string::npos,
+        "у модели без сэндвича оказалась нормировка " << plain_params[j].name);
+  }
+
+  // Разница в числе параметров — ровно четыре вектора длины d_model на две
+  // нормировки в каждом из двух слоёв.
+  LLM_CHECK_EQ(config.parameter_count() - plain.parameter_count(),
+               4 * plain.d_model);
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+}
+
+LLM_TEST(Variants, SandwichNormNormalisesSublayerOutputNotTheSum) {
+  // Сэндвич — ТРЕТЬЕ расположение, а не вариант пост-нормировки:
+  //   pre:      x + f(norm(x))
+  //   post:     norm(x + f(x))
+  //   sandwich: x + norm(f(norm(x)))
+  // Проверяется это свойством, которое их различает. У пост-нормировки выход
+  // слоя нормирован ЦЕЛИКОМ, то есть его RMS близок к единице при любом
+  // входе. У сэндвича нормирована только поправка, и остаточный поток проходит
+  // насквозь — значит выход тем больше, чем больше вход.
+  ModelConfig sandwich = base_config();
+  sandwich.n_layers = 1;
+  sandwich.sandwich_norm = true;
+  sandwich.validate();
+
+  ModelConfig post = base_config();
+  post.n_layers = 1;
+  post.post_norm = true;
+  post.validate();
+
+  const int64_t seq = 4;
+  const std::vector<int32_t> ids = random_ids(seq, sandwich.vocab_size, 9);
+
+  // Масштаб входа задаётся таблицей эмбеддингов. Множитель тысяча, а не
+  // десять: нормированная поправка приходит в остаток с RMS около единицы, а
+  // при init_std = 0.02 десятикратный вход даёт всего 0.2 — то есть поправка
+  // перевесила бы вход, и различить расположения стало бы нечем. На этом
+  // первая версия проверки и не прошла.
+  const auto residual_scale = [&ids](const ModelConfig& config) {
+    Model model(config, 31);
+    std::vector<llm::nn::NamedParameter> params = model.parameters();
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      if (params[i].name != "token_embedding") {
+        continue;
+      }
+      llm::Tensor& table = params[i].value->value();
+      for (int64_t j = 0; j < table.numel(); ++j) {
+        table.data()[j] *= 1000.0f;
+      }
+    }
+    llm::nn::ForwardStats stats;
+    model.forward(ids, 1, seq, 0, nullptr, &stats);
+    LLM_CHECK(!stats.residual_rms.empty());
+    return stats.residual_rms[0];
+  };
+
+  const float sandwich_rms = residual_scale(sandwich);
+  const float post_rms = residual_scale(post);
+  // У пост-нормировки выход слоя нормирован, и RMS у него около единицы при
+  // любом входе. У сэндвича он пропорционален входу, то есть много больше.
+  LLM_CHECK_MSG(post_rms < 2.0f, "пост-нормировка дала RMS остатка "
+                                     << post_rms
+                                     << ", а она нормирует выход целиком");
+  LLM_CHECK_MSG(sandwich_rms > 5.0f * post_rms,
+                "сэндвич дал RMS остатка " << sandwich_rms << " против "
+                                           << post_rms
+                                           << " у пост-нормировки: похоже, он "
+                                              "нормирует сумму, а не поправку");
+}
+
+LLM_TEST(Variants, SandwichNormIsPartOfConfigIdentityAndRefusals) {
+  ModelConfig plain = base_config();
+  plain.validate();
+  ModelConfig sandwich = base_config();
+  sandwich.sandwich_norm = true;
+  sandwich.validate();
+  LLM_CHECK_MSG(!(plain == sandwich),
+                "сэндвич-нормировка сочтена тем же, что её отсутствие");
+
+  {
+    // Сэндвич и пост-нормировка вместе не описаны ни у кого.
+    ModelConfig config = base_config();
+    config.sandwich_norm = true;
+    config.post_norm = true;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+
+  // В чужое описание сэндвич не записывается: там на слой две нормировки.
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(sandwich));
+  // Сторож непустоты: без сэндвича та же конфигурация записывается.
+  llm::serialize::hf_config_json(plain);
 }

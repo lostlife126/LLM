@@ -1021,6 +1021,13 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng)
       attention_norm_(config, rng),
       mlp_norm_(config, rng),
       sparse_(sparse) {
+  if (config.sandwich_norm) {
+    // Генератора нормировка не тратит (разбор у Norm::Norm), поэтому вторая
+    // пара не сдвигает поток случайных чисел: модель с сэндвичем и без него
+    // получают одни и те же веса у всех прочих слоёв.
+    attention_post_norm_ = Norm(config, rng);
+    mlp_post_norm_ = Norm(config, rng);
+  }
   // Генератор тратится только на тот вид смешивания, который выбран. Это не
   // экономия: веса рисуются подряд, и если бы заводились оба, поток
   // случайных чисел зависел бы от существования неиспользуемого слоя — то
@@ -1091,14 +1098,26 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // Дропаут стоит на выходе подслоя, до сложения с остатком. Это
     // общепринятое место: путь остатка остаётся чистым, а зануляется только
     // поправка, которую подслой к нему добавляет.
-    const Var attended = dropout(mix(attention_norm_.forward(input),
-                                     position_offset, cache, layer, stats),
-                                 config_.dropout);
-    const Var after_attention = autograd::add(input, attended);
-    const Var transformed =
-        dropout(feed_forward(mlp_norm_.forward(after_attention), stats, trace),
-                config_.dropout);
-    output = autograd::add(after_attention, transformed);
+    //
+    // При сэндвиче между подслоем и дропаутом встаёт вторая нормировка.
+    // Порядок «подслой, нормировка, дропаут» — наш выбор: у Gemma дропаута нет
+    // вовсе, и подсказки взять негде. Довод тот же, что и без сэндвича:
+    // зануляется та поправка, которая идёт в остаток, то есть уже
+    // нормированная.
+    Var attended = mix(attention_norm_.forward(input), position_offset, cache,
+                       layer, stats);
+    if (config_.sandwich_norm) {
+      attended = attention_post_norm_.forward(attended);
+    }
+    const Var after_attention =
+        autograd::add(input, dropout(attended, config_.dropout));
+    Var transformed =
+        feed_forward(mlp_norm_.forward(after_attention), stats, trace);
+    if (config_.sandwich_norm) {
+      transformed = mlp_post_norm_.forward(transformed);
+    }
+    output =
+        autograd::add(after_attention, dropout(transformed, config_.dropout));
   }
 
   if (stats != nullptr) {
@@ -1131,6 +1150,10 @@ void Block::merge_lora() {
 void Block::freeze() {
   attention_norm_.freeze();
   mlp_norm_.freeze();
+  if (config_.sandwich_norm) {
+    attention_post_norm_.freeze();
+    mlp_post_norm_.freeze();
+  }
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_.freeze();
   } else {
@@ -1159,12 +1182,18 @@ void Block::pack_half() {
 void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
                     Prepared prepared) {
   attention_norm_.collect(prefix + ".attention_norm", out);
+  if (config_.sandwich_norm) {
+    attention_post_norm_.collect(prefix + ".attention_post_norm", out);
+  }
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_.collect(prefix + ".linear_attention", out, prepared);
   } else {
     attention_.collect(prefix + ".attention", out, prepared);
   }
   mlp_norm_.collect(prefix + ".mlp_norm", out);
+  if (config_.sandwich_norm) {
+    mlp_post_norm_.collect(prefix + ".mlp_post_norm", out);
+  }
   if (sparse_) {
     moe_mlp_.collect(prefix + ".moe", out, prepared);
   } else {

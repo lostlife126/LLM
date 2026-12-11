@@ -99,14 +99,35 @@ void ModelConfig::validate() const {
   // слоёв и слои без окна — расходятся молча, поэтому отвергаются оба.
   LLM_CHECK_MSG(sliding_window >= 0,
                 "окно внимания " << sliding_window << " отрицательно");
+  LLM_CHECK_MSG(sliding_window_period >= 0, "период полного внимания при окне "
+                                                << sliding_window_period
+                                                << " отрицателен");
   LLM_CHECK_MSG(full_attention_layers >= 0, "слоёв полного внимания "
                                                 << full_attention_layers
                                                 << " отрицательно");
   if (sliding_window == 0) {
+    LLM_CHECK_MSG(full_attention_layers == 0 && sliding_window_period == 0,
+                  "задана схема слоёв окна, но окна нет — "
+                  "числа ни на что не влияют");
+  } else if (sliding_window_period != 0) {
+    // Схемы две, и они исключают друг друга: число первых полных слоёв при
+    // периоде ни на что не влияет, а два написания одного и того же
+    // расходятся молча.
     LLM_CHECK_MSG(full_attention_layers == 0,
-                  "задано " << full_attention_layers
-                            << " слоёв полного внимания, но окна нет — "
-                               "число ни на что не влияет");
+                  "заданы обе схемы окна сразу: период "
+                      << sliding_window_period << " и первых полных слоёв "
+                      << full_attention_layers
+                      << ". Это разные схемы, и какая из них действует, по "
+                         "записи было бы не видно");
+    LLM_CHECK_MSG(sliding_window_period >= 2,
+                  "период полного внимания при окне "
+                      << sliding_window_period
+                      << ": единица означала бы, что полны ВСЕ слои, то есть "
+                         "окна нет вовсе, а это пишется нулём окна");
+    LLM_CHECK_MSG(sliding_window_period <= n_layers,
+                  "период полного внимания при окне "
+                      << sliding_window_period << " больше числа слоёв "
+                      << n_layers << ": ни одного полного слоя не осталось бы");
   } else {
     LLM_CHECK_MSG(full_attention_layers < n_layers,
                   "первых слоёв полного внимания " << full_attention_layers
@@ -160,6 +181,14 @@ void ModelConfig::validate() const {
     LLM_CHECK_MSG(std::isfinite(moe_balance_coef),
                   "коэффициент балансировки не конечен: " << moe_balance_coef);
   }
+
+  // Сэндвич и пост-нормировка — два разных расположения, и вместе они не
+  // встречаются ни у кого: пост-нормировка нормирует СУММУ, сэндвич —
+  // выход подслоя до сложения. Разбор у поля.
+  LLM_CHECK_MSG(!(sandwich_norm && post_norm),
+                "заданы сразу сэндвич-нормировка и пост-нормировка: это два "
+                "разных расположения, и что должно получиться из их "
+                "сочетания, не описано ни у кого");
 
   // Нулевой центр осмыслен только у RMSNorm: у LayerNorm свободный член есть
   // и так, и признак там не делал бы ничего — то есть молча ничего.
@@ -321,7 +350,7 @@ int64_t ModelConfig::parameter_count() const {
 
   const int64_t ffn_weights = ffn_matrix_count() * d_model * ffn_hidden;
   const int64_t sparse_ffn_weights = moe_parameter_count();
-  const int64_t block_norms = 2 * norm_parameter_count();
+  const int64_t block_norms = norms_per_layer() * norm_parameter_count();
 
   // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
   for (int64_t layer = 0; layer < n_layers; ++layer) {
@@ -344,7 +373,7 @@ std::string ModelConfig::to_string() const {
       << " head_dim=" << head_dim() << " ffn=" << ffn_hidden
       << " ctx=" << max_seq_len;
   oss << " norm=" << (norm == NormKind::kRmsNorm ? "rms" : "layer");
-  oss << (post_norm ? "/post" : "/pre");
+  oss << (post_norm ? "/post" : (sandwich_norm ? "/sandwich" : "/pre"));
   oss << " pos=";
   if (position == PositionKind::kRope) {
     oss << "rope";
@@ -376,7 +405,14 @@ std::string ModelConfig::to_string() const {
     oss << " qkv_bias";
   }
   if (sliding_window != 0) {
-    oss << " window=" << sliding_window << " after=" << full_attention_layers;
+    oss << " window=" << sliding_window;
+    if (sliding_window_period != 0) {
+      // Не "full_every": так уже подписан период ЛИНЕЙНЫХ слоёв, и две разные
+      // схемы под одной подписью читались бы как одна.
+      oss << " every=" << sliding_window_period;
+    } else {
+      oss << " after=" << full_attention_layers;
+    }
   }
   if (rope_scaling != ops::RopeScaling::kNone) {
     oss << " rope=";
@@ -517,13 +553,15 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.norm_eps == rhs.norm_eps && lhs.init_std == rhs.init_std &&
          lhs.tie_embeddings == rhs.tie_embeddings && lhs.norm == rhs.norm &&
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&
-         lhs.post_norm == rhs.post_norm && lhs.qk_norm == rhs.qk_norm &&
+         lhs.post_norm == rhs.post_norm &&
+         lhs.sandwich_norm == rhs.sandwich_norm && lhs.qk_norm == rhs.qk_norm &&
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
          lhs.attention_qkv_bias == rhs.attention_qkv_bias &&
          lhs.sliding_window == rhs.sliding_window &&
          lhs.full_attention_layers == rhs.full_attention_layers &&
+         lhs.sliding_window_period == rhs.sliding_window_period &&
          lhs.full_attention_period == rhs.full_attention_period &&
          lhs.linear_key_heads == rhs.linear_key_heads &&
          lhs.linear_value_heads == rhs.linear_value_heads &&
