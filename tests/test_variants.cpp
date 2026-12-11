@@ -142,6 +142,30 @@ std::vector<ModelConfig> all_variants() {
   moe_mixed.moe_period = 2;
   moe_mixed.moe_shared_hidden = 6;
   variants.push_back(moe_mixed);
+
+  // Растяжение позиций — три приёма. Весов оно не добавляет вовсе, зато меняет
+  // ответы, поэтому через подсчёт параметров и чекпоинт все три обязаны
+  // проходить.
+  ModelConfig rope_linear = base_config();
+  rope_linear.rope_scaling = llm::ops::RopeScaling::kLinear;
+  rope_linear.rope_scaling_factor = 4.0f;
+  variants.push_back(rope_linear);
+
+  ModelConfig rope_yarn = base_config();
+  rope_yarn.rope_scaling = llm::ops::RopeScaling::kYarn;
+  rope_yarn.rope_scaling_factor = 4.0f;
+  rope_yarn.rope_original_max_position = 2048;
+  rope_yarn.rope_beta_fast = 16.0f;
+  rope_yarn.rope_attention_factor = 1.25f;
+  variants.push_back(rope_yarn);
+
+  ModelConfig rope_llama3 = base_config();
+  rope_llama3.rope_scaling = llm::ops::RopeScaling::kLlama3;
+  rope_llama3.rope_scaling_factor = 8.0f;
+  rope_llama3.rope_original_max_position = 8192;
+  rope_llama3.rope_low_freq_factor = 1.0f;
+  rope_llama3.rope_high_freq_factor = 4.0f;
+  variants.push_back(rope_llama3);
   return variants;
 }
 
@@ -1837,4 +1861,159 @@ LLM_TEST(Variants, SparseFfnRefusesLoraAdapters) {
   lora.rank = 2;
   lora.alpha = 2.0f;
   LLM_EXPECT_THROWS(model.enable_lora(lora));
+}
+
+LLM_TEST(Variants, RopeScalingIsPartOfConfigIdentity) {
+  // Растяжение не добавляет ни одного веса: чекпоинт модели с ним и без него
+  // совпадает по всем формам и именам. Выпади любое из восьми полей из
+  // сравнения конфигураций — load_checkpoint принял бы снимок модели с другой
+  // лестницей частот, и ошибка была бы видна только по качеству текста на
+  // длинном входе.
+  //
+  // Поля различаются ПО ОДНОМУ за раз: это единственный способ проверить
+  // участие каждого.
+  ModelConfig plain = base_config();
+  plain.validate();
+
+  ModelConfig yarn = base_config();
+  yarn.rope_scaling = llm::ops::RopeScaling::kYarn;
+  yarn.rope_scaling_factor = 4.0f;
+  yarn.rope_original_max_position = 2048;
+  yarn.validate();
+  LLM_CHECK_MSG(!(plain == yarn),
+                "модель с растяжением и без него сочтены равными");
+
+  {
+    ModelConfig other = yarn;
+    other.rope_scaling = llm::ops::RopeScaling::kLinear;
+    // У линейного приёма своих чисел нет, поэтому обученное окно убирается:
+    // иначе конфигурация не прошла бы проверку.
+    other.rope_original_max_position = 0;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разные приёмы сочтены равными");
+  }
+  {
+    ModelConfig other = yarn;
+    other.rope_scaling_factor = 8.0f;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разный множитель сочтён равным");
+  }
+  {
+    ModelConfig other = yarn;
+    other.rope_original_max_position = 4096;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разное обученное окно сочтено равным");
+  }
+  {
+    ModelConfig other = yarn;
+    other.rope_beta_fast = 16.0f;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разная граница beta_fast сочтена равной");
+  }
+  {
+    ModelConfig other = yarn;
+    other.rope_beta_slow = 2.0f;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разная граница beta_slow сочтена равной");
+  }
+  {
+    ModelConfig other = yarn;
+    other.rope_attention_factor = 1.5f;
+    other.validate();
+    LLM_CHECK_MSG(!(yarn == other), "разный множитель YaRN сочтён равным");
+  }
+
+  ModelConfig llama3 = base_config();
+  llama3.rope_scaling = llm::ops::RopeScaling::kLlama3;
+  llama3.rope_scaling_factor = 8.0f;
+  llama3.rope_original_max_position = 8192;
+  llama3.rope_low_freq_factor = 1.0f;
+  llama3.rope_high_freq_factor = 4.0f;
+  llama3.validate();
+  {
+    ModelConfig other = llama3;
+    other.rope_low_freq_factor = 2.0f;
+    other.validate();
+    LLM_CHECK_MSG(!(llama3 == other),
+                  "разная граница low_freq_factor сочтена равной");
+  }
+  {
+    ModelConfig other = llama3;
+    other.rope_high_freq_factor = 8.0f;
+    other.validate();
+    LLM_CHECK_MSG(!(llama3 == other),
+                  "разная граница high_freq_factor сочтена равной");
+  }
+}
+
+LLM_TEST(Variants, RopeScalingRefusesNumbersThatAffectNothing) {
+  {
+    // Числа без приёма.
+    ModelConfig config = base_config();
+    config.rope_scaling_factor = 4.0f;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    ModelConfig config = base_config();
+    config.rope_original_max_position = 2048;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Приём без множителя.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kLinear;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Линейному приёму обученное окно не нужно.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kLinear;
+    config.rope_scaling_factor = 4.0f;
+    config.rope_original_max_position = 2048;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // YaRN без обученного окна не посчитается.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kYarn;
+    config.rope_scaling_factor = 4.0f;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Границы llama3 у YaRN ни на что не влияют.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kYarn;
+    config.rope_scaling_factor = 4.0f;
+    config.rope_original_max_position = 2048;
+    config.rope_low_freq_factor = 1.0f;
+    config.rope_high_freq_factor = 4.0f;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // И наоборот: числа YaRN у llama3.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kLlama3;
+    config.rope_scaling_factor = 8.0f;
+    config.rope_original_max_position = 8192;
+    config.rope_low_freq_factor = 1.0f;
+    config.rope_high_freq_factor = 4.0f;
+    config.rope_beta_fast = 32.0f;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // llama3 без границ.
+    ModelConfig config = base_config();
+    config.rope_scaling = llm::ops::RopeScaling::kLlama3;
+    config.rope_scaling_factor = 8.0f;
+    config.rope_original_max_position = 8192;
+    LLM_EXPECT_THROWS(config.validate());
+  }
+  {
+    // Растяжение без поворота: растягивать нечего.
+    ModelConfig config = base_config();
+    config.position = PositionKind::kLearned;
+    config.rope_scaling = llm::ops::RopeScaling::kLinear;
+    config.rope_scaling_factor = 4.0f;
+    LLM_EXPECT_THROWS(config.validate());
+  }
 }

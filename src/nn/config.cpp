@@ -167,6 +167,64 @@ void ModelConfig::validate() const {
                 "нулевой центр веса нормировки задан при LayerNorm, где он ни "
                 "на что не влияет");
 
+  // Растяжение позиций. Проверяется в обе стороны: число без приёма ни на что
+  // не влияет, приём без своих чисел не посчитается.
+  if (rope_scaling == ops::RopeScaling::kNone) {
+    LLM_CHECK_MSG(
+        rope_scaling_factor == 0.0f && rope_original_max_position == 0 &&
+            rope_beta_fast == 0.0f && rope_beta_slow == 0.0f &&
+            rope_attention_factor == 0.0f && rope_low_freq_factor == 0.0f &&
+            rope_high_freq_factor == 0.0f,
+        "заданы числа растяжения позиций, но приём не выбран — они "
+        "ни на что не влияют");
+  } else {
+    LLM_CHECK_MSG(position == PositionKind::kRope,
+                  "растяжение позиций задано, но поворот не выбран способом "
+                  "кодирования позиции — растягивать нечего");
+    LLM_CHECK_MSG(rope_scaling_factor > 0.0f,
+                  "множитель растяжения " << rope_scaling_factor
+                                          << " должен быть положительным");
+    LLM_CHECK_MSG(std::isfinite(rope_scaling_factor),
+                  "множитель растяжения не конечен");
+    // Линейному приёму обученное окно не нужно вовсе: он делит все частоты
+    // поровну. Числа YaRN и llama3 ему тоже не нужны.
+    if (rope_scaling == ops::RopeScaling::kLinear) {
+      LLM_CHECK_MSG(
+          rope_original_max_position == 0 && rope_beta_fast == 0.0f &&
+              rope_beta_slow == 0.0f && rope_attention_factor == 0.0f &&
+              rope_low_freq_factor == 0.0f && rope_high_freq_factor == 0.0f,
+          "линейному растяжению нужен только множитель, а заданы "
+          "ещё числа — они ни на что не влияют");
+    } else {
+      LLM_CHECK_MSG(rope_original_max_position > 0,
+                    "обученное окно " << rope_original_max_position
+                                      << " должно быть положительным: от него "
+                                         "зависит вся лестница частот");
+    }
+    if (rope_scaling == ops::RopeScaling::kYarn) {
+      LLM_CHECK_MSG(rope_beta_fast >= 0.0f && rope_beta_slow >= 0.0f &&
+                        rope_attention_factor >= 0.0f,
+                    "числа YaRN отрицательны");
+      LLM_CHECK_MSG(
+          rope_low_freq_factor == 0.0f && rope_high_freq_factor == 0.0f,
+          "у YaRN нет границ low_freq_factor и high_freq_factor — "
+          "это числа llama3, и здесь они ни на что не влияют");
+    }
+    if (rope_scaling == ops::RopeScaling::kLlama3) {
+      LLM_CHECK_MSG(rope_low_freq_factor > 0.0f && rope_high_freq_factor > 0.0f,
+                    "границы llama3 " << rope_low_freq_factor << " и "
+                                      << rope_high_freq_factor
+                                      << " должны быть положительными");
+      LLM_CHECK_MSG(rope_low_freq_factor != rope_high_freq_factor,
+                    "границы llama3 совпадают: переход между ними делил бы на "
+                    "нуль");
+      LLM_CHECK_MSG(rope_beta_fast == 0.0f && rope_beta_slow == 0.0f &&
+                        rope_attention_factor == 0.0f,
+                    "у llama3 нет ни границ в оборотах, ни множителя — это "
+                    "числа YaRN, и здесь они ни на что не влияют");
+    }
+  }
+
   // Частичный поворот проверяется здесь, а не в ядре: ядру видна только форма
   // тензора, и оно не знает, что поворот вообще выбран развилкой позиций.
   if (rope_rotary_dim != 0) {
@@ -320,6 +378,20 @@ std::string ModelConfig::to_string() const {
   if (sliding_window != 0) {
     oss << " window=" << sliding_window << " after=" << full_attention_layers;
   }
+  if (rope_scaling != ops::RopeScaling::kNone) {
+    oss << " rope=";
+    if (rope_scaling == ops::RopeScaling::kLinear) {
+      oss << "linear";
+    } else if (rope_scaling == ops::RopeScaling::kYarn) {
+      oss << "yarn";
+    } else {
+      oss << "llama3";
+    }
+    oss << "x" << rope_scaling_factor;
+    if (rope_original_max_position != 0) {
+      oss << " trained=" << rope_original_max_position;
+    }
+  }
   if (moe_experts != 0) {
     oss << " moe=" << moe_experts_per_token << "/" << moe_experts << "x"
         << moe_hidden << " every=" << moe_period;
@@ -464,7 +536,15 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.moe_shared_hidden == rhs.moe_shared_hidden &&
          lhs.moe_period == rhs.moe_period &&
          lhs.moe_normalize_weights == rhs.moe_normalize_weights &&
-         lhs.moe_balance_coef == rhs.moe_balance_coef;
+         lhs.moe_balance_coef == rhs.moe_balance_coef &&
+         lhs.rope_scaling == rhs.rope_scaling &&
+         lhs.rope_scaling_factor == rhs.rope_scaling_factor &&
+         lhs.rope_original_max_position == rhs.rope_original_max_position &&
+         lhs.rope_beta_fast == rhs.rope_beta_fast &&
+         lhs.rope_beta_slow == rhs.rope_beta_slow &&
+         lhs.rope_attention_factor == rhs.rope_attention_factor &&
+         lhs.rope_low_freq_factor == rhs.rope_low_freq_factor &&
+         lhs.rope_high_freq_factor == rhs.rope_high_freq_factor;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {

@@ -309,6 +309,14 @@ Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
   output_ =
       Linear(config.attention_dim(), d_model, residual_init_std(config), rng);
 
+  // Таблица частот заводится только при растяжении: пустая означает, что ядро
+  // посчитает частоты само, тем же выражением, что и всегда.
+  if (config.rope_scaling != ops::RopeScaling::kNone) {
+    rope_frequencies_ = ops::rope_frequencies(
+        config.rope_theta, config.rotary_width(), config.rope_stretch());
+    rope_magnitude_ = ops::rope_magnitude(config.rope_stretch());
+  }
+
   if (config.qk_norm) {
     // Масштабы начинаются с тождественного преобразования: на старте
     // нормировка только делит на длину и ничего больше не меняет. При обычном
@@ -405,10 +413,13 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // При других способах кодирования позиции внимание остаётся полностью
   // симметричным по позициям, и порядок задаётся только каузальной маской.
   if (config_.position == PositionKind::kRope) {
-    queries = autograd::rope(queries, position_offset, config_.rope_theta,
-                             config_.rope_rotary_dim);
-    keys = autograd::rope(keys, position_offset, config_.rope_theta,
-                          config_.rope_rotary_dim);
+    const Span<const double> frequencies = make_span(rope_frequencies_);
+    queries =
+        autograd::rope(queries, position_offset, config_.rope_theta,
+                       config_.rope_rotary_dim, frequencies, rope_magnitude_);
+    keys =
+        autograd::rope(keys, position_offset, config_.rope_theta,
+                       config_.rope_rotary_dim, frequencies, rope_magnitude_);
   }
 
   // Ключей и значений может быть больше, чем запросов: при генерации запрос

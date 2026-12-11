@@ -337,9 +337,23 @@ LLM_TEST(Hf, RejectsWhatWeCannotRepresent) {
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
       with(",\"hidden_act\":\"gelu\""), "п", 8));
 
-  // Растяжение позиций молча меняет поведение на длинном входе.
+  // Растяжение позиций раньше отвергалось целиком, а теперь читается: три
+  // приёма из шести. Проверка оставлена здесь же, но с обратным смыслом —
+  // линейное растяжение обязано ПРОЧИТАТЬСЯ, причём под прежним именем поля и
+  // с прежним ключом type вместо rope_type.
+  {
+    const HfConfig stretched = llm::serialize::parse_hf_config(
+        with(",\"rope_scaling\":{\"type\":\"linear\",\"factor\":2.0}"), "п", 8);
+    LLM_CHECK(stretched.model.rope_scaling == llm::ops::RopeScaling::kLinear);
+    LLM_EXPECT_NEAR(stretched.model.rope_scaling_factor, 2.0, 1e-9);
+  }
+  // А приёмы, которых у нас нет, называются по отдельности.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
-      with(",\"rope_scaling\":{\"type\":\"linear\",\"factor\":2.0}"), "п", 8));
+      with(",\"rope_scaling\":{\"rope_type\":\"dynamic\",\"factor\":2.0}"), "п",
+      8));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      with(",\"rope_scaling\":{\"rope_type\":\"longrope\",\"factor\":2.0}"),
+      "п", 8));
 
   // Модель уже в нашей раскладке каналов — перестановка её испортит.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
@@ -2925,4 +2939,273 @@ LLM_TEST(Hf, SparseFfnKeepsEachExpertWithItsOwnNumber) {
     }
     LLM_CHECK(checked);
   }
+}
+
+// --- Растяжение позиций в чужих описаниях ---
+
+LLM_TEST(Hf, ReadsRopeScalingUnderBothNames) {
+  // Поле у них одно, а имён у него два: rope_parameters — нынешнее,
+  // rope_scaling — прежнее. И ключ приёма тоже двойной: rope_type и type.
+  // Все четыре сочетания обязаны читаться одинаково.
+  const std::string head =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,";
+  const char* const variants[4] = {
+      "\"rope_parameters\":{\"rope_type\":\"linear\",\"factor\":4.0}}",
+      "\"rope_parameters\":{\"type\":\"linear\",\"factor\":4.0}}",
+      "\"rope_scaling\":{\"rope_type\":\"linear\",\"factor\":4.0}}",
+      "\"rope_scaling\":{\"type\":\"linear\",\"factor\":4.0}}",
+  };
+  for (int i = 0; i < 4; ++i) {
+    const HfConfig config =
+        llm::serialize::parse_hf_config(head + variants[i], "п", 64);
+    LLM_CHECK_MSG(config.model.rope_scaling == llm::ops::RopeScaling::kLinear,
+                  "вариант " << i << ": приём прочитан не тот");
+    LLM_EXPECT_NEAR(config.model.rope_scaling_factor, 4.0, 1e-9);
+    // Поворот остался прежним: растяжение меняет лестницу частот, а не theta.
+    LLM_EXPECT_NEAR(config.model.rope_theta, 500000.0, 1.0);
+    config.model.validate();
+  }
+
+  // Оба имени сразу — отказ: какое из двух описаний настоящее, решать не нам.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      head + "\"rope_parameters\":{\"rope_type\":\"linear\",\"factor\":4.0},"
+             "\"rope_scaling\":{\"rope_type\":\"linear\",\"factor\":4.0}}",
+      "п", 64));
+}
+
+LLM_TEST(Hf, YarnTakesTheTrainedWindowFromTheFileNotFromOurs) {
+  // Самая опасная ловушка этого этапа. Обученное окно — это ИХ
+  // max_position_embeddings, а не наше max_seq_len: наше задаётся снаружи и
+  // бывает втрое короче. Возьми мы своё, границы перехода посчитались бы по
+  // совершенно другому числу, веса встали бы, а модель считала бы не то.
+  const std::string text =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,"
+      "\"max_position_embeddings\":131072,"
+      "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}";
+  // Наше окно здесь 512 — нарочно не равно ни 131072, ни чему-либо из файла.
+  const HfConfig config = llm::serialize::parse_hf_config(text, "п", 512);
+  LLM_CHECK(config.model.rope_scaling == llm::ops::RopeScaling::kYarn);
+  LLM_CHECK_EQ(config.model.rope_original_max_position,
+               static_cast<int64_t>(131072));
+  LLM_CHECK_EQ(config.model.max_seq_len, static_cast<int64_t>(512));
+  config.model.validate();
+
+  // Своё поле главнее max_position_embeddings — так подставляют они.
+  const std::string explicit_window =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,"
+      "\"max_position_embeddings\":131072,"
+      "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,"
+      "\"original_max_position_embeddings\":8192}}";
+  const HfConfig from_field =
+      llm::serialize::parse_hf_config(explicit_window, "п", 512);
+  LLM_CHECK_EQ(from_field.model.rope_original_max_position,
+               static_cast<int64_t>(8192));
+
+  // Без обоих полей читать нечего, и это отказ, а не догадка.
+  const std::string nothing =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,"
+      "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}";
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(nothing, "п", 512));
+}
+
+LLM_TEST(Hf, RopeScalingRefusesMixedAndUnknownSchemes) {
+  const std::string head =
+      "{\"model_type\":\"llama\",\"vocab_size\":32,\"hidden_size\":16,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+      "\"num_key_value_heads\":1,\"intermediate_size\":32,"
+      "\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,"
+      "\"max_position_embeddings\":8192,";
+  const auto refuse = [&head](const std::string& rope) {
+    LLM_EXPECT_THROWS(
+        llm::serialize::parse_hf_config(head + rope + "}", "п", 512));
+  };
+
+  // Числа одного приёма при другом приёме — отказ: они ни на что не влияют, и
+  // принять файл значило бы отдать автору не ту модель, на которую он
+  // рассчитывал.
+  refuse(
+      "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,"
+      "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0}");
+  refuse(
+      "\"rope_parameters\":{\"rope_type\":\"llama3\",\"factor\":8.0,"
+      "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,"
+      "\"beta_fast\":32.0}");
+  refuse(
+      "\"rope_parameters\":{\"rope_type\":\"linear\",\"factor\":4.0,"
+      "\"beta_slow\":1.0}");
+  // llama3 без границ не посчитается.
+  refuse("\"rope_parameters\":{\"rope_type\":\"llama3\",\"factor\":8.0}");
+  // Приём без множителя — тоже.
+  refuse("\"rope_parameters\":{\"rope_type\":\"yarn\"}");
+  // Неизвестные приёмы, каждый со своим объяснением.
+  refuse("\"rope_parameters\":{\"rope_type\":\"dynamic\",\"factor\":4.0}");
+  refuse("\"rope_parameters\":{\"rope_type\":\"longrope\",\"factor\":4.0}");
+  refuse("\"rope_parameters\":{\"rope_type\":\"proportional\",\"factor\":4.0}");
+  // Отказ от округления границ у YaRN не реализован.
+  refuse(
+      "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,"
+      "\"truncate\":false}");
+  // Числа растяжения при обычном повороте ни на что не влияют.
+  refuse("\"rope_parameters\":{\"rope_theta\":10000.0,\"factor\":4.0}");
+
+  // Сторожи непустоты: сами описания обязаны читаться, иначе отказы выше
+  // ничего не значат.
+  const HfConfig yarn = llm::serialize::parse_hf_config(
+      head +
+          "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,"
+          "\"beta_fast\":16.0,\"attention_factor\":1.25}}",
+      "п", 512);
+  LLM_CHECK(yarn.model.rope_scaling == llm::ops::RopeScaling::kYarn);
+  LLM_EXPECT_NEAR(yarn.model.rope_beta_fast, 16.0, 1e-9);
+  LLM_EXPECT_NEAR(yarn.model.rope_attention_factor, 1.25, 1e-9);
+  yarn.model.validate();
+
+  const HfConfig llama = llm::serialize::parse_hf_config(
+      head +
+          "\"rope_parameters\":{\"rope_type\":\"llama3\",\"factor\":8.0,"
+          "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0}}",
+      "п", 512);
+  LLM_CHECK(llama.model.rope_scaling == llm::ops::RopeScaling::kLlama3);
+  LLM_EXPECT_NEAR(llama.model.rope_low_freq_factor, 1.0, 1e-9);
+  LLM_EXPECT_NEAR(llama.model.rope_high_freq_factor, 4.0, 1e-9);
+  llama.model.validate();
+}
+
+LLM_TEST(Hf, RopeScalingSurvivesRoundTripThroughForeignLayout) {
+  // Круговая проверка на всех трёх приёмах: растяжение не меняет ни одного
+  // веса, зато меняет ответы, и потерять его молча нельзя.
+  llm::nn::ModelConfig linear = small_llama();
+  linear.rope_scaling = llm::ops::RopeScaling::kLinear;
+  linear.rope_scaling_factor = 4.0f;
+  linear.validate();
+
+  llm::nn::ModelConfig yarn = small_llama();
+  yarn.rope_scaling = llm::ops::RopeScaling::kYarn;
+  yarn.rope_scaling_factor = 4.0f;
+  yarn.rope_original_max_position = 2048;
+  yarn.rope_beta_fast = 16.0f;
+  yarn.rope_attention_factor = 1.25f;
+  yarn.validate();
+
+  llm::nn::ModelConfig llama3 = small_llama();
+  llama3.rope_scaling = llm::ops::RopeScaling::kLlama3;
+  llama3.rope_scaling_factor = 8.0f;
+  llama3.rope_original_max_position = 8192;
+  llama3.rope_low_freq_factor = 1.0f;
+  llama3.rope_high_freq_factor = 4.0f;
+  llama3.validate();
+
+  const llm::nn::ModelConfig* const variants[3] = {&linear, &yarn, &llama3};
+  const char* const paths[3] = {"/tmp/llm_hf_rope_linear.safetensors",
+                                "/tmp/llm_hf_rope_yarn.safetensors",
+                                "/tmp/llm_hf_rope_llama3.safetensors"};
+  for (int i = 0; i < 3; ++i) {
+    const llm::nn::ModelConfig& config = *variants[i];
+    const HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+    LLM_CHECK_MSG(read.model == config,
+                  "вариант " << i << ": описание вернуло другую конфигурацию: "
+                             << read.model.to_string() << " вместо "
+                             << config.to_string());
+    expect_round_trip(config, paths[i], 2, 3);
+  }
+}
+
+LLM_TEST(Hf, YarnMagnitudeChangesTheAnswers) {
+  // Множитель YaRN — единственное в растяжении, что меняет не углы, а ДЛИНУ
+  // повёрнутого вектора. Круговая проверка его не ловит: он применяется
+  // одинаково при записи и при чтении, и логиты сходятся. Поэтому сравниваются
+  // две модели, различающиеся ТОЛЬКО множителем.
+  llm::nn::ModelConfig base = small_llama();
+  base.rope_scaling = llm::ops::RopeScaling::kYarn;
+  base.rope_scaling_factor = 4.0f;
+  base.rope_original_max_position = 2048;
+  base.validate();
+
+  llm::nn::ModelConfig louder = base;
+  // Выведенный множитель здесь 0.1 * ln(4) + 1 = 1.139; заданный ставим заметно
+  // другим, чтобы разница была видна.
+  louder.rope_attention_factor = 2.0f;
+  louder.validate();
+
+  llm::nn::Model first(base, 555);
+  llm::nn::Model second(louder, 555);
+  scatter_parameters(&first, 31337);
+  scatter_parameters(&second, 31337);
+
+  const std::vector<int32_t> ids = {2, 6, 1, 9, 4, 7, 3, 5};
+  const llm::Tensor quiet = first.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor loud = second.forward(ids, 1, 8).value().contiguous();
+  double worst = 0.0;
+  double spread = 0.0;
+  for (int64_t i = 0; i < quiet.numel(); ++i) {
+    const double difference =
+        std::fabs(static_cast<double>(loud.data()[i]) - quiet.data()[i]);
+    worst = difference > worst ? difference : worst;
+    const double from_first =
+        std::fabs(static_cast<double>(quiet.data()[i]) - quiet.data()[0]);
+    spread = from_first > spread ? from_first : spread;
+  }
+  LLM_CHECK_MSG(spread > 1e-3, "логиты почти одинаковы: сравнивать нечего");
+  LLM_CHECK_MSG(worst > 0.01 * spread,
+                "множитель YaRN изменил логиты на "
+                    << worst << " при разбросе " << spread
+                    << ": он прочитан, но до поворота не доходит");
+}
+
+LLM_TEST(Hf, RopeScalingChangesTheAnswers) {
+  // Сторож непустоты для всего этапа: растяжение обязано что-то менять. Иначе
+  // круговая проверка выше сверяла бы модель, у которой поле прочитано, но ни
+  // на что не влияет.
+  llm::nn::ModelConfig plain = small_llama();
+  plain.validate();
+  llm::nn::ModelConfig stretched = plain;
+  stretched.rope_scaling = llm::ops::RopeScaling::kLinear;
+  stretched.rope_scaling_factor = 8.0f;
+  stretched.validate();
+
+  llm::nn::Model first(plain, 777);
+  llm::nn::Model second(stretched, 777);
+  // Веса одинаковы: зерно одно, а растяжение весов не добавляет. Раздаются они
+  // пошире обычной инициализации — иначе и логиты, и разница между ними
+  // оказываются порядка 1e-4, и сравнивать было бы нечего.
+  scatter_parameters(&first, 2024);
+  scatter_parameters(&second, 2024);
+  LLM_CHECK_EQ(first.parameter_count(), second.parameter_count());
+
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8};
+  const llm::Tensor without = first.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor with = second.forward(ids, 1, 8).value().contiguous();
+  LLM_CHECK_EQ(without.numel(), with.numel());
+  double worst = 0.0;
+  double spread = 0.0;
+  for (int64_t i = 0; i < without.numel(); ++i) {
+    const double difference =
+        std::fabs(static_cast<double>(with.data()[i]) - without.data()[i]);
+    worst = difference > worst ? difference : worst;
+    const double from_first =
+        std::fabs(static_cast<double>(without.data()[i]) - without.data()[0]);
+    spread = from_first > spread ? from_first : spread;
+  }
+  // Сравнение относительное: абсолютный порог здесь означал бы требование к
+  // масштабу логитов, а не к действию растяжения.
+  LLM_CHECK_MSG(spread > 1e-3, "логиты почти одинаковы: сравнивать нечего");
+  LLM_CHECK_MSG(worst > 0.01 * spread, "растяжение изменило логиты на "
+                                           << worst << " при разбросе "
+                                           << spread
+                                           << ": поле прочитано, но "
+                                              "почти ни на что не "
+                                              "влияет");
 }

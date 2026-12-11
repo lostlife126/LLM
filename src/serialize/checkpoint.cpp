@@ -11,7 +11,7 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion = 13;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 14;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -20,7 +20,8 @@ const uint32_t kVersion = 13;  // 2 — развилки, 3 — QK-норма и
                                // 10 — самостоятельная размерность головы,
                                // 11 — свободные члены у проекций q, k, v,
                                // 12 — скользящее окно внимания,
-                               // 13 — разреженный FFN
+                               // 13 — разреженный FFN,
+                               // 14 — растяжение позиций
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -111,6 +112,14 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.moe_period);
   write_pod<uint8_t>(file, config.moe_normalize_weights ? 1 : 0);
   write_pod<float>(file, config.moe_balance_coef);
+  write_pod<uint8_t>(file, static_cast<uint8_t>(config.rope_scaling));
+  write_pod<float>(file, config.rope_scaling_factor);
+  write_pod<int64_t>(file, config.rope_original_max_position);
+  write_pod<float>(file, config.rope_beta_fast);
+  write_pod<float>(file, config.rope_beta_slow);
+  write_pod<float>(file, config.rope_attention_factor);
+  write_pod<float>(file, config.rope_low_freq_factor);
+  write_pod<float>(file, config.rope_high_freq_factor);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -206,6 +215,20 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.moe_period = read_pod<int64_t>(file, path);
     config.moe_normalize_weights = read_pod<uint8_t>(file, path) != 0;
     config.moe_balance_coef = read_pod<float>(file, path);
+  }
+  if (version >= 14) {
+    // kNone и нули — растяжения нет, то есть прежнее поведение. Развилка
+    // читается через read_choice: незнакомый байт означал бы приём, которого
+    // мы не знаем, и молча считать его отсутствием растяжения нельзя.
+    config.rope_scaling = static_cast<ops::RopeScaling>(
+        read_choice(file, path, "растяжения позиций", 4));
+    config.rope_scaling_factor = read_pod<float>(file, path);
+    config.rope_original_max_position = read_pod<int64_t>(file, path);
+    config.rope_beta_fast = read_pod<float>(file, path);
+    config.rope_beta_slow = read_pod<float>(file, path);
+    config.rope_attention_factor = read_pod<float>(file, path);
+    config.rope_low_freq_factor = read_pod<float>(file, path);
+    config.rope_high_freq_factor = read_pod<float>(file, path);
   }
   config.validate();
   return config;

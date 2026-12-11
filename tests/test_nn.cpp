@@ -1310,3 +1310,222 @@ LLM_TEST(Nn, WindowBeyondTheKeysDoesNotWritePastTheRow) {
                 "раздельная цепочка на строке без видимых ключей дала не NaN "
                 "— значит исключение в ops/nn.h описано неверно");
 }
+
+// --- Растяжение позиций ---
+//
+// Ожидаемые числа посчитаны НЕЗАВИСИМО: их код расшифрован второй раз на
+// python, по тем же строкам modeling_rope_utils.py, и числа ниже — его вывод.
+// Сверка двух расшифровок ловит именно то, что здесь опасно: перепутанную
+// границу, потерянное деление, не тот знак в пандусе. Размеры выбраны так,
+// чтобы ожидаемое было круглым и читаемым: theta 10000 и восемь
+// поворачиваемых координат дают частоты 1, 0.1, 0.01, 0.001.
+
+LLM_TEST(Nn, RopeFrequenciesWithoutStretchRepeatTheLadder) {
+  llm::ops::RopeStretch none;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, none);
+  LLM_CHECK_EQ(table.size(), static_cast<std::size_t>(4));
+  const double want[4] = {1.0, 0.1, 0.01, 0.001};
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(table[i], want[i], 1e-12);
+  }
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(none), 1.0, 1e-12);
+}
+
+LLM_TEST(Nn, RopeWithTableRepeatsTheKernelBitForBit) {
+  // Таблица без растяжения обязана давать ПОБАЙТОВО то же, что ядро считает
+  // само. Это и есть обещание, что появление растяжения не изменило ни одной
+  // обученной модели: на пути без растяжения таблица не передаётся вовсе, но
+  // если бы передалась — результат тот же.
+  const llm::Tensor input = random_tensor(llm::Shape({2, 5, 8}), 7788);
+  llm::ops::RopeStretch none;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, none);
+
+  const llm::Tensor computed = llm::ops::rope(input, 3, 10000.0f, 0);
+  const llm::Tensor tabled =
+      llm::ops::rope(input, 3, 10000.0f, 0, llm::make_span(table), 1.0f);
+  LLM_CHECK_EQ(computed.numel(), tabled.numel());
+  bool any_nonzero = false;
+  for (int64_t i = 0; i < computed.numel(); ++i) {
+    any_nonzero = any_nonzero || computed.data()[i] != 0.0f;
+    LLM_CHECK_MSG(computed.data()[i] == tabled.data()[i],
+                  "элемент " << i << " разошёлся: " << computed.data()[i]
+                             << " против " << tabled.data()[i]);
+  }
+  LLM_CHECK_MSG(any_nonzero, "сравнивались нули: проверка пуста");
+}
+
+LLM_TEST(Nn, RopeLinearStretchDividesEveryFrequency) {
+  llm::ops::RopeStretch linear;
+  linear.kind = llm::ops::RopeScaling::kLinear;
+  linear.factor = 4.0f;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, linear);
+  // Все четыре частоты поделены на четыре — без исключений, в этом и грубость
+  // приёма.
+  const double want[4] = {0.25, 0.025, 0.0025, 0.00025};
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(table[i], want[i], 1e-12);
+  }
+  // Множителя у линейного растяжения нет.
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(linear), 1.0, 1e-12);
+}
+
+LLM_TEST(Nn, RopeYarnLeavesFastPairsAloneAndRampsTheRest) {
+  // Главное свойство YaRN, и именно оно отличает его от линейного растяжения:
+  // быстрые пары остаются как были, медленные делятся на factor, между ними
+  // линейный переход. При этих размерах границы перехода выходят 1 и 3, то
+  // есть пара 0 и пара 1 не меняются вовсе, пара 2 оказывается ровно
+  // посередине, пара 3 поделена целиком.
+  llm::ops::RopeStretch yarn;
+  yarn.kind = llm::ops::RopeScaling::kYarn;
+  yarn.factor = 4.0f;
+  yarn.original_max_position = 2048;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, yarn);
+  const double want[4] = {1.0, 0.1, 0.00625, 0.00025};
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(table[i], want[i], 1e-12);
+  }
+  // Пара 2 — половина между 0.01 и 0.0025, и это видно прямо в числе:
+  // 0.5 * 0.01 + 0.5 * 0.0025 = 0.00625.
+  LLM_EXPECT_NEAR(table[2], 0.5 * 0.01 + 0.5 * 0.0025, 1e-12);
+  // Множитель YaRN: 0.1 * ln(4) + 1.
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(yarn), 1.138629436, 1e-7);
+
+  // При factor <= 1 множителя нет: так в их формуле.
+  llm::ops::RopeStretch narrow = yarn;
+  narrow.factor = 1.0f;
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(narrow), 1.0, 1e-12);
+
+  // Заданный в файле множитель главнее выведенного.
+  llm::ops::RopeStretch explicit_factor = yarn;
+  explicit_factor.attention_factor = 1.5f;
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(explicit_factor), 1.5, 1e-12);
+}
+
+LLM_TEST(Nn, RopeYarnClampsTheUpperBoundByCoordinateNotByPair) {
+  // Верхняя граница перехода обрезается по rotated - 1, а не по числу пар, и
+  // это их выбор, выглядящий как путаница между номером координаты и номером
+  // пары (modeling_rope_utils.py:422, min(high, dim - 1)).
+  //
+  // Проверка нужна отдельная, потому что на предыдущем наборе чисел две
+  // обрезки неразличимы: там граница выходила ровно 3, а это и rotated - 1 за
+  // вычетом лишнего, и число пар минус один. Здесь обученное окно 131072 —
+  // настоящее длинное окно, — и граница выходит 5, то есть БОЛЬШЕ числа пар
+  // минус один. Обрежь по парам, и четвёртая частота вышла бы 0.00025 вместо
+  // 0.00075: ровно эту разницу и ловит проверка.
+  llm::ops::RopeStretch yarn;
+  yarn.kind = llm::ops::RopeScaling::kYarn;
+  yarn.factor = 4.0f;
+  yarn.original_max_position = 131072;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, yarn);
+  const double want[4] = {1.0, 0.1, 0.01, 0.00075};
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(table[i], want[i], 1e-12);
+  }
+  // Сторож: это НЕ то, что вышло бы при обрезке по числу пар.
+  LLM_CHECK_MSG(std::fabs(table[3] - 0.00025) > 1e-9,
+                "четвёртая частота совпала с обрезкой по парам — проверка "
+                "ничего не различает");
+}
+
+LLM_TEST(Nn, RopeLlama3SmoothsByWavelength) {
+  // У llama3 переход считается по ДЛИНЕ ВОЛНЫ пары, а не по её номеру.
+  // При обученном окне 8192 и границах 1 и 4 длины волн выходят 8192 и 2048:
+  // первые три пары быстрее второй границы и остаются как есть, а четвёртая
+  // попадает в переход.
+  llm::ops::RopeStretch llama;
+  llama.kind = llm::ops::RopeScaling::kLlama3;
+  llama.factor = 8.0f;
+  llama.low_freq_factor = 1.0f;
+  llama.high_freq_factor = 4.0f;
+  llama.original_max_position = 8192;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, llama);
+  const double want[4] = {1.0, 0.1, 0.01, 0.000213607544};
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(table[i], want[i], 1e-9);
+  }
+  // Сторож непустоты: четвёртая пара действительно изменилась, а не совпала с
+  // исходной частотой случайно.
+  LLM_CHECK_MSG(table[3] < 0.001 * 0.9,
+                "четвёртая пара не изменилась: " << table[3]);
+  LLM_EXPECT_NEAR(llm::ops::rope_magnitude(llama), 1.0, 1e-12);
+}
+
+LLM_TEST(Nn, RopeMagnitudeScalesTheRotatedPartOnly) {
+  // Множитель умножает повёрнутую часть и НЕ умножает хвост. При частичном
+  // повороте это различимо, и перепутать легко: свернуть множитель в масштаб
+  // внимания было бы тем же самым только при полном повороте.
+  const llm::Tensor input = llm::Tensor::full(llm::Shape({1, 1, 6}), 1.0f);
+  llm::ops::RopeStretch none;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 4, none);
+  const llm::Tensor plain =
+      llm::ops::rope(input, 1, 10000.0f, 4, llm::make_span(table), 1.0f);
+  const llm::Tensor scaled =
+      llm::ops::rope(input, 1, 10000.0f, 4, llm::make_span(table), 2.0f);
+
+  for (int64_t i = 0; i < 4; ++i) {
+    LLM_EXPECT_NEAR(scaled.data()[i], 2.0 * plain.data()[i], 1e-6);
+  }
+  // Хвост — без множителя, и он равен входу.
+  for (int64_t i = 4; i < 6; ++i) {
+    LLM_EXPECT_NEAR(scaled.data()[i], 1.0, 1e-6);
+    LLM_EXPECT_NEAR(plain.data()[i], 1.0, 1e-6);
+  }
+}
+
+LLM_TEST(Nn, RopeBackwardKeepsTheMagnitudeNotItsInverse) {
+  // Обратный проход — транспонированное преобразование, а не обратное. У
+  // поворота с множителем m транспонированное есть m * R^T, то есть множитель
+  // ТОТ ЖЕ. Проверяется прямо: применить вперёд с множителем, потом назад с
+  // ним же — выйдет исходное, умноженное на m^2, потому что R^T R = I.
+  const llm::Tensor input = random_tensor(llm::Shape({1, 3, 4}), 4242);
+  llm::ops::RopeStretch none;
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 4, none);
+  const llm::Tensor forward =
+      llm::ops::rope(input, 2, 10000.0f, 0, llm::make_span(table), 2.0f);
+  const llm::Tensor back = llm::ops::rope_backward(forward, 2, 10000.0f, 0,
+                                                   llm::make_span(table), 2.0f);
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    LLM_EXPECT_NEAR(back.data()[i], 4.0 * input.data()[i], 1e-4);
+  }
+}
+
+LLM_TEST(Nn, RopeFrequenciesRefuseWhatTheyCannotCompute) {
+  llm::ops::RopeStretch yarn;
+  yarn.kind = llm::ops::RopeScaling::kYarn;
+  // Множитель не задан.
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, yarn));
+  yarn.factor = 4.0f;
+  // Обученное окно не задано, а от него зависит вся лестница.
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, yarn));
+
+  llm::ops::RopeStretch llama;
+  llama.kind = llm::ops::RopeScaling::kLlama3;
+  llama.factor = 8.0f;
+  llama.original_max_position = 8192;
+  // Границы перехода не заданы.
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, llama));
+  llama.low_freq_factor = 4.0f;
+  llama.high_freq_factor = 4.0f;
+  // Совпавшие границы делили бы на нуль.
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, llama));
+
+  // Нечётное и нулевое число поворачиваемых координат.
+  llm::ops::RopeStretch none;
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 7, none));
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 0, none));
+
+  // И таблица не того размера — отказ в ядре.
+  const llm::Tensor input = llm::Tensor::zeros(llm::Shape({1, 2, 8}));
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 4, none);
+  LLM_EXPECT_THROWS(
+      llm::ops::rope(input, 0, 10000.0f, 0, llm::make_span(table), 1.0f));
+}

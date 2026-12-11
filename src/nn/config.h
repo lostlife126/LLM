@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <string>
 
+#include "ops/rope.h"
+
 namespace llm {
 namespace nn {
 
@@ -86,6 +88,40 @@ struct ModelConfig {
   // при каждом обращении и зависели от округления там, где от него зависеть
   // нечему. Долю разрешает импорт, один раз, и записывает результат.
   int64_t rope_rotary_dim = 0;
+
+  // Растяжение позиций: как менять лестницу частот, чтобы запустить модель на
+  // окне длиннее обученного. Разбор приёмов — у RopeScaling в ops/rope.h, где
+  // живёт и сама математика.
+  //
+  // Поля плоские, а не структурой, по той же причине, что и все остальные: их
+  // сравнивает operator==, их пишет чекпоинт, и вложенная структура усложнила
+  // бы и то и другое. Структуру для вызова ядра собирает rope_stretch().
+  //
+  // kNone — растяжения нет, и это значение по умолчанию: так устроены все
+  // модели, обучаемые здесь с нуля.
+  ops::RopeScaling rope_scaling = ops::RopeScaling::kNone;
+
+  // Во сколько раз растягивается окно. Ноль — не задано.
+  float rope_scaling_factor = 0.0f;
+
+  // Окно, на котором модель обучена. НЕ наше окно: max_seq_len задаётся
+  // снаружи и бывает короче, а лестница частот зависит от обученного. Путать
+  // их нельзя — при нашем окне 512 вместо обученных 131072 растяжение
+  // посчиталось бы по совершенно другим границам.
+  int64_t rope_original_max_position = 0;
+
+  // Границы перехода у YaRN, в оборотах на обученном окне. Нули раскрываются
+  // их значениями по умолчанию: 32 и 1.
+  float rope_beta_fast = 0.0f;
+  float rope_beta_slow = 0.0f;
+
+  // Множитель повёрнутого вектора у YaRN. Ноль означает «вывести из
+  // множителя растяжения» по их формуле.
+  float rope_attention_factor = 0.0f;
+
+  // Границы перехода у llama3, в долях обученного окна. Нули — не задано.
+  float rope_low_freq_factor = 0.0f;
+  float rope_high_freq_factor = 0.0f;
 
   float norm_eps = 1e-5f;
   float init_std = 0.02f;
@@ -401,6 +437,26 @@ struct ModelConfig {
     return layer >= full_attention_layers ? sliding_window : 0;
   }
 
+  // Параметры растяжения в том виде, в каком их ждёт ядро.
+  ops::RopeStretch rope_stretch() const {
+    ops::RopeStretch stretch;
+    stretch.kind = rope_scaling;
+    stretch.factor = rope_scaling_factor;
+    stretch.original_max_position = rope_original_max_position;
+    stretch.beta_fast = rope_beta_fast;
+    stretch.beta_slow = rope_beta_slow;
+    stretch.attention_factor = rope_attention_factor;
+    stretch.low_freq_factor = rope_low_freq_factor;
+    stretch.high_freq_factor = rope_high_freq_factor;
+    return stretch;
+  }
+
+  // Сколько первых координат головы поворачивается. Ноль в поле означает всю
+  // голову, и раскрывается он здесь: таблице частот нужно конкретное число.
+  int64_t rotary_width() const {
+    return rope_rotary_dim != 0 ? rope_rotary_dim : head_dim();
+  }
+
   int64_t head_dim() const {
     return attention_head_dim != 0 ? attention_head_dim : d_model / n_heads;
   }
@@ -504,7 +560,7 @@ struct ModelConfig {
 // Полной защиты в C++14 без рефлексии не выходит, а эта ловит подавляющее
 // большинство случаев и стоит одну строку.
 //
-// Число получено сборкой, а не подсчётом на бумаге: 20 int64, 6 float, 3
+// Число получено сборкой, а не подсчётом на бумаге: 21 int64, 11 float, 4
 // перечисления и 7 bool с выравниванием на восемь, плюс отступ выравнивания
 // перед rope_rotary_dim — он стоит между двумя float, и переставлять его к
 // прочим int64 ради восьми байт значило бы увести поле от того места, где его
@@ -530,7 +586,11 @@ struct ModelConfig {
 // moe_normalize_weights, лёг в зазор от шестого и сам по себе не изменил бы
 // ничего. Коэффициент балансировки добавил восемь: четыре своих и четыре
 // отступа до кратности восьми.
-static_assert(sizeof(ModelConfig) == 240,
+//
+// Поля растяжения позиций — восемь полей, 36 байт, — добавили 32: четыре из
+// них легли в отступ, оставшийся от коэффициента балансировки. Сторож
+// сработал, 240 стало 272.
+static_assert(sizeof(ModelConfig) == 272,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

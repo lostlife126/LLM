@@ -1012,6 +1012,52 @@ std::string hf_config_json(const nn::ModelConfig& config) {
         << ",\n";
   }
   out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
+  if (config.rope_scaling != ops::RopeScaling::kNone) {
+    // Растяжение пишется вложенным объектом — иначе его числа не отличить от
+    // полей верхнего уровня. Имя rope_parameters, а не rope_scaling: у них это
+    // одно и то же поле, но нынешняя версия transformers записывает первое, а
+    // второе объявлено устаревшим (configuration_utils.py:730-735). Читаем мы
+    // оба.
+    //
+    // Поворот theta при этом остаётся снаружи, рядом с прочими полями: наш
+    // разбор ищет его сначала внутри объекта, потом снаружи, а их разбор
+    // переносит внутрь сам.
+    out << "  \"rope_parameters\": {\"rope_type\": \"";
+    if (config.rope_scaling == ops::RopeScaling::kLinear) {
+      out << "linear";
+    } else if (config.rope_scaling == ops::RopeScaling::kYarn) {
+      out << "yarn";
+    } else {
+      out << "llama3";
+    }
+    out << "\", \"factor\": " << exact_float(config.rope_scaling_factor);
+    if (config.rope_original_max_position != 0) {
+      out << ", \"original_max_position_embeddings\": "
+          << config.rope_original_max_position;
+    }
+    // Нули не пишутся: у них это «поле опущено», и значение по умолчанию
+    // подставляется при чтении. Напиши нуль — и прочитался бы нуль как
+    // заданное число, а он не значит ничего осмысленного.
+    if (config.rope_beta_fast != 0.0f) {
+      out << ", \"beta_fast\": " << exact_float(config.rope_beta_fast);
+    }
+    if (config.rope_beta_slow != 0.0f) {
+      out << ", \"beta_slow\": " << exact_float(config.rope_beta_slow);
+    }
+    if (config.rope_attention_factor != 0.0f) {
+      out << ", \"attention_factor\": "
+          << exact_float(config.rope_attention_factor);
+    }
+    if (config.rope_low_freq_factor != 0.0f) {
+      out << ", \"low_freq_factor\": "
+          << exact_float(config.rope_low_freq_factor);
+    }
+    if (config.rope_high_freq_factor != 0.0f) {
+      out << ", \"high_freq_factor\": "
+          << exact_float(config.rope_high_freq_factor);
+    }
+    out << "},\n";
+  }
   out << "  \"rope_theta\": " << exact_float(config.rope_theta) << ",\n";
   if (moe) {
     out << "  \"router_aux_loss_coef\": "

@@ -45,9 +45,8 @@ const char* const kHarmlessFields[] = {
     "dtype",                 // новое имя того же поля
     "transformers_version",  //
     "use_cache",  // относится к реализации, не к модели
-    "_name_or_path",            //
-    "max_position_embeddings",  // окно задаём мы, см. заголовок
-    "is_llama_config",          // помета SmolLM
+    "_name_or_path",    //
+    "is_llama_config",  // помета SmolLM
 };
 
 bool is_harmless(const std::string& name) {
@@ -87,8 +86,8 @@ bool truthy(const JsonValue& value) {
 // переносит верхние внутрь (standardize_rope_params в
 // transformers/modeling_rope_utils.py:823), то есть читать нужно оба вида, и
 // вложенное главнее.
-JsonValue rope_parameter(const JsonValue& root, const char* name) {
-  const JsonValue nested = root.find("rope_parameters");
+JsonValue rope_parameter(const JsonValue& nested, const JsonValue& root,
+                         const char* name) {
   if (nested.defined() && nested.is_object()) {
     const JsonValue inner = nested.find(name);
     if (given(inner)) {
@@ -593,35 +592,86 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
 
   // --- поворот ---
 
+  // Описание поворота живёт в одном объекте под двумя именами:
+  // rope_parameters — нынешнее, rope_scaling — прежнее. У них это буквально
+  // одно и то же поле: rope_scaling объявлено свойством, читающим и пишущим
+  // rope_parameters (configuration_utils.py:726-735). Поэтому читаются оба, а
+  // файл с ОБОИМИ отвергается: какое из них настоящее, решать не нам.
   const JsonValue parameters = take("rope_parameters");
+  const JsonValue scaling_object = take("rope_scaling");
+  LLM_CHECK_MSG(!(given(parameters) && given(scaling_object)),
+                origin << ": заданы и rope_parameters, и rope_scaling. У них "
+                          "это одно и то же поле под двумя именами, и какое "
+                          "из двух описаний настоящее — не нам решать");
+  const JsonValue rope_object = given(parameters) ? parameters : scaling_object;
   consumed.push_back("rope_theta");
   consumed.push_back("partial_rotary_factor");
-  if (given(parameters)) {
-    LLM_CHECK_MSG(parameters.is_object(),
-                  origin << ": rope_parameters не объект");
-    // Внутри rope_parameters порядок тот же, что снаружи: всё, чего мы не
-    // разбираем, останавливает загрузку. Растяжение позиций живёт именно
-    // здесь, и пропустить его молча значило бы получить модель, которая на
-    // длинном входе ведёт себя не так, как задумана.
-    for (std::size_t i = 0; i < parameters.size(); ++i) {
-      const std::string name = parameters.key_at(i);
-      LLM_CHECK_MSG(name == "rope_theta" || name == "rope_type" ||
-                        name == "partial_rotary_factor",
-                    origin << ": в rope_parameters поле \"" << name
-                           << "\", которого мы не разбираем. Если это "
-                              "растяжение позиций, то без него модель на "
-                              "длинных входах поведёт себя не так, как "
-                              "задумано");
+
+  // Обученное окно нужно растяжению, и берётся оно из файла, а НЕ из нашего
+  // max_seq_len: наше окно задаётся снаружи и бывает короче. Их разбор при
+  // отсутствии поля original_max_position_embeddings подставляет сюда именно
+  // max_position_embeddings (modeling_rope_utils.py:852-858).
+  const JsonValue declared_window = take("max_position_embeddings");
+
+  std::string rope_type = "default";
+  if (given(rope_object)) {
+    LLM_CHECK_MSG(rope_object.is_object(),
+                  origin << ": описание поворота не объект");
+    // Внутри порядок тот же, что снаружи: всё, чего мы не разбираем,
+    // останавливает загрузку.
+    for (std::size_t i = 0; i < rope_object.size(); ++i) {
+      const std::string name = rope_object.key_at(i);
+      const bool known =
+          name == "rope_theta" || name == "rope_type" || name == "type" ||
+          name == "partial_rotary_factor" || name == "factor" ||
+          name == "original_max_position_embeddings" || name == "beta_fast" ||
+          name == "beta_slow" || name == "attention_factor" ||
+          name == "low_freq_factor" || name == "high_freq_factor" ||
+          name == "truncate";
+      LLM_CHECK_MSG(known, origin << ": в описании поворота поле \"" << name
+                                  << "\", которого мы не разбираем. Если это "
+                                     "растяжение позиций, то без него модель "
+                                     "на длинных входах поведёт себя не так, "
+                                     "как задумано");
     }
-    const JsonValue rope_type = parameters.find("rope_type");
-    if (given(rope_type)) {
-      LLM_CHECK_MSG(rope_type.text() == "default",
-                    origin << ": rope_type=\"" << rope_type.text()
-                           << "\", а у нас только обычный поворот");
+    // Имя приёма у них бывает под двумя ключами: rope_type — нынешний, type —
+    // прежний (modeling_rope_utils.py:842).
+    const JsonValue kind = rope_object.find("rope_type");
+    const JsonValue old_kind = rope_object.find("type");
+    if (given(kind)) {
+      rope_type = kind.text();
+    } else if (given(old_kind)) {
+      rope_type = old_kind.text();
     }
+
+    // Числа растяжения при обычном повороте ни на что не влияют: их код их
+    // не читает вовсе. Молча пропустить их значило бы принять файл, автор
+    // которого рассчитывал на растяжение, и отдать ему модель без него.
+    if (rope_type == "default") {
+      const char* const stretch_fields[] = {
+          "factor",           "original_max_position_embeddings",
+          "beta_fast",        "beta_slow",
+          "attention_factor", "low_freq_factor",
+          "high_freq_factor", "truncate"};
+      const std::size_t count =
+          sizeof(stretch_fields) / sizeof(stretch_fields[0]);
+      for (std::size_t i = 0; i < count; ++i) {
+        LLM_CHECK_MSG(!given(rope_object.find(stretch_fields[i])),
+                      origin << ": задано поле \"" << stretch_fields[i]
+                             << "\", но приём растяжения не выбран — "
+                                "rope_type остался обычным, и число ни на что "
+                                "не влияет");
+      }
+    }
+
+    const JsonValue truncate = rope_object.find("truncate");
+    LLM_CHECK_MSG(!given(truncate) || truncate.boolean(),
+                  origin << ": truncate=false. Это отказ от округления границ "
+                            "перехода у YaRN, и у нас границы округляются "
+                            "всегда — как в их коде по умолчанию");
   }
 
-  const JsonValue theta = rope_parameter(root, "rope_theta");
+  const JsonValue theta = rope_parameter(rope_object, root, "rope_theta");
   model.rope_theta =
       given(theta) ? static_cast<float>(theta.number()) : 10000.0f;
 
@@ -629,7 +679,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // лестницы частот у нас — число ПОВОРАЧИВАЕМЫХ координат, а не размерность
   // головы (ops/rope.cpp), и это то место, где ошибка даёт работающую модель
   // с неправильными ответами.
-  const JsonValue partial = rope_parameter(root, "partial_rotary_factor");
+  const JsonValue partial =
+      rope_parameter(rope_object, root, "partial_rotary_factor");
   // Четверть — значение по умолчанию только у Qwen3.5
   // (configuration_qwen3_5.py:110, setdefault в __post_init__). У Qwen3 и у
   // Llama поворот полный, если в файле не сказано иное.
@@ -640,6 +691,112 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   LLM_CHECK_MSG(
       factor > 0.0 && factor <= 1.0,
       origin << ": partial_rotary_factor=" << factor << " вне (0, 1]");
+
+  // --- растяжение позиций ---
+
+  if (rope_type != "default") {
+    // Приёмы, которых у нас нет, называются по отдельности: по сообщению
+    // должно быть видно, чего именно не хватает, а не «что-то не то».
+    LLM_CHECK_MSG(rope_type != "dynamic",
+                  origin << ": rope_type=\"dynamic\". У них основание поворота "
+                            "зависит от ТЕКУЩЕЙ длины последовательности и "
+                            "пересчитывается по ходу генерации "
+                            "(modeling_rope_utils.py:329-342), то есть "
+                            "постоянной таблицы частот не существует. У нас "
+                            "таблица считается один раз, и подогнать это молча "
+                            "нельзя");
+    LLM_CHECK_MSG(rope_type != "longrope",
+                  origin << ": rope_type=\"longrope\". Там множитель задаётся "
+                            "списком на каждую пару координат отдельно, а у "
+                            "нас растяжение описывается числами, а не "
+                            "списком");
+    LLM_CHECK_MSG(
+        rope_type == "linear" || rope_type == "yarn" || rope_type == "llama3",
+        origin << ": rope_type=\"" << rope_type
+               << "\", а растягивать позиции мы умеем тремя "
+                  "способами: \"linear\", \"yarn\" и \"llama3\"");
+
+    LLM_CHECK_MSG(model.position == nn::PositionKind::kRope,
+                  origin << ": задано растяжение позиций, но поворот не выбран "
+                            "способом кодирования позиции");
+
+    const JsonValue factor = rope_object.find("factor");
+    LLM_CHECK_MSG(given(factor), origin << ": при rope_type=\"" << rope_type
+                                        << "\" не задан factor");
+    model.rope_scaling_factor = static_cast<float>(factor.number());
+    LLM_CHECK_MSG(model.rope_scaling_factor > 0.0f,
+                  origin << ": factor=" << model.rope_scaling_factor
+                         << " должен быть положительным");
+
+    if (rope_type == "linear") {
+      model.rope_scaling = ops::RopeScaling::kLinear;
+      // Линейному приёму ничего, кроме множителя, не нужно, и поля прочих
+      // приёмов у него означают, что приём другой.
+      LLM_CHECK_MSG(!given(rope_object.find("beta_fast")) &&
+                        !given(rope_object.find("beta_slow")) &&
+                        !given(rope_object.find("attention_factor")) &&
+                        !given(rope_object.find("low_freq_factor")) &&
+                        !given(rope_object.find("high_freq_factor")),
+                    origin << ": при rope_type=\"linear\" заданы поля других "
+                              "приёмов — они ни на что не влияют");
+    } else {
+      // Обученное окно: сначала своё поле, потом max_position_embeddings —
+      // ровно так подставляют они (modeling_rope_utils.py:852-858).
+      const JsonValue trained =
+          rope_object.find("original_max_position_embeddings");
+      if (given(trained)) {
+        model.rope_original_max_position = trained.integer();
+      } else {
+        LLM_CHECK_MSG(given(declared_window),
+                      origin << ": при rope_type=\"" << rope_type
+                             << "\" нет ни original_max_position_embeddings, "
+                                "ни max_position_embeddings, а обученное окно "
+                                "нужно: от него зависит вся лестница частот");
+        model.rope_original_max_position = declared_window.integer();
+      }
+      LLM_CHECK_MSG(model.rope_original_max_position > 0,
+                    origin << ": обученное окно "
+                           << model.rope_original_max_position
+                           << " должно быть положительным");
+    }
+
+    if (rope_type == "yarn") {
+      model.rope_scaling = ops::RopeScaling::kYarn;
+      const JsonValue beta_fast = rope_object.find("beta_fast");
+      const JsonValue beta_slow = rope_object.find("beta_slow");
+      const JsonValue attention = rope_object.find("attention_factor");
+      if (given(beta_fast)) {
+        model.rope_beta_fast = static_cast<float>(beta_fast.number());
+      }
+      if (given(beta_slow)) {
+        model.rope_beta_slow = static_cast<float>(beta_slow.number());
+      }
+      if (given(attention)) {
+        model.rope_attention_factor = static_cast<float>(attention.number());
+      }
+      LLM_CHECK_MSG(!given(rope_object.find("low_freq_factor")) &&
+                        !given(rope_object.find("high_freq_factor")),
+                    origin << ": при rope_type=\"yarn\" заданы границы "
+                              "low_freq_factor и high_freq_factor — это числа "
+                              "llama3, и здесь они ни на что не влияют");
+    }
+
+    if (rope_type == "llama3") {
+      model.rope_scaling = ops::RopeScaling::kLlama3;
+      const JsonValue low = rope_object.find("low_freq_factor");
+      const JsonValue high = rope_object.find("high_freq_factor");
+      LLM_CHECK_MSG(given(low) && given(high),
+                    origin << ": при rope_type=\"llama3\" нужны обе границы, "
+                              "low_freq_factor и high_freq_factor");
+      model.rope_low_freq_factor = static_cast<float>(low.number());
+      model.rope_high_freq_factor = static_cast<float>(high.number());
+      LLM_CHECK_MSG(!given(rope_object.find("beta_fast")) &&
+                        !given(rope_object.find("beta_slow")) &&
+                        !given(rope_object.find("attention_factor")),
+                    origin << ": при rope_type=\"llama3\" заданы числа YaRN — "
+                              "здесь они ни на что не влияют");
+    }
+  }
 
   // --- то, чего мы не умеем: отказ с указанием поля ---
 
@@ -664,12 +821,6 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   LLM_CHECK_MSG(
       !truthy(mlp_bias),
       origin << ": mlp_bias=true, а у нас линейные слои без свободных членов");
-
-  const JsonValue scaling = take("rope_scaling");
-  LLM_CHECK_MSG(!given(scaling),
-                origin << ": задано rope_scaling. Это растяжение позиций ради "
-                          "длинного контекста, и без него модель на длинных "
-                          "входах поведёт себя не так, как задумано");
 
   // rope_interleaved — то самое различие в раскладке каналов, из-за которого
   // веса запросов и ключей приходится переставлять. Llama в transformers

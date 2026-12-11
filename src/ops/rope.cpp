@@ -11,7 +11,8 @@ namespace ops {
 namespace {
 
 Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
-                      int64_t rotary_dim, bool inverse) {
+                      int64_t rotary_dim, bool inverse,
+                      Span<const double> frequencies, float magnitude) {
   LLM_CHECK_MSG(input.rank() >= 2, "RoPE нужны оси позиции и координаты");
   const int64_t head_dim = input.dim(-1);
   const int64_t sequence = input.dim(-2);
@@ -48,6 +49,10 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
   }
   const int64_t pairs = rotated / 2;
   const int64_t blocks = input.numel() / (sequence * head_dim);
+  LLM_CHECK_MSG(frequencies.empty() ||
+                    frequencies.size() == static_cast<std::size_t>(pairs),
+                "в таблице частот " << frequencies.size()
+                                    << " значений, а пар координат " << pairs);
 
   // Синусы и косинусы считаются один раз на (позицию, пару), а не на каждый
   // элемент.
@@ -64,16 +69,32 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
     // Разбор того, почему это не одно и то же, стоит в rope.h; при полном
     // повороте rotated равен head_dim, и выражение совпадает с прежним
     // побитово.
-    const double exponent =
-        -2.0 * static_cast<double>(pair) / static_cast<double>(rotated);
-    const double frequency = std::pow(static_cast<double>(theta), exponent);
+    //
+    // Готовая таблица — это растяжение позиций: частоты там те же по смыслу,
+    // но посчитаны не из одного theta. Выражение ниже оставлено на месте, а не
+    // заменено вызовом rope_frequencies для всех случаев, ровно затем, чтобы
+    // путь без растяжения остался побитово прежним: он и есть у всех обученных
+    // до сих пор моделей.
+    double frequency = 0.0;
+    if (frequencies.empty()) {
+      const double exponent =
+          -2.0 * static_cast<double>(pair) / static_cast<double>(rotated);
+      frequency = std::pow(static_cast<double>(theta), exponent);
+    } else {
+      frequency = frequencies[static_cast<std::size_t>(pair)];
+    }
     for (int64_t step = 0; step < sequence; ++step) {
       const double angle =
           static_cast<double>(step + position_offset) * frequency;
       const std::size_t index = static_cast<std::size_t>(step * pairs + pair);
-      cosines[index] = static_cast<float>(std::cos(angle));
+      // Множитель сворачивается в косинус с синусом — так же, как у них
+      // (modeling_rope_utils.py: cos = emb.cos() * attention_scaling). При
+      // единице умножение ничего не меняет даже в младших разрядах: умножение
+      // float на 1.0f точно.
+      cosines[index] = static_cast<float>(std::cos(angle)) * magnitude;
       sines[index] =
-          static_cast<float>(inverse ? -std::sin(angle) : std::sin(angle));
+          static_cast<float>(inverse ? -std::sin(angle) : std::sin(angle)) *
+          magnitude;
     }
   }
 
@@ -106,14 +127,175 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
 
 }  // namespace
 
+namespace {
+
+// Частоты без растяжения — то же выражение, что в ядре.
+double plain_frequency(float theta, int64_t rotated, int64_t pair) {
+  const double exponent =
+      -2.0 * static_cast<double>(pair) / static_cast<double>(rotated);
+  return std::pow(static_cast<double>(theta), exponent);
+}
+
+// YaRN: номер пары, у которой длина волны даёт ровно rotations оборотов на
+// обученном окне. Обратная формула из их кода (modeling_rope_utils.py:412-415).
+double correction_dim(double rotations, int64_t rotated, double base,
+                      double original_max_position) {
+  const double two_pi = 6.283185307179586476925286766559;
+  return static_cast<double>(rotated) *
+         std::log(original_max_position / (rotations * two_pi)) /
+         (2.0 * std::log(base));
+}
+
+}  // namespace
+
+std::vector<double> rope_frequencies(float theta, int64_t rotated,
+                                     const RopeStretch& stretch) {
+  LLM_CHECK_MSG(rotated > 0 && rotated % 2 == 0, "поворачиваемых координат "
+                                                     << rotated
+                                                     << " должно быть чётное "
+                                                        "положительное число");
+  const int64_t pairs = rotated / 2;
+  std::vector<double> out(static_cast<std::size_t>(pairs), 0.0);
+
+  if (stretch.kind == RopeScaling::kNone) {
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      out[static_cast<std::size_t>(pair)] =
+          plain_frequency(theta, rotated, pair);
+    }
+    return out;
+  }
+
+  LLM_CHECK_MSG(stretch.factor > 0.0f, "множитель растяжения "
+                                           << stretch.factor
+                                           << " должен быть положительным");
+  const double factor = static_cast<double>(stretch.factor);
+
+  if (stretch.kind == RopeScaling::kLinear) {
+    // Все частоты делятся на factor, без исключений (:187-189).
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      out[static_cast<std::size_t>(pair)] =
+          plain_frequency(theta, rotated, pair) / factor;
+    }
+    return out;
+  }
+
+  LLM_CHECK_MSG(stretch.original_max_position > 0,
+                "обученное окно " << stretch.original_max_position
+                                  << " должно быть положительным: от него "
+                                     "зависит вся лестница частот");
+  const double original = static_cast<double>(stretch.original_max_position);
+
+  if (stretch.kind == RopeScaling::kYarn) {
+    // Нули раскрываются их значениями по умолчанию (:407-409).
+    const double beta_fast = stretch.beta_fast != 0.0f
+                                 ? static_cast<double>(stretch.beta_fast)
+                                 : 32.0;
+    const double beta_slow = stretch.beta_slow != 0.0f
+                                 ? static_cast<double>(stretch.beta_slow)
+                                 : 1.0;
+    const double base = static_cast<double>(theta);
+
+    // Границы перехода. Порядок аргументов именно такой: beta_fast даёт НИЖНЮЮ
+    // границу, потому что больше оборотов — меньше номер пары.
+    double low = std::floor(correction_dim(beta_fast, rotated, base, original));
+    double high = std::ceil(correction_dim(beta_slow, rotated, base, original));
+    low = low > 0.0 ? low : 0.0;
+    // Верхняя граница обрезается по rotated - 1, а НЕ по числу пар, и это их
+    // выбор (:422, min(high, dim - 1)). Выглядит как путаница между номером
+    // координаты и номером пары, но воспроизводится то, что написано: иначе
+    // наклон перехода вышел бы другим.
+    const double limit = static_cast<double>(rotated - 1);
+    high = high < limit ? high : limit;
+    // Знаменатель нуль у них предотвращён сдвигом верхней границы (:429-431).
+    if (low == high) {
+      high += 0.001;
+    }
+
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      const double extrapolation = plain_frequency(theta, rotated, pair);
+      const double interpolation = extrapolation / factor;
+      // Пандус считается по номеру ПАРЫ, хотя границы — в единицах
+      // координаты; так в их коде (linear_ramp_factor(low, high, dim // 2)).
+      const double ramp = (static_cast<double>(pair) - low) / (high - low);
+      const double clamped = ramp < 0.0 ? 0.0 : (ramp > 1.0 ? 1.0 : ramp);
+      // 1 - ramp — доля ЭКСТРАПОЛЯЦИИ: у быстрых пар (малый номер) она равна
+      // единице, то есть частота остаётся прежней.
+      const double share = 1.0 - clamped;
+      out[static_cast<std::size_t>(pair)] =
+          interpolation * (1.0 - share) + extrapolation * share;
+    }
+    return out;
+  }
+
+  LLM_CHECK(stretch.kind == RopeScaling::kLlama3);
+  LLM_CHECK_MSG(
+      stretch.low_freq_factor > 0.0f && stretch.high_freq_factor > 0.0f,
+      "границы low_freq_factor "
+          << stretch.low_freq_factor << " и high_freq_factor "
+          << stretch.high_freq_factor << " должны быть положительными");
+  LLM_CHECK_MSG(stretch.high_freq_factor != stretch.low_freq_factor,
+                "границы low_freq_factor и high_freq_factor совпадают ("
+                    << stretch.low_freq_factor
+                    << "): переход между ними делил бы на нуль");
+  {
+    // Переход считается по ДЛИНЕ ВОЛНЫ пары, а не по её номеру (:667-679).
+    const double low_factor = static_cast<double>(stretch.low_freq_factor);
+    const double high_factor = static_cast<double>(stretch.high_freq_factor);
+    const double low_wavelength = original / low_factor;
+    const double high_wavelength = original / high_factor;
+    const double two_pi = 6.283185307179586476925286766559;
+
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      const double frequency = plain_frequency(theta, rotated, pair);
+      const double wavelength = two_pi / frequency;
+      double result = frequency;
+      if (wavelength > low_wavelength) {
+        // Медленные пары: делятся на factor целиком.
+        result = frequency / factor;
+      } else if (wavelength >= high_wavelength) {
+        // Середина: плавный переход. Умышленно повторяется их порядок —
+        // сглаживание считается от УЖЕ поделённой частоты только в одном
+        // слагаемом, и переписать это «понятнее» значило бы посчитать другое.
+        const double smooth =
+            (original / wavelength - low_factor) / (high_factor - low_factor);
+        result = (1.0 - smooth) * frequency / factor + smooth * frequency;
+      }
+      // Быстрые пары (wavelength < high_wavelength) остаются как были.
+      out[static_cast<std::size_t>(pair)] = result;
+    }
+  }
+  return out;
+}
+
+float rope_magnitude(const RopeStretch& stretch) {
+  if (stretch.kind != RopeScaling::kYarn) {
+    return 1.0f;
+  }
+  if (stretch.attention_factor != 0.0f) {
+    return stretch.attention_factor;
+  }
+  // Формула из статьи, как у них: 0.1 * log(factor) + 1, и единица при
+  // factor <= 1 (modeling_rope_utils.py:346-350). Поля mscale и mscale_all_dim
+  // здесь не участвуют — они есть только у DeepSeek, и чтение их отвергает.
+  const double factor = static_cast<double>(stretch.factor);
+  if (factor <= 1.0) {
+    return 1.0f;
+  }
+  return static_cast<float>(0.1 * std::log(factor) + 1.0);
+}
+
 Tensor rope(const Tensor& input, int64_t position_offset, float theta,
-            int64_t rotary_dim) {
-  return apply_rotation(input, position_offset, theta, rotary_dim, false);
+            int64_t rotary_dim, Span<const double> frequencies,
+            float magnitude) {
+  return apply_rotation(input, position_offset, theta, rotary_dim, false,
+                        frequencies, magnitude);
 }
 
 Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
-                     float theta, int64_t rotary_dim) {
-  return apply_rotation(grad_output, position_offset, theta, rotary_dim, true);
+                     float theta, int64_t rotary_dim,
+                     Span<const double> frequencies, float magnitude) {
+  return apply_rotation(grad_output, position_offset, theta, rotary_dim, true,
+                        frequencies, magnitude);
 }
 
 }  // namespace ops

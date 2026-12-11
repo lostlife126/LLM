@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "autograd/node.h"
+#include "core/span.h"
 
 namespace llm {
 namespace autograd {
@@ -68,8 +69,14 @@ Var embedding(const Var& weight, const std::vector<int32_t>& ids);
 
 // Поворотное кодирование позиции. Обучаемых весов нет, но градиент через него
 // проходит — и поворачивается обратно.
+// frequencies — таблица частот при растяжении позиций; пустая означает
+// «посчитать из theta». Таблица КОПИРУЕТСЯ в замыкание обратного прохода, а не
+// запоминается видом: вид указывал бы на буфер вызывающего, а лента живёт до
+// backward, то есть дольше вызова.
 Var rope(const Var& input, int64_t position_offset, float theta,
-         int64_t rotary_dim = 0);
+         int64_t rotary_dim = 0,
+         Span<const double> frequencies = Span<const double>(),
+         float magnitude = 1.0f);
 
 // Функция потерь: скаляр, от которого идёт обратный проход всего обучения.
 Var cross_entropy(const Var& logits, const std::vector<int32_t>& targets);

@@ -1,6 +1,7 @@
 #include "autograd/nn.h"
 
 #include <utility>
+#include <vector>
 
 #include "core/check.h"
 #include "ops/causal_conv.h"
@@ -374,18 +375,23 @@ Var embedding(const Var& weight, const std::vector<int32_t>& ids) {
 }
 
 Var rope(const Var& input, int64_t position_offset, float theta,
-         int64_t rotary_dim) {
-  Tensor value = ops::rope(input.value(), position_offset, theta, rotary_dim);
+         int64_t rotary_dim, Span<const double> frequencies, float magnitude) {
+  Tensor value = ops::rope(input.value(), position_offset, theta, rotary_dim,
+                           frequencies, magnitude);
   if (!tracking(input)) {
     return Var::constant(std::move(value));
   }
   const NodePtr node = input.node();
-  return Var::from_op(
-      std::move(value), "rope", {node},
-      [node, position_offset, theta, rotary_dim](const Tensor& grad) {
-        node->accumulate(
-            ops::rope_backward(grad, position_offset, theta, rotary_dim));
-      });
+  // Копия таблицы, а не вид на неё: лента переживает вызов, а буфер
+  // вызывающего — не обязан.
+  const std::vector<double> saved(frequencies.begin(), frequencies.end());
+  return Var::from_op(std::move(value), "rope", {node},
+                      [node, position_offset, theta, rotary_dim, saved,
+                       magnitude](const Tensor& grad) {
+                        node->accumulate(ops::rope_backward(
+                            grad, position_offset, theta, rotary_dim,
+                            make_span(saved), magnitude));
+                      });
 }
 
 Var z_loss(const Var& logits) {
