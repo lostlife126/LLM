@@ -148,6 +148,31 @@ std::vector<ModelConfig> all_variants() {
   moe_mixed.moe_shared_hidden = 6;
   variants.push_back(moe_mixed);
 
+  // Развилки роутера DeepSeek-V3, по одной. Сигмоидный роутер добавляет сдвиг
+  // (параметр без градиента), и через подсчёт параметров и чекпоинт он
+  // проходит отдельно от остальных; групповой выбор и множитель весов весов не
+  // добавляют, но меняют ответы.
+  ModelConfig moe_sigmoid = moe;
+  moe_sigmoid.moe_sigmoid_router = true;
+  moe_sigmoid.moe_normalize_weights = true;
+  moe_sigmoid.moe_groups = 2;
+  moe_sigmoid.moe_top_groups = 1;
+  moe_sigmoid.moe_routed_scale = 2.5f;
+  moe_sigmoid.moe_bias_rate = 0.01f;
+  variants.push_back(moe_sigmoid);
+
+  // Плотный первый слой при периоде один: в стеке оба вида FFN, но по другой
+  // причине, чем у периода два.
+  ModelConfig moe_first_dense = moe;
+  moe_first_dense.moe_first_dense = 1;
+  variants.push_back(moe_first_dense);
+
+  // Общий эксперт без сигмоидного вентиля (DeepSeek): вентиль — отдельный
+  // тензор, и без него набор весов другой.
+  ModelConfig moe_ungated = moe_mixed;
+  moe_ungated.moe_shared_gate = false;
+  variants.push_back(moe_ungated);
+
   // Растяжение позиций — три приёма. Весов оно не добавляет вовсе, зато меняет
   // ответы, поэтому через подсчёт параметров и чекпоинт все три обязаны
   // проходить.
@@ -307,6 +332,16 @@ LLM_TEST(Variants, EveryVariantGetsGradientsEverywhere) {
 
     const std::vector<llm::nn::NamedParameter> parameters = model.parameters();
     for (std::size_t i = 0; i < parameters.size(); ++i) {
+      // Единственное исключение — сдвиг роутера на сигмоидах: это состояние,
+      // а не обучаемый вес, и градиент до него не идёт по определению.
+      // Исключение узкое: любой другой параметр без градиента — ошибка.
+      if (!parameters[i].value->requires_grad()) {
+        LLM_CHECK_MSG(
+            parameters[i].name.find(".router_bias") != std::string::npos,
+            variants[v].to_string() << ": параметр " << parameters[i].name
+                                    << " не требует градиента");
+        continue;
+      }
       LLM_CHECK_MSG(parameters[i].value->grad().defined(),
                     variants[v].to_string()
                         << ": параметр " << parameters[i].name

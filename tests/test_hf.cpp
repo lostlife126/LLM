@@ -2495,9 +2495,23 @@ LLM_TEST(Hf, SparseFfnFieldsRefusedInDenseFamilies) {
 }
 
 LLM_TEST(Hf, SparseFfnRefusesSchemesWeCannotRepresent) {
-  // Список исключений из шага одним периодом не выражается.
+  // Список исключений из шага не выражается, если это не плотные ПЕРВЫЕ слои:
+  // исключение из середины одной границей не записать.
   LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
-      qwen3_moe_config(",\"mlp_only_layers\":[0]"), "п", 512));
+      qwen3_moe_config(",\"mlp_only_layers\":[1]"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[0,2]"), "п", 512));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[0,0]"), "п", 512));
+  // А список 0..k-1 — это наши плотные первые слои, в любом порядке.
+  const HfConfig first_one = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[0]"), "п", 512);
+  LLM_CHECK_EQ(first_one.model.moe_first_dense, static_cast<int64_t>(1));
+  LLM_CHECK(!first_one.model.layer_is_sparse(0) &&
+            first_one.model.layer_is_sparse(1));
+  const HfConfig first_two = llm::serialize::parse_hf_config(
+      qwen3_moe_config(",\"mlp_only_layers\":[1,0]"), "п", 512);
+  LLM_CHECK_EQ(first_two.model.moe_first_dense, static_cast<int64_t>(2));
   // Пустой список — их значение по умолчанию, и он ничего не меняет.
   const HfConfig empty = llm::serialize::parse_hf_config(
       qwen3_moe_config(",\"mlp_only_layers\":[]"), "п", 512);
@@ -3923,4 +3937,102 @@ LLM_TEST(Hf, ForeignLayoutRefusesGemmaCombinationsItCannotWrite) {
   for (const llm::nn::ModelConfig& config : gemma_configs()) {
     LLM_CHECK(!llm::serialize::hf_config_json(config).empty());
   }
+}
+
+LLM_TEST(Hf, DenseFirstLayersTravelAsMlpOnlyLayers) {
+  // Плотные первые слои у Qwen-MoE — список mlp_only_layers = 0..k-1. Запись,
+  // чтение и веса обязаны пройти круг: у плотного слоя имена mlp.gate_proj...,
+  // у разреженного — mlp.gate.weight и эксперты, и в одном стеке есть оба вида.
+  llm::nn::ModelConfig config = small_qwen3_moe();
+  config.n_layers = 3;
+  config.moe_first_dense = 2;
+  config.validate();
+  LLM_CHECK(!config.layer_is_sparse(1) && config.layer_is_sparse(2));
+
+  const std::string json = llm::serialize::hf_config_json(config);
+  LLM_CHECK(json.find("\"mlp_only_layers\": [0, 1]") != std::string::npos);
+  const HfConfig parsed =
+      llm::serialize::parse_hf_config(json, "своё", config.max_seq_len);
+  LLM_CHECK(parsed.model == config);
+
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 616);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+  const std::string path = "/tmp/llm_hf_dense_first.safetensors";
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  llm::nn::Model restored(parsed.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, parsed, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+  const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+  float spread = 0.0f;
+  for (int64_t i = 1; i < before.numel(); ++i) {
+    spread = std::max(spread, std::fabs(before.data()[i] - before.data()[0]));
+  }
+  LLM_CHECK(spread > 1e-3f);
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK(before.data()[i] == after.data()[i]);
+  }
+
+  // Имена: у слоёв 0 и 1 плотный FFN, у слоя 2 разреженный.
+  bool dense_zero = false;
+  bool sparse_two = false;
+  bool wrong = false;
+  const std::vector<std::string> names = file.names();
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    dense_zero =
+        dense_zero || names[i] == "model.layers.0.mlp.gate_proj.weight";
+    sparse_two = sparse_two || names[i] == "model.layers.2.mlp.gate.weight";
+    wrong = wrong || names[i] == "model.layers.0.mlp.gate.weight" ||
+            names[i] == "model.layers.2.mlp.gate_proj.weight";
+  }
+  LLM_CHECK(dense_zero && sparse_two && !wrong);
+  std::remove(path.c_str());
+
+  // Qwen3.5-MoE плотных слоёв не знает вовсе.
+  llm::nn::ModelConfig hybrid = small_qwen3_moe();
+  hybrid.n_layers = 3;
+  hybrid.moe_first_dense = 1;
+  hybrid.qk_norm = true;
+  hybrid.zero_centered_norm = true;
+  hybrid.attention_output_gate = true;
+  hybrid.moe_shared_hidden = 16;
+  hybrid.ffn_hidden = hybrid.moe_hidden;
+  hybrid.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(hybrid));
+}
+
+LLM_TEST(Hf, RouterFieldsOfDeepSeekAreRefusedByQwenLayouts) {
+  // Сигмоидный роутер со сдвигом, группы, множитель и общий эксперт без вентиля
+  // в описаниях Qwen негде назвать, и молча их отбросить значило бы записать
+  // другую модель.
+  const llm::nn::ModelConfig base = small_qwen3_moe();
+  LLM_CHECK(!llm::serialize::hf_config_json(base).empty());
+
+  llm::nn::ModelConfig sigmoid = base;
+  sigmoid.moe_sigmoid_router = true;
+  sigmoid.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(sigmoid));
+
+  llm::nn::ModelConfig grouped = sigmoid;
+  grouped.moe_experts = 4;
+  grouped.moe_groups = 2;
+  grouped.moe_top_groups = 1;
+  grouped.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(grouped));
+
+  llm::nn::ModelConfig scaled = base;
+  scaled.moe_routed_scale = 2.5f;
+  scaled.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(scaled));
+
+  llm::nn::ModelConfig ungated = base;
+  ungated.moe_shared_hidden = 16;
+  ungated.moe_shared_gate = false;
+  ungated.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(ungated));
 }

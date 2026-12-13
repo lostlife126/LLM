@@ -425,6 +425,10 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     const float norm = optimizer.clip_grad_norm(config.grad_clip);
     const float learning_rate = learning_rate_at(schedule, step);
     optimizer.step(learning_rate);
+    // Сдвиг роутера обновляется ПОСЛЕ шага: правило смотрит на нагрузку,
+    // которую дал только что законченный проход, и к следующему выбору сдвиг
+    // уже новый. Без сигмоидного роутера и скорости это пустой вызов.
+    model->apply_router_bias_update();
 
     report.train_loss.push_back(loss_value);
     report.grad_norm.push_back(norm);
@@ -546,6 +550,7 @@ std::vector<float> overfit_batch(nn::Model* model,
     loss.backward();
     optimizer.clip_grad_norm(1.0f);
     optimizer.step(learning_rate);
+    model->apply_router_bias_update();
   }
   return history;
 }

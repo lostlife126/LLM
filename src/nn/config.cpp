@@ -151,9 +151,12 @@ void ModelConfig::validate() const {
                       << ", но экспертов нет — период ни на что не влияет");
     LLM_CHECK_MSG(moe_experts_per_token == 0 && moe_hidden == 0 &&
                       moe_shared_hidden == 0 && !moe_normalize_weights &&
-                      moe_balance_coef == 0.0f,
-                  "заданы размеры разреженного FFN, но экспертов нет — они ни "
-                  "на что не влияют");
+                      moe_balance_coef == 0.0f && moe_first_dense == 0 &&
+                      !moe_sigmoid_router && moe_groups == 0 &&
+                      moe_top_groups == 0 && moe_routed_scale == 1.0f &&
+                      moe_bias_rate == 0.0f && moe_shared_gate,
+                  "заданы размеры или развилки разреженного FFN, но экспертов "
+                  "нет — они ни на что не влияют");
   } else {
     LLM_CHECK_MSG(moe_period >= 1,
                   "экспертов " << moe_experts
@@ -180,6 +183,67 @@ void ModelConfig::validate() const {
                       << " отрицателен: штраф стал бы поощрением");
     LLM_CHECK_MSG(std::isfinite(moe_balance_coef),
                   "коэффициент балансировки не конечен: " << moe_balance_coef);
+
+    // Плотные первые слои: хотя бы один слой обязан остаться разреженным, иначе
+    // эксперты заведены, а ни в один слой не попали (тот же довод, что у
+    // периода).
+    LLM_CHECK_MSG(moe_first_dense >= 0 && moe_first_dense < n_layers,
+                  "плотных первых слоёв " << moe_first_dense << " при "
+                                          << n_layers << " слоях");
+    bool any_sparse = false;
+    for (int64_t layer = 0; layer < n_layers; ++layer) {
+      any_sparse = any_sparse || layer_is_sparse(layer);
+    }
+    LLM_CHECK_MSG(any_sparse, "при плотных первых слоях "
+                                  << moe_first_dense << " и периоде "
+                                  << moe_period
+                                  << " ни один слой не остаётся "
+                                     "разреженным");
+
+    // Сигмоидный роутер и всё, что к нему привязано: группы, сдвиг. Без
+    // сигмоидного роутера эти поля ничего бы не значили, и молча их
+    // принять значило бы принять модель, которая считает не то.
+    LLM_CHECK_MSG(
+        moe_groups >= 0 && moe_top_groups >= 0,
+        "числа групп отрицательны: " << moe_groups << ", " << moe_top_groups);
+    LLM_CHECK_MSG(
+        moe_sigmoid_router ||
+            (moe_groups == 0 && moe_top_groups == 0 && moe_bias_rate == 0.0f),
+        "групповой выбор и скорость сдвига заданы, а роутера на "
+        "сигмоидах нет — они ни на что не влияют");
+    if (moe_groups == 0) {
+      LLM_CHECK_MSG(moe_top_groups == 0, "задано число выбираемых групп "
+                                             << moe_top_groups
+                                             << " при нуле групп");
+    } else {
+      LLM_CHECK_MSG(moe_experts % moe_groups == 0,
+                    "экспертов " << moe_experts << " не делится на число групп "
+                                 << moe_groups);
+      const int64_t group_size = moe_experts / moe_groups;
+      // Оценка группы — сумма двух лучших оценок в ней: в группе из одного
+      // эксперта второй взять неоткуда.
+      LLM_CHECK_MSG(group_size >= 2, "в группе "
+                                         << group_size
+                                         << " эксперт: оценка группы — сумма "
+                                            "двух лучших, и второго нет");
+      LLM_CHECK_MSG(moe_top_groups >= 1 && moe_top_groups <= moe_groups,
+                    "выбираемых групп " << moe_top_groups << " при "
+                                        << moe_groups << " группах");
+      LLM_CHECK_MSG(moe_top_groups * group_size >= moe_experts_per_token,
+                    "в выбранных группах " << moe_top_groups * group_size
+                                           << " экспертов, а выбрать нужно "
+                                           << moe_experts_per_token);
+    }
+    LLM_CHECK_MSG(moe_routed_scale > 0.0f && std::isfinite(moe_routed_scale),
+                  "множитель весов экспертов " << moe_routed_scale
+                                               << " не положителен или не "
+                                                  "конечен");
+    LLM_CHECK_MSG(moe_bias_rate >= 0.0f && std::isfinite(moe_bias_rate),
+                  "скорость сдвига роутера " << moe_bias_rate
+                                             << " отрицательна или не конечна");
+    LLM_CHECK_MSG(moe_shared_gate || moe_shared_hidden > 0,
+                  "у общего эксперта нет вентиля, но и самого общего эксперта "
+                  "нет — признак ни на что не влияет");
   }
 
   // Сэндвич и пост-нормировка — два разных расположения, и вместе они не
@@ -492,6 +556,24 @@ std::string ModelConfig::to_string() const {
     if (moe_normalize_weights) {
       oss << " renorm";
     }
+    if (moe_first_dense != 0) {
+      oss << " dense_first=" << moe_first_dense;
+    }
+    if (moe_sigmoid_router) {
+      oss << " sigmoid";
+      if (moe_groups != 0) {
+        oss << " groups=" << moe_top_groups << "/" << moe_groups;
+      }
+      if (moe_bias_rate > 0.0f) {
+        oss << " bias_rate=" << moe_bias_rate;
+      }
+    }
+    if (moe_routed_scale != 1.0f) {
+      oss << " routed_scale=" << moe_routed_scale;
+    }
+    if (!moe_shared_gate) {
+      oss << " shared_ungated";
+    }
     if (moe_balance_coef > 0.0f) {
       oss << " balance=" << moe_balance_coef;
     }
@@ -651,6 +733,13 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.moe_shared_hidden == rhs.moe_shared_hidden &&
          lhs.moe_period == rhs.moe_period &&
          lhs.moe_normalize_weights == rhs.moe_normalize_weights &&
+         lhs.moe_first_dense == rhs.moe_first_dense &&
+         lhs.moe_sigmoid_router == rhs.moe_sigmoid_router &&
+         lhs.moe_groups == rhs.moe_groups &&
+         lhs.moe_top_groups == rhs.moe_top_groups &&
+         lhs.moe_routed_scale == rhs.moe_routed_scale &&
+         lhs.moe_bias_rate == rhs.moe_bias_rate &&
+         lhs.moe_shared_gate == rhs.moe_shared_gate &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&
          lhs.rope_scaling == rhs.rope_scaling &&
          lhs.rope_scaling_factor == rhs.rope_scaling_factor &&

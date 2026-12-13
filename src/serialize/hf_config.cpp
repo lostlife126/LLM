@@ -729,11 +729,25 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       if (given(only_dense)) {
         LLM_CHECK_MSG(only_dense.is_array(),
                       origin << ": mlp_only_layers не массив");
-        LLM_CHECK_MSG(only_dense.size() == 0,
-                      origin << ": в mlp_only_layers " << only_dense.size()
-                             << " слоёв. Это список исключений из шага, а у "
-                                "нас схема слоёв задаётся одним периодом и "
-                                "списка исключений не знает");
+        // Список вида 0..k-1 — это наше «плотные первые k слоёв»
+        // (moe_first_dense): правило у них то же, слой плотный, если его
+        // номер в списке (modeling_qwen2_moe.py:358,
+        // modeling_qwen3_moe.py:310). Любой другой список — исключения из
+        // середины стека, и одной границей он не выражается.
+        const int64_t listed = static_cast<int64_t>(only_dense.size());
+        std::vector<bool> present(static_cast<std::size_t>(listed), false);
+        for (std::size_t i = 0; i < only_dense.size(); ++i) {
+          const int64_t layer = only_dense.at(i).integer();
+          LLM_CHECK_MSG(layer >= 0 && layer < listed &&
+                            !present[static_cast<std::size_t>(layer)],
+                        origin << ": mlp_only_layers содержит слой " << layer
+                               << ", а список не есть 0..k-1 для k=" << listed
+                               << ". Это исключения из шага, и наша схема "
+                                  "выражает только плотные ПЕРВЫЕ слои — "
+                                  "подогнать другой список молча нельзя");
+          present[static_cast<std::size_t>(layer)] = true;
+        }
+        model.moe_first_dense = listed;
       }
     }
 

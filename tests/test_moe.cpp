@@ -8,11 +8,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "autograd/ops.h"
+#include "data/dataset.h"
 #include "gradcheck.h"
 #include "nn/model.h"
 #include "ops/embedding.h"
@@ -1130,4 +1133,703 @@ LLM_TEST(Moe, HalfPrecisionForwardWorksForSparseFfn) {
   LLM_CHECK_MSG(worst < 0.05 * scale, "половинная разрядность разошлась на "
                                           << worst << " при масштабе "
                                           << scale);
+}
+
+// --- Роутер DeepSeek-V3 ---------------------------------------------------
+//
+// Эталон выписан простыми циклами по тексту DeepseekV3TopkRouter
+// (modeling_deepseek_v3.py:135-157): сигмоиды, выбор по оценкам со сдвигом,
+// групповой отбор по сумме двух лучших, веса из оценок БЕЗ сдвига, деление на
+// сумму плюс 1e-20, множитель. Выходы экспертов — как у эталона выше.
+
+namespace {
+
+struct SigmoidReference {
+  std::vector<double> output;
+  std::vector<int64_t> chosen;  // rows * k, в порядке убывания выбора
+};
+
+SigmoidReference reference_sigmoid_moe(
+    const llm::nn::ModelConfig& config, const std::vector<float>& x,
+    int64_t rows, std::vector<llm::nn::NamedParameter>* params,
+    const std::string& prefix, bool use_bias, bool use_groups) {
+  const int64_t d_model = config.d_model;
+  const int64_t experts = config.moe_experts;
+  const int64_t k = config.moe_experts_per_token;
+  const std::vector<float> logits = reference_matmul(
+      x, rows, d_model, *find_weight(params, prefix + ".router.weight"));
+  const llm::Tensor* bias = find_weight(params, prefix + ".router_bias");
+
+  SigmoidReference result;
+  result.output.assign(static_cast<std::size_t>(rows * d_model), 0.0);
+  for (int64_t row = 0; row < rows; ++row) {
+    std::vector<double> scores(static_cast<std::size_t>(experts));
+    std::vector<double> choice(static_cast<std::size_t>(experts));
+    for (int64_t e = 0; e < experts; ++e) {
+      const double logit = logits[static_cast<std::size_t>(row * experts + e)];
+      scores[static_cast<std::size_t>(e)] = 1.0 / (1.0 + std::exp(-logit));
+      choice[static_cast<std::size_t>(e)] =
+          scores[static_cast<std::size_t>(e)] +
+          (use_bias ? static_cast<double>(bias->data()[e]) : 0.0);
+    }
+    if (use_groups && config.moe_groups > 0) {
+      const int64_t size = experts / config.moe_groups;
+      std::vector<double> group_score(
+          static_cast<std::size_t>(config.moe_groups));
+      for (int64_t g = 0; g < config.moe_groups; ++g) {
+        std::vector<double> members(
+            choice.begin() + static_cast<std::ptrdiff_t>(g * size),
+            choice.begin() + static_cast<std::ptrdiff_t>((g + 1) * size));
+        std::sort(members.begin(), members.end(), std::greater<double>());
+        group_score[static_cast<std::size_t>(g)] = members[0] + members[1];
+      }
+      std::vector<bool> passed(static_cast<std::size_t>(config.moe_groups),
+                               false);
+      for (int64_t slot = 0; slot < config.moe_top_groups; ++slot) {
+        int64_t best = -1;
+        for (int64_t g = 0; g < config.moe_groups; ++g) {
+          if (passed[static_cast<std::size_t>(g)]) {
+            continue;
+          }
+          if (best < 0 || group_score[static_cast<std::size_t>(g)] >
+                              group_score[static_cast<std::size_t>(best)]) {
+            best = g;
+          }
+        }
+        passed[static_cast<std::size_t>(best)] = true;
+      }
+      for (int64_t e = 0; e < experts; ++e) {
+        if (!passed[static_cast<std::size_t>(e / size)]) {
+          choice[static_cast<std::size_t>(e)] = -1e30;
+        }
+      }
+    }
+    std::vector<bool> taken(static_cast<std::size_t>(experts), false);
+    std::vector<int64_t> picked;
+    for (int64_t slot = 0; slot < k; ++slot) {
+      int64_t best = -1;
+      for (int64_t e = 0; e < experts; ++e) {
+        if (taken[static_cast<std::size_t>(e)]) {
+          continue;
+        }
+        if (best < 0 || choice[static_cast<std::size_t>(e)] >
+                            choice[static_cast<std::size_t>(best)]) {
+          best = e;
+        }
+      }
+      taken[static_cast<std::size_t>(best)] = true;
+      picked.push_back(best);
+      result.chosen.push_back(best);
+    }
+
+    double denominator = 1.0;
+    if (config.moe_normalize_weights) {
+      denominator = 1e-20;
+      for (std::size_t i = 0; i < picked.size(); ++i) {
+        denominator += scores[static_cast<std::size_t>(picked[i])];
+      }
+    }
+    std::vector<int64_t> ascending = picked;
+    std::sort(ascending.begin(), ascending.end());
+    const std::vector<float> row_input(
+        x.begin() + static_cast<std::ptrdiff_t>(row * d_model),
+        x.begin() + static_cast<std::ptrdiff_t>((row + 1) * d_model));
+    for (std::size_t i = 0; i < ascending.size(); ++i) {
+      const int64_t expert = ascending[i];
+      std::ostringstream name;
+      name << prefix << ".expert" << expert;
+      const std::vector<float> g =
+          reference_matmul(row_input, 1, d_model,
+                           *find_weight(params, name.str() + ".gate.weight"));
+      const std::vector<float> u =
+          reference_matmul(row_input, 1, d_model,
+                           *find_weight(params, name.str() + ".up.weight"));
+      std::vector<float> hidden(g.size(), 0.0f);
+      for (std::size_t j = 0; j < g.size(); ++j) {
+        hidden[j] = static_cast<float>(reference_silu(g[j]) * u[j]);
+      }
+      const std::vector<float> y =
+          reference_matmul(hidden, 1, static_cast<int64_t>(hidden.size()),
+                           *find_weight(params, name.str() + ".down.weight"));
+      const double weight = scores[static_cast<std::size_t>(expert)] /
+                            denominator * config.moe_routed_scale;
+      for (int64_t c = 0; c < d_model; ++c) {
+        result.output[static_cast<std::size_t>(row * d_model + c)] +=
+            weight * y[static_cast<std::size_t>(c)];
+      }
+    }
+    if (config.moe_shared_hidden != 0) {
+      double gate = 1.0;
+      if (config.moe_shared_gate) {
+        const std::vector<float> raw = reference_matmul(
+            row_input, 1, d_model,
+            *find_weight(params, prefix + ".shared_gate.weight"));
+        gate = 1.0 / (1.0 + std::exp(-raw[0]));
+      }
+      const std::vector<float> g = reference_matmul(
+          row_input, 1, d_model,
+          *find_weight(params, prefix + ".shared.gate.weight"));
+      const std::vector<float> u =
+          reference_matmul(row_input, 1, d_model,
+                           *find_weight(params, prefix + ".shared.up.weight"));
+      std::vector<float> hidden(g.size(), 0.0f);
+      for (std::size_t j = 0; j < g.size(); ++j) {
+        hidden[j] = static_cast<float>(reference_silu(g[j]) * u[j]);
+      }
+      const std::vector<float> y = reference_matmul(
+          hidden, 1, static_cast<int64_t>(hidden.size()),
+          *find_weight(params, prefix + ".shared.down.weight"));
+      for (int64_t c = 0; c < d_model; ++c) {
+        result.output[static_cast<std::size_t>(row * d_model + c)] +=
+            gate * y[static_cast<std::size_t>(c)];
+      }
+    }
+  }
+  return result;
+}
+
+llm::nn::ModelConfig sigmoid_layer_config() {
+  llm::nn::ModelConfig config = moe_layer_config();
+  config.moe_sigmoid_router = true;
+  config.validate();
+  return config;
+}
+
+// Сдвиг, заметно перестраивающий выбор: значения порядка разброса оценок
+// сигмоид, иначе выбор по оценкам и по оценкам со сдвигом совпал бы.
+void fill_bias(std::vector<llm::nn::NamedParameter>* params,
+               const std::string& prefix) {
+  llm::Tensor* bias = find_weight(params, prefix + ".router_bias");
+  for (int64_t e = 0; e < bias->numel(); ++e) {
+    bias->data()[e] = 0.35f * std::sin(1.7f * static_cast<float>(e) + 0.4f);
+  }
+}
+
+void check_sigmoid_against_reference(const llm::nn::ModelConfig& config,
+                                     const char* what) {
+  llm::Rng rng(515);
+  llm::nn::MoeMlp layer(config, &rng);
+  std::vector<llm::nn::NamedParameter> params;
+  layer.collect("moe", &params);
+  fill_bias(&params, "moe");
+
+  const int64_t rows = 6;
+  const llm::Tensor input =
+      random_tensor(llm::Shape({rows, config.d_model}), 8802, -2.0f, 2.0f);
+  const llm::Tensor got = layer.forward(Var::constant(input)).value();
+  const std::vector<float> flat(input.data(), input.data() + input.numel());
+  const SigmoidReference want =
+      reference_sigmoid_moe(config, flat, rows, &params, "moe", true, true);
+
+  double scale = 0.0;
+  for (std::size_t i = 0; i < want.output.size(); ++i) {
+    scale = std::max(scale, std::fabs(want.output[i]));
+  }
+  LLM_CHECK_MSG(scale > 1e-2, what << ": эталон почти нулевой");
+  double worst = 0.0;
+  for (std::size_t i = 0; i < want.output.size(); ++i) {
+    worst = std::max(worst, std::fabs(got.data()[i] - want.output[i]));
+  }
+  LLM_CHECK_MSG(worst < 2e-4 * scale, what << ": расхождение с эталоном "
+                                           << worst << " при масштабе "
+                                           << scale);
+
+  // Сторожа: сдвиг и группы вообще меняют выбор у этих данных. Иначе эталон с
+  // ними и без них совпадал бы, и проверка не отличала бы слой, который их
+  // игнорирует.
+  const SigmoidReference no_bias =
+      reference_sigmoid_moe(config, flat, rows, &params, "moe", false, true);
+  LLM_CHECK_MSG(no_bias.chosen != want.chosen,
+                what << ": сдвиг не меняет выбор — проверка пуста");
+  if (config.moe_groups > 0) {
+    const SigmoidReference no_groups =
+        reference_sigmoid_moe(config, flat, rows, &params, "moe", true, false);
+    LLM_CHECK_MSG(no_groups.chosen != want.chosen,
+                  what << ": группы не меняют выбор — проверка пуста");
+  }
+}
+
+}  // namespace
+
+LLM_TEST(Moe, SigmoidRouterMatchesReference) {
+  // Три слоя возрастающей сложности: чистые сигмоиды со сдвигом; с делением на
+  // сумму и множителем; с группами и общим экспертом без вентиля. Каждый шаг
+  // добавляет одну развилку, и расхождение указывает на неё.
+  llm::nn::ModelConfig plain = sigmoid_layer_config();
+  check_sigmoid_against_reference(plain, "сигмоиды и сдвиг");
+
+  llm::nn::ModelConfig scaled = plain;
+  scaled.moe_normalize_weights = true;
+  scaled.moe_routed_scale = 2.5f;
+  scaled.validate();
+  check_sigmoid_against_reference(scaled, "деление на сумму и множитель");
+
+  llm::nn::ModelConfig grouped = scaled;
+  grouped.moe_groups = 4;
+  grouped.moe_top_groups = 2;
+  grouped.moe_shared_hidden = 12;
+  grouped.moe_shared_gate = false;
+  grouped.validate();
+  check_sigmoid_against_reference(grouped,
+                                  "группы и общий эксперт без вентиля");
+
+  // Общий эксперт с вентилем при сигмоидном роутере — тоже законное сочетание
+  // (вентиль не привязан к роутеру), и оно считается как у Qwen.
+  llm::nn::ModelConfig gated = grouped;
+  gated.moe_shared_gate = true;
+  gated.validate();
+  check_sigmoid_against_reference(gated, "общий эксперт с вентилем");
+}
+
+LLM_TEST(Moe, RouterBiasShiftsChoiceButNotWeights) {
+  // Определяющее свойство метода без вспомогательных потерь: сдвиг влияет на
+  // ВЫБОР и не входит в вес. Эксперту с огромным сдвигом токены достаются при
+  // любых оценках, а вес его выхода остаётся оценкой без сдвига. Если бы вес
+  // брался из оценок со сдвигом, выход раздувался бы вместе со сдвигом.
+  llm::nn::ModelConfig config = sigmoid_layer_config();
+  config.moe_experts_per_token = 1;
+  config.validate();
+  llm::Rng rng(616);
+  llm::nn::MoeMlp layer(config, &rng);
+  std::vector<llm::nn::NamedParameter> params;
+  layer.collect("moe", &params);
+  const llm::Tensor input =
+      random_tensor(llm::Shape({3, config.d_model}), 8803, -2.0f, 2.0f);
+
+  llm::Tensor* bias = find_weight(&params, "moe.router_bias");
+  bias->data()[5] = 100.0f;
+  const llm::Tensor with_bias = layer.forward(Var::constant(input)).value();
+  bias->data()[5] = 1000.0f;
+  const llm::Tensor with_more = layer.forward(Var::constant(input)).value();
+  // Выбор тот же (эксперт 5 у всех), вес тот же — выход побитово тот же.
+  for (int64_t i = 0; i < with_bias.numel(); ++i) {
+    LLM_CHECK_MSG(with_bias.data()[i] == with_more.data()[i],
+                  "сдвиг вошёл в вес: элемент " << i);
+  }
+  // Сторож: выход ненулевой, и эксперт 5 действительно выбран (иначе выбор
+  // решали бы оценки, а не сдвиг).
+  double magnitude = 0.0;
+  for (int64_t i = 0; i < with_bias.numel(); ++i) {
+    magnitude = std::max(magnitude,
+                         static_cast<double>(std::fabs(with_bias.data()[i])));
+  }
+  LLM_CHECK(magnitude > 1e-3);
+  const std::vector<float> flat(input.data(), input.data() + input.numel());
+  const SigmoidReference want =
+      reference_sigmoid_moe(config, flat, 3, &params, "moe", true, true);
+  for (std::size_t i = 0; i < want.chosen.size(); ++i) {
+    LLM_CHECK_EQ(want.chosen[i], static_cast<int64_t>(5));
+  }
+}
+
+LLM_TEST(Moe, FirstDenseLayersAreDenseAndTheRestFollowThePeriod) {
+  llm::nn::ModelConfig config = moe_layer_config();
+  config.n_layers = 6;
+  config.moe_period = 2;
+  config.moe_first_dense = 3;
+  config.validate();
+  // Слои 0, 1, 2 плотные по границе; из остальных разреженные те, у которых
+  // (номер + 1) делится на период: 3 и 5. Слой 1 разреженный по периоду, но
+  // плотный по границе — граница сильнее.
+  const bool expected[6] = {false, false, false, true, false, true};
+  for (int64_t layer = 0; layer < 6; ++layer) {
+    LLM_CHECK_MSG(config.layer_is_sparse(layer) == expected[layer],
+                  "слой " << layer);
+  }
+
+  // Модель собрана ровно по этой раскладке: параметры слоёв называются по
+  // виду FFN, и формула подсчёта совпадает с фактом.
+  llm::nn::Model model(config, 3);
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+  const std::vector<llm::nn::NamedParameter> params = model.parameters();
+  for (int64_t layer = 0; layer < 6; ++layer) {
+    bool has_router = false;
+    bool has_dense = false;
+    const std::string block = "block." + std::to_string(layer) + ".";
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      has_router =
+          has_router ||
+          params[i].name.find(block + "moe.router.weight") != std::string::npos;
+      has_dense = has_dense || params[i].name.find(block + "mlp.up.weight") !=
+                                   std::string::npos;
+    }
+    LLM_CHECK_MSG(
+        has_router == expected[layer] && has_dense == !expected[layer],
+        "слой " << layer << ": роутер " << has_router << ", плотный "
+                << has_dense);
+  }
+
+  // Граница не может отнять все разреженные слои, и без периода ей незачем
+  // выходить за стек.
+  llm::nn::ModelConfig none = config;
+  none.moe_first_dense = 6;
+  LLM_EXPECT_THROWS(none.validate());
+  llm::nn::ModelConfig negative = config;
+  negative.moe_first_dense = -1;
+  LLM_EXPECT_THROWS(negative.validate());
+  // Период 2 при 6 слоях и границе 5: подходит только слой 5.
+  llm::nn::ModelConfig last_only = config;
+  last_only.moe_first_dense = 5;
+  last_only.validate();
+  // Без экспертов граница ничего не значила бы.
+  llm::nn::ModelConfig orphan;
+  orphan.moe_first_dense = 1;
+  LLM_EXPECT_THROWS(orphan.validate());
+}
+
+LLM_TEST(Moe, BiasRuleMovesOverloadedDownAndUnderloadedUp) {
+  llm::nn::ModelConfig config = sigmoid_layer_config();
+  config.moe_experts = 4;
+  config.moe_experts_per_token = 2;
+  config.validate();
+  llm::Rng rng(717);
+  llm::nn::MoeMlp layer(config, &rng);
+  std::vector<llm::nn::NamedParameter> params;
+  layer.collect("moe", &params);
+  const llm::Tensor* bias = find_weight(&params, "moe.router_bias");
+
+  // Нагрузки 10, 0, 5, 5: среднее пять. Перегруженный получает минус шаг,
+  // недогруженный плюс, ровно среднее — остаётся на месте.
+  layer.update_bias({10.0f, 0.0f, 5.0f, 5.0f}, 0.125f);
+  LLM_CHECK_EQ(bias->data()[0], -0.125f);
+  LLM_CHECK_EQ(bias->data()[1], 0.125f);
+  LLM_CHECK_EQ(bias->data()[2], 0.0f);
+  LLM_CHECK_EQ(bias->data()[3], 0.0f);
+  // Второй вызов складывается с первым.
+  layer.update_bias({10.0f, 0.0f, 5.0f, 5.0f}, 0.125f);
+  LLM_CHECK_EQ(bias->data()[0], -0.25f);
+  LLM_CHECK_EQ(bias->data()[1], 0.25f);
+  // Неверное число назначений отвергается.
+  LLM_EXPECT_THROWS(layer.update_bias({1.0f, 2.0f}, 0.1f));
+}
+
+namespace {
+
+llm::nn::ModelConfig tiny_sigmoid_model_config() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 16;
+  config.d_model = 8;
+  config.n_layers = 2;
+  config.n_heads = 2;
+  config.n_kv_heads = 1;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 16;
+  config.init_std = 0.3f;
+  config.moe_experts = 8;
+  config.moe_experts_per_token = 2;
+  config.moe_hidden = 6;
+  config.moe_period = 1;
+  config.moe_sigmoid_router = true;
+  config.moe_bias_rate = 0.02f;
+  config.validate();
+  return config;
+}
+
+std::vector<float> router_biases(llm::nn::Model* model) {
+  std::vector<float> all;
+  const std::vector<llm::nn::NamedParameter> params = model->parameters();
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name.find(".router_bias") != std::string::npos) {
+      const llm::Tensor& value = params[i].value->value();
+      all.insert(all.end(), value.data(), value.data() + value.numel());
+    }
+  }
+  return all;
+}
+
+}  // namespace
+
+LLM_TEST(Moe, BiasIsStateNotATrainableWeight) {
+  // Сдвиг лежит в списке параметров (чекпоинт, подсчёт), но оптимизатор его не
+  // видит: градиента у него нет по определению.
+  const llm::nn::ModelConfig config = tiny_sigmoid_model_config();
+  llm::nn::Model model(config, 5);
+  int64_t in_all = 0;
+  int64_t in_trainable = 0;
+  const std::vector<llm::nn::NamedParameter> all = model.parameters();
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    in_all += all[i].name.find(".router_bias") != std::string::npos ? 1 : 0;
+  }
+  const std::vector<llm::nn::NamedParameter> trainable =
+      model.trainable_parameters();
+  for (std::size_t i = 0; i < trainable.size(); ++i) {
+    in_trainable +=
+        trainable[i].name.find(".router_bias") != std::string::npos ? 1 : 0;
+  }
+  LLM_CHECK_EQ(in_all, config.n_layers);
+  LLM_CHECK_EQ(in_trainable, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+}
+
+LLM_TEST(Moe, TrainingPassesMoveTheBiasAndOtherPassesDoNot) {
+  const llm::nn::ModelConfig config = tiny_sigmoid_model_config();
+  const std::vector<std::int32_t> ids =
+      sequential_ids(2 * 8, config.vocab_size);
+
+  // Проход с градиентом накапливает назначения, а применение правила двигает
+  // сдвиг.
+  llm::nn::Model model(config, 5);
+  const std::vector<float> before = router_biases(&model);
+  model.loss(ids, 2, 8);
+  LLM_CHECK(router_biases(&model) == before);  // само loss() сдвиг не трогает
+  model.apply_router_bias_update();
+  const std::vector<float> after = router_biases(&model);
+  LLM_CHECK(after != before);
+  // Шаг у каждого эксперта ровно ±rate или нуль.
+  for (std::size_t i = 0; i < after.size(); ++i) {
+    const float step = std::fabs(after[i] - before[i]);
+    LLM_CHECK_MSG(step == 0.0f || step == config.moe_bias_rate,
+                  "эксперт " << i << " сдвинулся на " << step);
+  }
+  // Повторный вызов без нового прохода ничего не накапливает.
+  model.apply_router_bias_update();
+  LLM_CHECK(router_biases(&model) == after);
+
+  // Проход без градиента (проверка, вывод) сдвиг двигать не вправе.
+  llm::nn::Model quiet(config, 5);
+  {
+    const llm::autograd::NoGradGuard no_grad;
+    quiet.loss(ids, 2, 8);
+  }
+  quiet.apply_router_bias_update();
+  LLM_CHECK(router_biases(&quiet) == before);
+
+  // Нулевая скорость — сдвиг не обновляется вовсе.
+  llm::nn::ModelConfig frozen_config = config;
+  frozen_config.moe_bias_rate = 0.0f;
+  frozen_config.validate();
+  llm::nn::Model frozen(frozen_config, 5);
+  frozen.loss(ids, 2, 8);
+  frozen.apply_router_bias_update();
+  LLM_CHECK(router_biases(&frozen) == before);
+}
+
+LLM_TEST(Moe, TrainerAppliesTheBiasRule) {
+  // Правило запускает тренер после шага оптимизатора. Без вызова сдвиг остался
+  // бы нулевым, а модель — без всякой балансировки.
+  const llm::nn::ModelConfig config = tiny_sigmoid_model_config();
+  llm::nn::Model model(config, 6);
+  const std::vector<float> before = router_biases(&model);
+  llm::train::overfit_batch(&model, sequential_ids(2 * 8, config.vocab_size), 2,
+                            8, 5, 1e-3f);
+  LLM_CHECK(router_biases(&model) != before);
+}
+
+LLM_TEST(Moe, BiasRuleActuallyBalancesTheLoad) {
+  // Главное, ради чего правило заведено: нагрузка экспертов выравнивается без
+  // единой вспомогательной потери. Весы роутера не учатся — двигается только
+  // сдвиг, — и выравнивание целиком его заслуга.
+  //
+  // Числа замерены (одна конфигурация, один набор токенов; повторять их на
+  // другом зерне смысла нет — это проверка механизма, а не оценка метода):
+  // самый нагруженный эксперт получал в 1.688 раза больше среднего, самый
+  // свободный — в 0.562; после пятидесяти применений правила — 1.062 и 0.938,
+  // и дальше цифры не менялись до трёхсот. 1.0625 — это ровно единица
+  // квантования: на 256 назначений приходится среднее 32, и тридцать четыре
+  // назначения дают 1.0625.
+  llm::nn::ModelConfig config;
+  config.vocab_size = 64;
+  config.d_model = 16;
+  config.n_layers = 1;
+  config.n_heads = 2;
+  config.n_kv_heads = 1;
+  config.max_seq_len = 32;
+  config.ffn_hidden = 16;
+  config.init_std = 0.5f;
+  config.moe_experts = 8;
+  config.moe_experts_per_token = 2;
+  config.moe_hidden = 8;
+  config.moe_period = 1;
+  config.moe_sigmoid_router = true;
+  config.moe_bias_rate = 0.01f;
+  config.validate();
+
+  std::vector<std::int32_t> ids;
+  llm::Rng rng(3);
+  for (int i = 0; i < 4 * 32; ++i) {
+    ids.push_back(static_cast<std::int32_t>(rng.index(64)));
+  }
+  const auto spread = [&](llm::nn::Model* model) {
+    llm::nn::RouterTrace trace;
+    const llm::autograd::NoGradGuard no_grad;
+    model->forward(ids, 4, 32, 0, nullptr, nullptr, &trace);
+    const llm::Tensor& load = trace[0].assignments;
+    float biggest = 0.0f;
+    float total = 0.0f;
+    for (int e = 0; e < 8; ++e) {
+      biggest = std::max(biggest, load.data()[e]);
+      total += load.data()[e];
+    }
+    return biggest / (total / 8.0f);
+  };
+
+  llm::nn::Model model(config, 9);
+  const float before = spread(&model);
+  LLM_CHECK_MSG(before > 1.5f,
+                "старт и так ровный (" << before << "): проверка пуста");
+  for (int step = 0; step < 100; ++step) {
+    model.loss(ids, 4, 32);
+    model.apply_router_bias_update();
+  }
+  const float after = spread(&model);
+  LLM_CHECK_MSG(after < 1.1f, "нагрузка не выровнялась: было "
+                                  << before << ", стало " << after);
+
+  // Контроль: без правила (скорость нуль) те же сто проходов нагрузку не
+  // меняют.
+  llm::nn::ModelConfig off = config;
+  off.moe_bias_rate = 0.0f;
+  off.validate();
+  llm::nn::Model unchanged(off, 9);
+  const float start = spread(&unchanged);
+  for (int step = 0; step < 100; ++step) {
+    unchanged.loss(ids, 4, 32);
+    unchanged.apply_router_bias_update();
+  }
+  LLM_CHECK(spread(&unchanged) == start);
+}
+
+LLM_TEST(Moe, RouterFieldsAreValidatedAndPartOfConfigIdentity) {
+  const llm::nn::ModelConfig base = moe_layer_config();
+  llm::nn::ModelConfig sigmoid = base;
+  sigmoid.moe_sigmoid_router = true;
+  sigmoid.validate();
+
+  // Каждое поле входит в сравнение конфигураций: иначе чекпоинт не от этой
+  // модели принимался бы молча.
+  const auto differs = [&](llm::nn::ModelConfig other) {
+    other.validate();
+    return other != base && !(other == base);
+  };
+  {
+    llm::nn::ModelConfig c = base;
+    c.moe_first_dense = 1;
+    LLM_CHECK(differs(c));
+  }
+  LLM_CHECK(differs(sigmoid));
+  {
+    llm::nn::ModelConfig c = sigmoid;
+    c.moe_groups = 4;
+    c.moe_top_groups = 2;
+    LLM_CHECK(c != sigmoid);
+    // Каждое из двух чисел отдельно: при равном числе выбираемых групп
+    // отличается только число групп, и наоборот.
+    llm::nn::ModelConfig more_groups = c;
+    more_groups.moe_groups = 8;
+    more_groups.validate();
+    LLM_CHECK(more_groups != c);
+    llm::nn::ModelConfig more_chosen = c;
+    more_chosen.moe_top_groups = 3;
+    more_chosen.validate();
+    LLM_CHECK(more_chosen != c);
+  }
+  {
+    llm::nn::ModelConfig c = base;
+    c.moe_routed_scale = 2.0f;
+    LLM_CHECK(differs(c));
+  }
+  {
+    llm::nn::ModelConfig c = sigmoid;
+    c.moe_bias_rate = 0.5f;
+    LLM_CHECK(c != sigmoid);
+  }
+  {
+    llm::nn::ModelConfig c = base;
+    c.moe_shared_hidden = 8;
+    llm::nn::ModelConfig d = c;
+    d.moe_shared_gate = false;
+    LLM_CHECK(c != d);
+  }
+
+  // Отказы. Группы и скорость сдвига без сигмоидного роутера ничего не значат.
+  llm::nn::ModelConfig groups_alone = base;
+  groups_alone.moe_groups = 4;
+  groups_alone.moe_top_groups = 2;
+  LLM_EXPECT_THROWS(groups_alone.validate());
+  llm::nn::ModelConfig rate_alone = base;
+  rate_alone.moe_bias_rate = 0.1f;
+  LLM_EXPECT_THROWS(rate_alone.validate());
+  // 16 экспертов на 5 групп не делятся.
+  llm::nn::ModelConfig uneven = sigmoid;
+  uneven.moe_groups = 5;
+  uneven.moe_top_groups = 2;
+  LLM_EXPECT_THROWS(uneven.validate());
+  // Группа из одного эксперта: второго лучшего взять неоткуда.
+  llm::nn::ModelConfig singles = sigmoid;
+  singles.moe_groups = 16;
+  singles.moe_top_groups = 4;
+  LLM_EXPECT_THROWS(singles.validate());
+  // Выбираемых групп больше, чем групп, и нуль выбираемых при группах.
+  llm::nn::ModelConfig too_many = sigmoid;
+  too_many.moe_groups = 4;
+  too_many.moe_top_groups = 5;
+  LLM_EXPECT_THROWS(too_many.validate());
+  llm::nn::ModelConfig none_chosen = sigmoid;
+  none_chosen.moe_groups = 4;
+  none_chosen.moe_top_groups = 0;
+  LLM_EXPECT_THROWS(none_chosen.validate());
+  // В выбранных группах меньше экспертов, чем нужно выбрать: 8 групп по два
+  // эксперта, одна группа — два эксперта при k = 3.
+  llm::nn::ModelConfig starved = sigmoid;
+  starved.moe_groups = 8;
+  starved.moe_top_groups = 1;
+  LLM_EXPECT_THROWS(starved.validate());
+  // Число выбираемых групп без самих групп.
+  llm::nn::ModelConfig orphan_top = sigmoid;
+  orphan_top.moe_top_groups = 2;
+  LLM_EXPECT_THROWS(orphan_top.validate());
+  // Множитель весов: нуль, отрицательный, бесконечный.
+  llm::nn::ModelConfig zero_scale = base;
+  zero_scale.moe_routed_scale = 0.0f;
+  LLM_EXPECT_THROWS(zero_scale.validate());
+  llm::nn::ModelConfig negative_scale = base;
+  negative_scale.moe_routed_scale = -1.0f;
+  LLM_EXPECT_THROWS(negative_scale.validate());
+  llm::nn::ModelConfig infinite_scale = base;
+  infinite_scale.moe_routed_scale = std::numeric_limits<float>::infinity();
+  LLM_EXPECT_THROWS(infinite_scale.validate());
+  llm::nn::ModelConfig negative_rate = sigmoid;
+  negative_rate.moe_bias_rate = -0.1f;
+  LLM_EXPECT_THROWS(negative_rate.validate());
+  // Вентиля у общего эксперта нет, а самого эксперта тоже.
+  llm::nn::ModelConfig no_shared = base;
+  no_shared.moe_shared_gate = false;
+  LLM_EXPECT_THROWS(no_shared.validate());
+  // Без экспертов любая из этих развилок ни на что не влияет.
+  llm::nn::ModelConfig dense;
+  dense.moe_sigmoid_router = true;
+  LLM_EXPECT_THROWS(dense.validate());
+  llm::nn::ModelConfig dense_scale;
+  dense_scale.moe_routed_scale = 2.0f;
+  LLM_EXPECT_THROWS(dense_scale.validate());
+  // Сторож: сами базовые конфигурации законны.
+  base.validate();
+  sigmoid.validate();
+}
+
+LLM_TEST(Moe, MainTrainingLoopAppliesTheBiasRuleToo) {
+  // Тренеров два цикла: overfit_batch (его проверяет тест выше) и основной, с
+  // расписанием, проверочной выборкой и диагностикой. Правило сдвига обязано
+  // стоять в обоих: забытое в основном оставило бы настоящие прогоны без
+  // балансировки, а проверка на одном батче этого не заметила бы.
+  llm::nn::ModelConfig config = tiny_sigmoid_model_config();
+  llm::nn::Model model(config, 7);
+  std::vector<std::int32_t> tokens;
+  for (int repeat = 0; repeat < 200; ++repeat) {
+    for (int i = 0; i < 7; ++i) {
+      tokens.push_back((i * 3 + 1) % static_cast<int>(config.vocab_size));
+    }
+  }
+  const llm::data::TokenDataset dataset(tokens, 0.1);
+  llm::train::TrainConfig train_config;
+  train_config.steps = 6;
+  train_config.batch_size = 2;
+  train_config.seq_len = 8;
+  train_config.warmup_steps = 1;
+  train_config.log_every = 0;
+  train_config.verbose = false;
+
+  const std::vector<float> before = router_biases(&model);
+  llm::train::train(&model, dataset, train_config);
+  LLM_CHECK(router_biases(&model) != before);
 }

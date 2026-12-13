@@ -1,6 +1,7 @@
 #include "nn/model.h"
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <sstream>
 
@@ -998,6 +999,76 @@ int64_t LinearAttention::pack_int8() {
   return qkv_.pack_int8() + gate_.pack_int8() + output_.pack_int8();
 }
 
+namespace {
+
+// Что видит выбор лучших у роутера на сигмоидах: оценка плюс сдвиг эксперта, а
+// при групповом выборе — ещё и обнулённые (минус бесконечность) эксперты тех
+// групп, которые не прошли. Порядок и формулы — DeepseekV3TopkRouter
+// (modeling_deepseek_v3.py:135-152):
+//
+//   выбор            = оценки + сдвиг
+//   оценка группы    = сумма двух лучших значений выбора внутри группы
+//   прошедшие группы = top-groups по оценке группы
+//   эксперты вне прошедших групп получают минус бесконечность.
+//
+// Равенства разрешаются меньшим номером, как везде у нас (ops::top_k_rows): у
+// чужого torch.topk правило не читалось, и воспроизводимость нам важнее
+// совпадения на равенстве, которого у настоящих весов практически не бывает.
+Tensor router_selection(const Tensor& scores, const Tensor& bias,
+                        int64_t groups, int64_t top_groups) {
+  const int64_t tokens = scores.dim(0);
+  const int64_t experts = scores.dim(1);
+  const Tensor dense = scores.contiguous();
+  Tensor selection = Tensor::uninitialized(Shape({tokens, experts}));
+  for (int64_t token = 0; token < tokens; ++token) {
+    for (int64_t expert = 0; expert < experts; ++expert) {
+      selection.data()[token * experts + expert] =
+          dense.data()[token * experts + expert] + bias.data()[expert];
+    }
+  }
+  if (groups == 0) {
+    return selection;
+  }
+
+  const int64_t size = experts / groups;
+  Tensor group_scores = Tensor::uninitialized(Shape({tokens, groups}));
+  for (int64_t token = 0; token < tokens; ++token) {
+    for (int64_t group = 0; group < groups; ++group) {
+      float first = -std::numeric_limits<float>::infinity();
+      float second = first;
+      for (int64_t member = 0; member < size; ++member) {
+        const float value =
+            selection.data()[token * experts + group * size + member];
+        if (value > first) {
+          second = first;
+          first = value;
+        } else if (value > second) {
+          second = value;
+        }
+      }
+      group_scores.data()[token * groups + group] = first + second;
+    }
+  }
+  std::vector<std::int32_t> passed;
+  ops::top_k_rows(group_scores, top_groups, &passed);
+  for (int64_t token = 0; token < tokens; ++token) {
+    std::vector<bool> allowed(static_cast<std::size_t>(groups), false);
+    for (int64_t slot = 0; slot < top_groups; ++slot) {
+      allowed[static_cast<std::size_t>(
+          passed[static_cast<std::size_t>(token * top_groups + slot)])] = true;
+    }
+    for (int64_t expert = 0; expert < experts; ++expert) {
+      if (!allowed[static_cast<std::size_t>(expert / size)]) {
+        selection.data()[token * experts + expert] =
+            -std::numeric_limits<float>::infinity();
+      }
+    }
+  }
+  return selection;
+}
+
+}  // namespace
+
 MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
     : config_(config) {
   LLM_CHECK_GT(config.moe_experts, static_cast<int64_t>(0));
@@ -1014,6 +1085,11 @@ MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
   // init_std разводит их сразу, и ничего не ломает: при загрузке чужих весов
   // инициализация всё равно затирается.
   router_ = Linear(config.d_model, config.moe_experts, config.init_std, rng);
+  if (config.moe_sigmoid_router) {
+    // Нулевой сдвиг — старт без предпочтений. Постоянный узел: градиент до него
+    // не идёт, и оптимизатор его не берёт.
+    bias_ = Var::constant(Tensor::zeros(Shape({config.moe_experts})));
+  }
 
   experts_.reserve(static_cast<std::size_t>(config.moe_experts));
   for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
@@ -1022,8 +1098,10 @@ MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
 
   if (config.moe_shared_hidden != 0) {
     shared_ = Mlp(config, rng, config.moe_shared_hidden, storage);
-    // Вентиль общего эксперта — одно число на токен.
-    shared_gate_ = Linear(config.d_model, 1, config.init_std, rng);
+    if (config.moe_shared_gate) {
+      // Вентиль общего эксперта — одно число на токен. У DeepSeek его нет.
+      shared_gate_ = Linear(config.d_model, 1, config.init_std, rng);
+    }
   }
 }
 
@@ -1061,10 +1139,23 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
   // только ВЕСА, и выбор здесь сделан ради сходства с их кодом, а не ради
   // другого результата.
   const Var logits = router_.forward(flat);
-  const Var probabilities = autograd::softmax(logits);
+  // Роутер на сигмоидах (DeepSeek-V3) даёт независимые оценки вместо
+  // конкурирующих вероятностей; всё, что ниже называется probabilities, в этом
+  // случае — оценки, а не распределение. Выбор идёт по оценкам со сдвигом, а в
+  // вес сдвиг не входит.
+  const bool sigmoid_router = config_.moe_sigmoid_router;
+  const Var probabilities =
+      sigmoid_router ? autograd::sigmoid(logits) : autograd::softmax(logits);
 
   std::vector<std::int32_t> choice;
-  ops::top_k_rows(probabilities.value(), chosen, &choice);
+  if (sigmoid_router) {
+    ops::top_k_rows(
+        router_selection(probabilities.value(), bias_.value(),
+                         config_.moe_groups, config_.moe_top_groups),
+        chosen, &choice);
+  } else {
+    ops::top_k_rows(probabilities.value(), chosen, &choice);
+  }
 
   // Кому что досталось. Маска выбранного заводится ТОЛЬКО при нормировке, и
   // это не экономия на спичках: ниже вес каждого эксперта достаётся выбором
@@ -1104,8 +1195,18 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
   Var weights = probabilities;
   if (config_.moe_normalize_weights) {
     weights = autograd::mul(probabilities, Var::constant(std::move(mask)));
-    weights = autograd::div(
-        weights, autograd::sum(weights, std::vector<int>({1}), true));
+    Var denominator = autograd::sum(weights, std::vector<int>({1}), true);
+    if (sigmoid_router) {
+      // 1e-20 в знаменателе у них стоит всегда (modeling_deepseek_v3.py:155);
+      // у softmax-роутера сумма выбранных не бывает нулём, и там прежняя
+      // формула остаётся без добавки — чтобы прежние модели считали ровно то
+      // же.
+      denominator = autograd::add_scalar(denominator, 1e-20f);
+    }
+    weights = autograd::div(weights, denominator);
+  }
+  if (config_.moe_routed_scale != 1.0f) {
+    weights = autograd::mul_scalar(weights, config_.moe_routed_scale);
   }
   const Var flat_weights =
       autograd::reshape(weights, Shape({tokens * experts, 1}));
@@ -1135,7 +1236,17 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
     // Числа назначений считаются здесь, а не из маски: маска заводится только
     // при нормировке, а след нужен независимо от неё.
     RouterRecord record;
-    record.probabilities = probabilities;
+    // Штраф балансировки Switch устроен на распределении по экспертам. Оценки
+    // сигмоид распределением не являются, и в след они идут нормированными на
+    // сумму по экспертам — как у вспомогательной потери DeepSeek-V3 (там
+    // s' = s / sum s). Остаётся различие: у них потеря считается по
+    // последовательности, у нас — по всему батчу.
+    record.probabilities =
+        sigmoid_router
+            ? autograd::div(
+                  probabilities,
+                  autograd::sum(probabilities, std::vector<int>({1}), true))
+            : probabilities;
     record.assignments = Tensor::zeros(Shape({experts}));
     for (int64_t expert = 0; expert < experts; ++expert) {
       record.assignments.data()[expert] = static_cast<float>(
@@ -1145,11 +1256,15 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
   }
 
   if (config_.moe_shared_hidden != 0) {
-    // Общий эксперт считает КАЖДЫЙ токен, и его выход умножается на сигмоиду
-    // отдельного вентиля — по одному числу на токен
-    // (modeling_qwen3_5_moe.py:1008).
-    const Var gate = autograd::sigmoid(shared_gate_.forward(flat));
-    const Var shared = autograd::mul(gate, shared_.forward(flat, nullptr));
+    // Общий эксперт считает КАЖДЫЙ токен. У Qwen его выход умножается на
+    // сигмоиду отдельного вентиля — по одному числу на токен
+    // (modeling_qwen3_5_moe.py:1008); у DeepSeek складывается как есть
+    // (modeling_deepseek_v3.py:222).
+    Var shared = shared_.forward(flat, nullptr);
+    if (config_.moe_shared_gate) {
+      shared =
+          autograd::mul(autograd::sigmoid(shared_gate_.forward(flat)), shared);
+    }
     combined = autograd::add(combined, shared);
   }
 
@@ -1163,7 +1278,9 @@ void MoeMlp::freeze() {
   }
   if (config_.moe_shared_hidden != 0) {
     shared_.freeze();
-    shared_gate_.freeze();
+    if (config_.moe_shared_gate) {
+      shared_gate_.freeze();
+    }
   }
 }
 
@@ -1174,7 +1291,9 @@ void MoeMlp::pack_half() {
   }
   if (config_.moe_shared_hidden != 0) {
     shared_.pack_half();
-    shared_gate_.pack_half();
+    if (config_.moe_shared_gate) {
+      shared_gate_.pack_half();
+    }
   }
 }
 
@@ -1209,7 +1328,35 @@ void MoeMlp::collect(const std::string& prefix,
     // выхода пропустить. Разница в одной точке, а величины совершенно разные:
     // первая формы (d_model, ширина эксперта), вторая — (d_model, 1).
     shared_.collect(prefix + ".shared", out, prepared);
-    shared_gate_.collect(prefix + ".shared_gate", out, prepared);
+    if (config_.moe_shared_gate) {
+      shared_gate_.collect(prefix + ".shared_gate", out, prepared);
+    }
+  }
+  if (config_.moe_sigmoid_router) {
+    // Сдвиг — постоянный узел: в список параметров он входит (чекпоинт и
+    // подсчёт), а в обучаемые — нет.
+    NamedParameter bias;
+    bias.name = prefix + ".router_bias";
+    bias.value = &bias_;
+    out->push_back(bias);
+  }
+}
+
+void MoeMlp::update_bias(const std::vector<float>& assignments, float rate) {
+  LLM_CHECK_MSG(config_.moe_sigmoid_router,
+                "сдвиг есть только у роутера на сигмоидах");
+  LLM_CHECK_EQ(static_cast<int64_t>(assignments.size()), config_.moe_experts);
+  double total = 0.0;
+  for (std::size_t expert = 0; expert < assignments.size(); ++expert) {
+    total += assignments[expert];
+  }
+  const double mean = total / static_cast<double>(config_.moe_experts);
+  float* bias = bias_.value().data();
+  for (std::size_t expert = 0; expert < assignments.size(); ++expert) {
+    const double load = assignments[expert];
+    // Меньше среднего — сдвиг вверх, больше — вниз, ровно среднее — на месте.
+    const float direction = load < mean ? 1.0f : (load > mean ? -1.0f : 0.0f);
+    bias[expert] += rate * direction;
   }
 }
 
@@ -1363,6 +1510,12 @@ void Block::freeze() {
   } else {
     mlp_.freeze();
   }
+}
+
+void Block::update_router_bias(const std::vector<float>& assignments,
+                               float rate) {
+  LLM_CHECK_MSG(sparse_, "сдвиг роутера есть только у разреженного слоя");
+  moe_mlp_.update_bias(assignments, rate);
 }
 
 void Block::pack_half() {
@@ -1608,8 +1761,14 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   // Вне этих двух случаев он не собирается: это тензор (токенов, экспертов) на
   // каждый разреженный слой, и держать его в ленте даром незачем.
   RouterTrace trace;
-  const bool want_trace = config_.moe_experts != 0 &&
-                          (config_.moe_balance_coef > 0.0f || stats != nullptr);
+  // Правило сдвига роутера тоже берёт числа назначений из следа, но только на
+  // обучающем проходе: проверка и вывод сдвиг двигать не вправе.
+  const bool track_loads = config_.moe_sigmoid_router &&
+                           config_.moe_bias_rate > 0.0f &&
+                           autograd::grad_enabled();
+  const bool want_trace =
+      config_.moe_experts != 0 &&
+      (config_.moe_balance_coef > 0.0f || stats != nullptr || track_loads);
   const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
                              want_trace ? &trace : nullptr);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
@@ -1666,7 +1825,22 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                                                       config_.z_loss_coef));
   }
 
-  if (!trace.empty()) {
+  if (track_loads && !trace.empty()) {
+    if (pending_loads_.size() != trace.size()) {
+      pending_loads_.assign(
+          trace.size(),
+          std::vector<float>(static_cast<std::size_t>(config_.moe_experts),
+                             0.0f));
+    }
+    for (std::size_t layer = 0; layer < trace.size(); ++layer) {
+      for (int64_t expert = 0; expert < config_.moe_experts; ++expert) {
+        pending_loads_[layer][static_cast<std::size_t>(expert)] +=
+            trace[layer].assignments.data()[expert];
+      }
+    }
+  }
+
+  if (!trace.empty() && (config_.moe_balance_coef > 0.0f || stats != nullptr)) {
     const Var balance = router_balance(trace, config_.moe_experts);
     if (stats != nullptr) {
       stats->moe_balance = *balance.value().data();
@@ -1865,6 +2039,25 @@ void Model::enable_lora(const LoraConfig& config) {
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     blocks_[layer].enable_lora(config, &rng);
   }
+}
+
+void Model::apply_router_bias_update() {
+  if (pending_loads_.empty()) {
+    return;
+  }
+  std::size_t index = 0;
+  for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
+    if (!blocks_[layer].sparse()) {
+      continue;
+    }
+    LLM_CHECK_MSG(index < pending_loads_.size(),
+                  "накопленных назначений меньше, чем разреженных слоёв");
+    blocks_[layer].update_router_bias(pending_loads_[index],
+                                      config_.moe_bias_rate);
+    ++index;
+  }
+  LLM_CHECK_EQ(index, pending_loads_.size());
+  pending_loads_.clear();
 }
 
 void Model::merge_lora() {

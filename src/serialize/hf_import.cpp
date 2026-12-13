@@ -264,6 +264,24 @@ void check_moe(const nn::ModelConfig& shape, Layout layout, const char* what) {
   LLM_CHECK_MSG(layout != Layout::kLlama,
                 what << ": разреженного FFN у Llama не бывает, и записать его "
                         "в её описание нечем");
+  // Роутер на сигмоидах со сдвигом, группы, множитель весов, скорость сдвига и
+  // общий эксперт без вентиля — DeepSeek, а у семейств Qwen для них нет ни
+  // полей, ни тензоров: прочитав такой файл, чужой код посчитал бы другой
+  // роутер. Читаем DeepSeek мы пока не умеем: у него другое внимание (MLA).
+  LLM_CHECK_MSG(!shape.moe_sigmoid_router && shape.moe_groups == 0 &&
+                    shape.moe_top_groups == 0 &&
+                    shape.moe_routed_scale == 1.0f &&
+                    shape.moe_bias_rate == 0.0f && shape.moe_shared_gate,
+                what << ": сигмоидный роутер со сдвигом, групповой выбор, "
+                        "множитель весов и общий эксперт без вентиля — "
+                        "особенности DeepSeek; в описаниях Qwen для них нет "
+                        "полей");
+  // Плотные первые слои у Qwen3.5-MoE невозможны: разреженный слой там каждый
+  // и без условий (modeling_qwen3_5_moe.py:1046), списка mlp_only_layers их
+  // класс не объявляет.
+  LLM_CHECK_MSG(shape.moe_first_dense == 0 || layout != Layout::kQwen35,
+                what << ": у Qwen3.5-MoE разреженный слой каждый, и плотных "
+                        "первых слоёв его описание не знает");
   const bool shared = shape.moe_shared_hidden != 0;
   if (layout == Layout::kQwen3) {
     LLM_CHECK_MSG(!shared,
@@ -1303,6 +1321,15 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     // части не читал, — поэтому поля, которого в их описании нет, здесь
     // просто не появляется.
     out << "  \"mlp_bias\": false,\n";
+  }
+  if (moe && config.moe_first_dense != 0) {
+    // Плотные первые слои — список 0..k-1 (разбор у moe_first_dense). Пустой
+    // список — значение по умолчанию, и его не пишем.
+    out << "  \"mlp_only_layers\": [";
+    for (int64_t layer = 0; layer < config.moe_first_dense; ++layer) {
+      out << (layer == 0 ? "" : ", ") << layer;
+    }
+    out << "],\n";
   }
   out << "  \"model_type\": \"" << type_name << "\",\n";
   if (moe && !hybrid) {

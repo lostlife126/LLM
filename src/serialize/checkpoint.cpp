@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 19;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 20;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -34,7 +34,8 @@ const uint32_t kVersion = 19;  // 2 — развилки, 3 — QK-норма и
                                // 17 — мягкие пределы логитов,
                                // 18 — стоки внимания,
                                // 19 — GeGLU, множитель эмбеддингов,
-                               // масштаб внимания, локальное основание RoPE
+                               // масштаб внимания, локальное основание RoPE,
+                               // 20 — роутер на сигмоидах, плотные первые слои
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -141,6 +142,13 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.scale_embeddings ? 1 : 0);
   write_pod<float>(file, config.query_pre_attn_scalar);
   write_pod<float>(file, config.rope_local_theta);
+  write_pod<int64_t>(file, config.moe_first_dense);
+  write_pod<uint8_t>(file, config.moe_sigmoid_router ? 1 : 0);
+  write_pod<int64_t>(file, config.moe_groups);
+  write_pod<int64_t>(file, config.moe_top_groups);
+  write_pod<float>(file, config.moe_routed_scale);
+  write_pod<float>(file, config.moe_bias_rate);
+  write_pod<uint8_t>(file, config.moe_shared_gate ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -284,6 +292,19 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.scale_embeddings = read_pod<uint8_t>(file, path) != 0;
     config.query_pre_attn_scalar = read_pod<float>(file, path);
     config.rope_local_theta = read_pod<float>(file, path);
+  }
+  if (version >= 20) {
+    // Нули, ложь и единица множителя — прежнее поведение; вентиль общего
+    // эксперта по умолчанию истинен. Сдвиг роутера добавляет параметры
+    // (по числу на эксперта), и несовместимость поймает сравнение
+    // конфигураций, а не чтение весов.
+    config.moe_first_dense = read_pod<int64_t>(file, path);
+    config.moe_sigmoid_router = read_pod<uint8_t>(file, path) != 0;
+    config.moe_groups = read_pod<int64_t>(file, path);
+    config.moe_top_groups = read_pod<int64_t>(file, path);
+    config.moe_routed_scale = read_pod<float>(file, path);
+    config.moe_bias_rate = read_pod<float>(file, path);
+    config.moe_shared_gate = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;
