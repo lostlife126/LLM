@@ -394,26 +394,24 @@ const SafeTensorEntry& SafeTensors::entry(const std::string& name) const {
   return entries_[0];
 }
 
-Tensor SafeTensors::read(const std::string& name) const {
-  const SafeTensorEntry& found = entry(name);
-
-  Tensor out = Tensor::uninitialized(Shape(found.shape));
-  const int64_t count = found.numel();
+void SafeTensors::fill(const SafeTensorEntry& found, int64_t first,
+                       int64_t count, float* destination) const {
   if (count == 0) {
     // У пустого тензора и указатель на данные, и смещение в файле могут быть
     // любыми, и читать нечего. Прежде здесь была ловушка с memcpy от нулевого
     // указателя, которую поймал санитайзер.
-    return out;
+    return;
   }
 
   const std::string& path = paths_[found.file];
   const Source& source = sources_[found.file];
   std::ifstream file(path.c_str(), std::ios::binary);
   LLM_CHECK_MSG(file.good(), "не удалось открыть " << path);
-  file.seekg(static_cast<std::streamoff>(source.data_begin + found.begin));
-  LLM_CHECK_MSG(file.good(), path << ": не удалось перейти к тензору " << name);
-
-  float* destination = out.data();
+  const int64_t element_bytes = found.dtype == SafeDtype::kF32 ? 4 : 2;
+  file.seekg(static_cast<std::streamoff>(source.data_begin + found.begin +
+                                         first * element_bytes));
+  LLM_CHECK_MSG(file.good(),
+                path << ": не удалось перейти к тензору " << found.name);
 
   if (found.dtype == SafeDtype::kF32) {
     // Прямо в тензор, без промежуточного буфера. Прежде здесь был memcpy из
@@ -425,8 +423,8 @@ Tensor SafeTensors::read(const std::string& name) const {
     file.read(reinterpret_cast<char*>(destination),
               static_cast<std::streamsize>(bytes));
     LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
-                  path << ": файл оборвался на тензоре " << name);
-    return out;
+                  path << ": файл оборвался на тензоре " << found.name);
+    return;
   }
 
   // Половинная точность читается кусками: иначе под сырые байты понадобился
@@ -441,7 +439,7 @@ Tensor SafeTensors::read(const std::string& name) const {
     const std::size_t bytes = static_cast<std::size_t>(take) * 2;
     file.read(buffer.data(), static_cast<std::streamsize>(bytes));
     LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
-                  path << ": файл оборвался на тензоре " << name);
+                  path << ": файл оборвался на тензоре " << found.name);
     for (int64_t i = 0; i < take; ++i) {
       uint16_t bits;
       std::memcpy(&bits, buffer.data() + i * 2, sizeof(bits));
@@ -451,6 +449,27 @@ Tensor SafeTensors::read(const std::string& name) const {
     }
     done += take;
   }
+}
+
+Tensor SafeTensors::read(const std::string& name) const {
+  const SafeTensorEntry& found = entry(name);
+  Tensor out = Tensor::uninitialized(Shape(found.shape));
+  fill(found, 0, found.numel(), out.data());
+  return out;
+}
+
+Tensor SafeTensors::read_rows(const std::string& name, int64_t first_row,
+                              int64_t count) const {
+  const SafeTensorEntry& found = entry(name);
+  LLM_CHECK_MSG(found.shape.size() == 2,
+                "тензор " << name << " не матрица: читать строки нельзя");
+  const int64_t rows = found.shape[0];
+  const int64_t columns = found.shape[1];
+  LLM_CHECK_MSG(first_row >= 0 && count >= 0 && first_row + count <= rows,
+                "тензор " << name << ": строки [" << first_row << ", "
+                          << first_row + count << ") вне 0.." << rows);
+  Tensor out = Tensor::uninitialized(Shape({count, columns}));
+  fill(found, first_row * columns, count * columns, out.data());
   return out;
 }
 

@@ -174,6 +174,20 @@ Int8Weights quantize_weights_int8(const Tensor& weight);
 // квантованное хранилище поэтому служит обоим местам.
 Int8Weights quantize_rows_int8(const Tensor& rows);
 
+// Выделяет хранилище глубины depth и ширины width, заполненное нулями:
+// заготовка под пошаговую загрузку, где столбцы приходят порциями (см. ниже).
+Int8Weights allocate_int8_weights(int64_t depth, int64_t width);
+
+// Квантует порцию строк (n, depth) в столбцы [first, first + n) хранилища,
+// выделенного allocate_int8_weights. Остальные столбцы не трогает.
+//
+// Зачем: таблицу эмбеддингов float-источника не нужно целиком держать в
+// памяти. Квантование строки не зависит от соседних — масштаб считается по её
+// же блокам, — поэтому порции по любому числу строк дают побитово тот же
+// результат, что и одна матрица целиком; quantize_rows_int8 записан через эту
+// функцию, и равенство держится уже тем, что код один.
+void quantize_rows_into(const Tensor& rows, int64_t first, Int8Weights* target);
+
 }  // namespace llm
 
 #endif  // LLM_CORE_INT8_H_

@@ -99,23 +99,47 @@ Int8Weights quantize_weights_int8(const Tensor& weight) {
   return result;
 }
 
+Int8Weights allocate_int8_weights(int64_t depth, int64_t width) {
+  LLM_CHECK_MSG(depth >= 0 && width >= 0,
+                "размеры хранилища отрицательны: " << depth << " x " << width);
+  Int8Weights result;
+  result.depth = depth;
+  result.width = width;
+  const int64_t blocks = quant_blocks(depth);
+  result.values.assign(static_cast<std::size_t>(width * depth), 0);
+  result.scales.assign(static_cast<std::size_t>(width * blocks), 0.0f);
+  return result;
+}
+
+void quantize_rows_into(const Tensor& rows, int64_t first,
+                        Int8Weights* target) {
+  LLM_CHECK_MSG(
+      rows.rank() == 2,
+      "построчное квантование ожидает ранг 2, получено " << rows.shape());
+  LLM_CHECK_MSG(rows.dim(1) == target->depth,
+                "порция строк имеет длину " << rows.dim(1)
+                                            << ", а хранилищу нужна глубина "
+                                            << target->depth);
+  LLM_CHECK_MSG(first >= 0 && first + rows.dim(0) <= target->width,
+                "порция строк [" << first << ", " << first + rows.dim(0)
+                                 << ") выходит за ширину хранилища "
+                                 << target->width);
+  const Tensor dense = rows.is_contiguous() ? rows : rows.contiguous();
+  const int64_t blocks = quant_blocks(target->depth);
+  for (int64_t row = 0; row < dense.dim(0); ++row) {
+    const int64_t column = first + row;
+    quantize_row_int8(dense.data() + row * target->depth, target->depth,
+                      target->values.data() + column * target->depth,
+                      target->scales.data() + column * blocks);
+  }
+}
+
 Int8Weights quantize_rows_int8(const Tensor& rows) {
   LLM_CHECK_MSG(
       rows.rank() == 2,
       "построчное квантование ожидает ранг 2, получено " << rows.shape());
-  const Tensor dense = rows.is_contiguous() ? rows : rows.contiguous();
-  Int8Weights result;
-  result.width = dense.dim(0);
-  result.depth = dense.dim(1);
-  const int64_t blocks = quant_blocks(result.depth);
-  result.values.assign(static_cast<std::size_t>(result.width * result.depth),
-                       0);
-  result.scales.assign(static_cast<std::size_t>(result.width * blocks), 0.0f);
-  for (int64_t row = 0; row < result.width; ++row) {
-    quantize_row_int8(dense.data() + row * result.depth, result.depth,
-                      result.values.data() + row * result.depth,
-                      result.scales.data() + row * blocks);
-  }
+  Int8Weights result = allocate_int8_weights(rows.dim(1), rows.dim(0));
+  quantize_rows_into(rows, 0, &result);
   return result;
 }
 

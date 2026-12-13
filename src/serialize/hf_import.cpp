@@ -45,6 +45,39 @@ void copy_into(const Tensor& source, const nn::NamedParameter* destination,
   *values_copied += source.numel();
 }
 
+// Переносит матрицу HF (строки, столбцы) = (width, depth) в квантованный слот
+// порциями строк, не держа её float-копию целиком. Годится и таблице (слот
+// rows), и линейному весу (выход, вход), который у нас хранится столбцом по
+// глубине, то есть строка файла и есть столбец хранилища — транспонировать не
+// нужно. Результат побитово равен квантованию целой матрицы (см.
+// nn::assign_weight_rows).
+//
+// Форму файла сверяем сами: порции проверяют только длину строки, а лишние или
+// недостающие строки при порционном чтении иначе остались бы незамеченными —
+// недостающие дали бы нулевые столбцы без единого сообщения.
+void stream_rows_into(const SafeTensors& file, const std::string& from,
+                      const nn::NamedParameter* slot, int64_t* values_copied) {
+  const SafeTensorEntry* found = nullptr;
+  for (std::size_t i = 0; i < file.entries().size(); ++i) {
+    if (file.entries()[i].name == from) {
+      found = &file.entries()[i];
+    }
+  }
+  LLM_CHECK_MSG(found != nullptr, "в файле нет тензора " << from);
+  LLM_CHECK_MSG(found->shape.size() == 2 && found->shape[0] == slot->width &&
+                    found->shape[1] == slot->depth,
+                from << ": форма в файле не (" << slot->width << ", "
+                     << slot->depth << ") — слоту " << slot->name);
+  nn::begin_weight_rows(*slot);
+  const int64_t step = nn::weight_rows_per_chunk(*slot);
+  for (int64_t first = 0; first < slot->width; first += step) {
+    const int64_t count = std::min(step, slot->width - first);
+    nn::assign_weight_rows(*slot, first, file.read_rows(from, first, count),
+                           from);
+  }
+  *values_copied += slot->width * slot->depth;
+}
+
 // Ищет параметр модели по имени. Имена у нас складываются из префиксов, и
 // опечатка в префиксе дала бы «параметр не найден» на ровном месте, поэтому
 // сообщение показывает, что вообще есть.
@@ -551,15 +584,25 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // Два способа переноса, которыми описывается почти всё: с
   // транспонированием (линейный слой) и как есть (вектор или таблица строк).
   const auto transposed = [&](const std::string& from, const std::string& to) {
+    const nn::NamedParameter* slot = find_parameter(&parameters, to);
+    if (slot->quantized != nullptr && !slot->rows) {
+      stream_rows_into(file, from, slot, &report.values_copied);
+      used.push_back(from);
+      return;
+    }
     const Tensor value = file.read(from);
-    copy_into(transpose_matrix(value), find_parameter(&parameters, to), from,
-              &report.values_copied);
+    copy_into(transpose_matrix(value), slot, from, &report.values_copied);
     used.push_back(from);
   };
   const auto plain = [&](const std::string& from, const std::string& to) {
+    const nn::NamedParameter* slot = find_parameter(&parameters, to);
+    if (slot->quantized != nullptr && slot->rows) {
+      stream_rows_into(file, from, slot, &report.values_copied);
+      used.push_back(from);
+      return;
+    }
     const Tensor value = file.read(from);
-    copy_into(value, find_parameter(&parameters, to), from,
-              &report.values_copied);
+    copy_into(value, slot, from, &report.values_copied);
     used.push_back(from);
   };
   // Перестановка каналов, потом транспонирование. Порядок важен: перестановка

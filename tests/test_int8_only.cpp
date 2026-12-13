@@ -1047,3 +1047,120 @@ LLM_TEST(Int8Table, RefusesWhatNeedsAFloatTable) {
   LLM_EXPECT_THROWS(tabled.enable_lora(lora));
   std::remove(path.c_str());
 }
+
+namespace {
+
+// Возвращает прежний бюджет порции при выходе из области видимости: тест,
+// упавший посередине, иначе оставил бы крошечный бюджет всем следующим.
+struct ChunkBudget {
+  explicit ChunkBudget(int64_t values)
+      : previous(llm::nn::set_weight_chunk_values(values)) {}
+  ~ChunkBudget() { llm::nn::set_weight_chunk_values(previous); }
+  int64_t previous;
+};
+
+}  // namespace
+
+LLM_TEST(Int8Table, ChunkedQuantisationEqualsTheWholeMatrixBitForBit) {
+  // Порции по любому числу строк обязаны дать то же хранилище, что и вся
+  // матрица. Размеры порций подобраны так, чтобы последняя была неполной (5 и
+  // 36 не делят 37) и чтобы были крайние случаи: по одной строке и всё сразу.
+  // Глубина 45 — неполный последний блок.
+  const llm::Tensor table = random_tensor(llm::Shape({37, 45}), 9411);
+  const llm::Int8Weights whole = llm::quantize_rows_int8(table);
+  for (int64_t step : {1, 5, 36, 37}) {
+    llm::Int8Weights chunked = llm::allocate_int8_weights(45, 37);
+    int64_t pieces = 0;
+    for (int64_t first = 0; first < 37; first += step) {
+      const int64_t count = std::min(step, 37 - first);
+      llm::quantize_rows_into(table.slice(0, first, count), first, &chunked);
+      ++pieces;
+    }
+    LLM_CHECK_MSG(
+        chunked.values == whole.values && chunked.scales == whole.scales,
+        "порции по " << step << " строк разошлись с целой матрицей");
+    LLM_CHECK_MSG(step == 37 ? pieces == 1 : pieces > 1,
+                  "разбиение не состоялось при шаге " << step);
+  }
+  LLM_CHECK_MSG(whole.scales[0] != 0.0f, "хранилище пустое — сверять нечего");
+
+  // Порция, которой некуда лечь, и порция чужой длины отвергаются.
+  llm::Int8Weights target = llm::allocate_int8_weights(45, 37);
+  bool refused = false;
+  try {
+    llm::quantize_rows_into(table.slice(0, 0, 5), 33, &target);
+  } catch (const std::exception& error) {
+    refused = std::string(error.what()).find("выходит за ширину") !=
+              std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "порция за краем хранилища не отвергнута");
+  refused = false;
+  try {
+    llm::quantize_rows_into(random_tensor(llm::Shape({2, 44}), 1), 0, &target);
+  } catch (const std::exception& error) {
+    refused =
+        std::string(error.what()).find("нужна глубина") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "порция чужой длины не отвергнута");
+}
+
+LLM_TEST(Int8Table, FloatCheckpointStreamsTheTableInChunks) {
+  // Таблица float-файла читается порциями, а не одним куском. Результат
+  // обязан совпасть до байта с загрузкой одним куском: сравниваются файлы
+  // квантованных чекпоинтов, записанные из обеих моделей.
+  const ModelConfig config = dense_config();
+  const std::string source = write_checkpoint(config, "stream_table");
+
+  const auto load_and_save = [&](int64_t budget, const char* out) {
+    const ChunkBudget guard(budget);
+    Model model(config, 1, llm::nn::WeightStorage::kInt8WithTable);
+    const int64_t before = llm::nn::weight_chunks_received("token_embedding");
+    llm::serialize::load_checkpoint(source, &model);
+    // Сколько порций приняла таблица — считается по тому же слоту и бюджету.
+    // Без этого порча «таблица читается целиком» давала бы те же байты.
+    const std::vector<llm::nn::NamedParameter> slots = model.weight_slots();
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].name == "token_embedding") {
+        const int64_t step = llm::nn::weight_rows_per_chunk(slots[i]);
+        const int64_t expected = (slots[i].width + step - 1) / step;
+        LLM_CHECK_EQ(
+            llm::nn::weight_chunks_received("token_embedding") - before,
+            expected);
+        LLM_CHECK_MSG(budget > 1000 ? expected == 1 : expected > 1,
+                      "бюджет " << budget << ": порций " << expected);
+      }
+    }
+    llm::serialize::save_quantized_checkpoint(out, &model, 7);
+    return std::string(out);
+  };
+  const std::string whole =
+      load_and_save(int64_t(1) << 30, "/tmp/llm_stream_whole.llmq");
+  // 100 значений на порцию: меньше одной строки таблицы, то есть по строке.
+  const std::string pieces = load_and_save(100, "/tmp/llm_stream_pieces.llmq");
+  // 777 значений: несколько строк, но не все.
+  const std::string few = load_and_save(777, "/tmp/llm_stream_few.llmq");
+
+  const std::vector<char> a = read_bytes(whole);
+  LLM_CHECK_MSG(a == read_bytes(pieces), "по строке: файлы разошлись");
+  LLM_CHECK_MSG(a == read_bytes(few), "по несколько строк: файлы разошлись");
+
+  // Сторож: бюджет и вправду дробит таблицу. Без него все три загрузки читали
+  // бы таблицу одним куском, и сравнение ничего бы не значило.
+  Model probe(config, 1, llm::nn::WeightStorage::kInt8WithTable);
+  const std::vector<llm::nn::NamedParameter> slots = probe.weight_slots();
+  bool found = false;
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].name == "token_embedding") {
+      found = true;
+      const ChunkBudget guard(777);
+      LLM_CHECK_MSG(llm::nn::weight_rows_per_chunk(slots[i]) < slots[i].width,
+                    "бюджет не дробит таблицу");
+      LLM_CHECK(llm::nn::weight_rows_per_chunk(slots[i]) >= 1);
+    }
+  }
+  LLM_CHECK_MSG(found, "слот таблицы не найден");
+  std::remove(whole.c_str());
+  std::remove(pieces.c_str());
+  std::remove(few.c_str());
+  std::remove(source.c_str());
+}

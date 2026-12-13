@@ -25,25 +25,8 @@
 #include "autograd/node.h"
 #include "core/check.h"
 #include "nn/model.h"
+#include "peak.h"
 #include "serialize/checkpoint.h"
-
-namespace {
-
-// Значение строки вида "VmHWM:   123456 kB" из /proc/self/status, в мегабайтах;
-// минус единица, если прочитать не удалось.
-double status_megabytes(const char* key) {
-  std::ifstream status("/proc/self/status");
-  std::string line;
-  const std::size_t length = std::strlen(key);
-  while (std::getline(status, line)) {
-    if (line.compare(0, length, key) == 0) {
-      return std::stod(line.substr(length + 1)) / 1024.0;
-    }
-  }
-  return -1.0;
-}
-
-}  // namespace
 
 int main(int argc, char** argv) {
   const char* const usage = "<чекпоинт.llmw|.llmq> [float|int8|int8-table]";
@@ -74,8 +57,8 @@ int main(int argc, char** argv) {
               static_cast<double>(bytes.quantized_bytes) / 1048576.0,
               static_cast<double>(bytes.float_bytes + bytes.quantized_bytes) /
                   1048576.0);
-  const double peak = status_megabytes("VmHWM");
-  const double now = status_megabytes("VmRSS");
+  const double peak = bench::peak_megabytes();
+  const double now = bench::current_megabytes();
   if (peak < 0.0) {
     std::printf("пик памяти процесса: не удалось узнать (нет /proc)\n");
   } else {

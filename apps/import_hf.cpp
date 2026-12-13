@@ -32,6 +32,7 @@
 #include "args.h"
 #include "core/check.h"
 #include "nn/model.h"
+#include "peak.h"
 #include "serialize/checkpoint.h"
 #include "serialize/hf_config.h"
 #include "serialize/hf_import.h"
@@ -196,6 +197,13 @@ int run(int argc, char** argv) {
     llm::serialize::save_checkpoint(output, &model, 0);
   }
   std::printf("записано: %s\n", output.c_str());
+  // Пик памяти за весь импорт: он, а не размер модели, решает, хватит ли машине
+  // памяти. Печатается всегда, потому что для этой программы он и есть
+  // результат, ради которого режим .llmq существует.
+  const double peak = bench::peak_megabytes();
+  if (peak >= 0.0) {
+    std::printf("пик памяти процесса за импорт: %.1f МБ\n", peak);
+  }
 
   if (config.eos_token_id >= 0) {
     std::printf("токен конца текста: %lld\n",

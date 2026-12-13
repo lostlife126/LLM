@@ -1,5 +1,6 @@
 #include "serialize/checkpoint.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -359,6 +360,26 @@ void read_float_entry(std::ifstream* file, const std::string& path,
                   : slot.value->value().dim(static_cast<int>(axis));
     LLM_CHECK_MSG(sizes[axis] == expected,
                   "у параметра " << name << " разошлась ось " << axis);
+  }
+
+  if (quantized && slot.rows) {
+    // Таблица идёт построчно (словарь, d_model) — ровно так, как лежит в файле,
+    // поэтому читается порциями и квантуется на лету: float-копия живёт лишь
+    // одну порцию, а не всю таблицу. Матрицы (вход, выход) так не читаются:
+    // их строка файла — это строка ГЛУБИНЫ, а не столбец хранилища, и порция
+    // потребовала бы транспонирования; они остаются целиком (см. README).
+    nn::begin_weight_rows(slot);
+    const int64_t step = nn::weight_rows_per_chunk(slot);
+    for (int64_t first = 0; first < slot.width; first += step) {
+      const int64_t count = std::min(step, slot.width - first);
+      Tensor chunk = Tensor::uninitialized(Shape({count, slot.depth}));
+      file->read(reinterpret_cast<char*>(chunk.data()),
+                 static_cast<std::streamsize>(chunk.numel() * sizeof(float)));
+      LLM_CHECK_MSG(file->good(),
+                    "файл " << path << " оборвался на параметре " << name);
+      nn::assign_weight_rows(slot, first, chunk, name);
+    }
+    return;
   }
 
   if (quantized) {

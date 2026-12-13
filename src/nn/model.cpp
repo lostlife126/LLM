@@ -1,6 +1,7 @@
 #include "nn/model.h"
 
 #include <cmath>
+#include <map>
 #include <sstream>
 
 #include "autograd/nn.h"
@@ -1933,6 +1934,67 @@ void assign_weight(const NamedParameter& slot, const Tensor& source,
   }
   const Tensor dense = source.contiguous();
   std::copy(dense.data(), dense.data() + dense.numel(), target.data());
+}
+
+namespace {
+
+int64_t g_weight_chunk_values = int64_t(1) << 20;
+
+std::map<std::string, int64_t>& chunk_counters() {
+  static std::map<std::string, int64_t> counters;
+  return counters;
+}
+
+void check_streamable(const NamedParameter& slot, const char* caller) {
+  LLM_CHECK_MSG(slot.quantized != nullptr,
+                caller << ": слот " << slot.name << " не квантованный");
+}
+
+}  // namespace
+
+int64_t set_weight_chunk_values(int64_t values) {
+  LLM_CHECK_MSG(values >= 1,
+                "бюджет порции должен быть положительным: " << values);
+  const int64_t previous = g_weight_chunk_values;
+  g_weight_chunk_values = values;
+  return previous;
+}
+
+int64_t weight_chunks_received(const std::string& slot_name) {
+  const std::map<std::string, int64_t>& counters = chunk_counters();
+  const std::map<std::string, int64_t>::const_iterator found =
+      counters.find(slot_name);
+  return found == counters.end() ? 0 : found->second;
+}
+
+int64_t weight_rows_per_chunk(const NamedParameter& slot) {
+  check_streamable(slot, "weight_rows_per_chunk");
+  const int64_t depth = slot.depth > 0 ? slot.depth : 1;
+  const int64_t rows = g_weight_chunk_values / depth;
+  return rows < 1 ? 1 : rows;
+}
+
+void begin_weight_rows(const NamedParameter& slot) {
+  check_streamable(slot, "begin_weight_rows");
+  *slot.quantized = allocate_int8_weights(slot.depth, slot.width);
+}
+
+void assign_weight_rows(const NamedParameter& slot, int64_t first_row,
+                        const Tensor& chunk, const std::string& what) {
+  check_streamable(slot, "assign_weight_rows");
+  LLM_CHECK_MSG(chunk.rank() == 2 && chunk.dim(1) == slot.depth,
+                what << ": порция формы " << chunk.shape() << ", а слоту "
+                     << slot.name << " нужны строки длины " << slot.depth);
+  // Хранилище должно быть заведено begin_weight_rows под ту же форму: иначе
+  // порция легла бы в чужой или пустой буфер.
+  LLM_CHECK_MSG(
+      slot.quantized->depth == slot.depth &&
+          slot.quantized->width == slot.width &&
+          static_cast<int64_t>(slot.quantized->values.size()) ==
+              slot.depth * slot.width,
+      what << ": слот " << slot.name << " не подготовлен begin_weight_rows");
+  quantize_rows_into(chunk, first_row, slot.quantized);
+  ++chunk_counters()[slot.name];
 }
 
 }  // namespace nn

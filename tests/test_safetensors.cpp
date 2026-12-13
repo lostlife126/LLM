@@ -484,3 +484,99 @@ LLM_TEST(Safetensors, HalfPrecisionLongerThanOneChunkReadsWhole) {
   }
   std::remove(path.c_str());
 }
+
+LLM_TEST(Safetensors, ReadRowsEqualsASliceOfTheWholeTensorBitForBit) {
+  // Порция строк обязана совпасть с тем же куском целого тензора до бита, для
+  // каждого из трёх типов. Три тензора лежат в файле подряд, и у второго и
+  // третьего смещение не нулевое: ошибка в сдвиге на первую строку или в
+  // размере элемента (4 байта у F32, 2 у половинных) прочла бы соседа.
+  //
+  // Размер последнего тензора — 300 x 300 = 90000 значений, больше куска
+  // преобразования в 65536: порция через границу куска тоже проверяется.
+  const int64_t rows = 7;
+  const int64_t columns = 5;
+  const int64_t big = 300;
+  std::vector<float> f32(static_cast<std::size_t>(rows * columns));
+  std::vector<uint16_t> f16(f32.size());
+  std::vector<uint16_t> wide(static_cast<std::size_t>(big * big));
+  for (std::size_t i = 0; i < f32.size(); ++i) {
+    f32[i] = 0.25f * static_cast<float>(i) - 3.0f;
+    // Конечные половинные числа: порядок 0x3C00 (единица) плюс разброс.
+    f16[i] = static_cast<uint16_t>(0x3C00u + i * 37u);
+  }
+  for (std::size_t i = 0; i < wide.size(); ++i) {
+    wide[i] = static_cast<uint16_t>(0x3F80u + (i * 11u) % 0x300u);
+  }
+  const int64_t f32_end = static_cast<int64_t>(f32.size()) * 4;
+  const int64_t f16_end = f32_end + static_cast<int64_t>(f16.size()) * 2;
+  const int64_t wide_end = f16_end + static_cast<int64_t>(wide.size()) * 2;
+  std::ostringstream header;
+  header << "{\"a\":{\"dtype\":\"F32\",\"shape\":[" << rows << "," << columns
+         << "],\"data_offsets\":[0," << f32_end << "]},"
+         << "\"b\":{\"dtype\":\"F16\",\"shape\":[" << rows << "," << columns
+         << "],\"data_offsets\":[" << f32_end << "," << f16_end << "]},"
+         << "\"c\":{\"dtype\":\"BF16\",\"shape\":[" << big << "," << big
+         << "],\"data_offsets\":[" << f16_end << "," << wide_end << "]},"
+         << "\"v\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":["
+         << wide_end << "," << wide_end + 4 << "]}}";
+  const std::string path = temp_path(41);
+  write_file(path, header.str(),
+             float_bytes(f32) + u16_bytes(f16) + u16_bytes(wide) +
+                 float_bytes(std::vector<float>(1, 1.0f)));
+
+  const SafeTensors file = SafeTensors::load(path);
+  const char* const names[] = {"a", "b", "c"};
+  const int64_t sizes[] = {rows, rows, big};
+  const int64_t widths[] = {columns, columns, big};
+  for (int which = 0; which < 3; ++which) {
+    const llm::Tensor whole = file.read(names[which]);
+    const int64_t n = sizes[which];
+    const int64_t w = widths[which];
+    // Начало, середина, последняя строка, пустая порция, всё целиком.
+    const int64_t cases[][2] = {{0, 1}, {1, 3}, {n - 1, 1}, {2, 0}, {0, n}};
+    for (std::size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      const int64_t first = cases[c][0];
+      const int64_t count = cases[c][1];
+      const llm::Tensor part = file.read_rows(names[which], first, count);
+      LLM_CHECK_EQ(part.rank(), 2);
+      LLM_CHECK_EQ(part.dim(0), count);
+      LLM_CHECK_EQ(part.dim(1), w);
+      LLM_CHECK_MSG(
+          count == 0 || std::memcmp(part.data(), whole.data() + first * w,
+                                    static_cast<std::size_t>(count * w) *
+                                        sizeof(float)) == 0,
+          names[which] << ": строки [" << first << ", " << first + count
+                       << ") разошлись с целым");
+    }
+    // Сторож: у целого тензора значения различны, иначе любой сдвиг дал бы то
+    // же самое.
+    LLM_CHECK_MSG(
+        whole.data()[0] != whole.data()[w] ||
+            whole.data()[1] != whole.data()[w + 1],
+        names[which] << ": соседние строки одинаковы — сверять нечего");
+  }
+
+  // Что читать нельзя: строки за концом, отрицательное начало, одномерный.
+  bool refused = false;
+  try {
+    file.read_rows("a", rows - 1, 2);
+  } catch (const std::exception& error) {
+    refused = std::string(error.what()).find("вне 0..") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "порция за концом тензора не отвергнута");
+  refused = false;
+  try {
+    file.read_rows("a", -1, 1);
+  } catch (const std::exception& error) {
+    refused = std::string(error.what()).find("вне 0..") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "отрицательное начало не отвергнуто");
+  refused = false;
+  try {
+    file.read_rows("v", 0, 1);
+  } catch (const std::exception& error) {
+    refused = std::string(error.what()).find("не матрица") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "одномерный тензор прочитан построчно");
+  std::remove(path.c_str());
+}

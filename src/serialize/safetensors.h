@@ -100,6 +100,13 @@ class SafeTensors {
   // в трансформере без свёрток, но ограничения на ранг здесь нет.
   Tensor read(const std::string& name) const;
 
+  // Читает count строк двумерного тензора, начиная с first_row, как матрицу
+  // (count, столбцов). Тем же преобразованием к float32, что и read, поэтому
+  // склейка порций побитово равна read целиком. Нужна загрузке в квантованный
+  // слот: таблица эмбеддингов не обязана жить в памяти float целиком.
+  Tensor read_rows(const std::string& name, int64_t first_row,
+                   int64_t count) const;
+
   // Метаданные из поля __metadata__, если оно есть. Туда кладут формат
   // («pt») и иногда происхождение модели; для загрузки не нужны, но в
   // сообщении об ошибке помогают понять, что за файл подсунули.
@@ -119,6 +126,12 @@ class SafeTensors {
   void append_file(const std::string& path);
 
   const SafeTensorEntry& entry(const std::string& name) const;
+
+  // Читает count значений тензора, начиная с first-го, в destination как float.
+  // Общее тело read и read_rows: преобразование dtype и проверка обрыва файла
+  // живут в одном месте.
+  void fill(const SafeTensorEntry& found, int64_t first, int64_t count,
+            float* destination) const;
 
   // Чем набор называть в сообщениях: путь одиночного файла либо путь индекса.
   std::string label_;

@@ -3347,3 +3347,129 @@ LLM_TEST(Hf, RopeScalingChangesTheAnswers) {
                                               "почти ни на что не "
                                               "влияет");
 }
+
+namespace {
+
+// Возвращает прежний бюджет порции при выходе: упавший посередине тест не
+// должен оставить крошечный бюджет следующим.
+struct ChunkBudget {
+  explicit ChunkBudget(int64_t values)
+      : previous(llm::nn::set_weight_chunk_values(values)) {}
+  ~ChunkBudget() { llm::nn::set_weight_chunk_values(previous); }
+  int64_t previous;
+};
+
+std::vector<char> file_bytes(const std::string& path) {
+  std::ifstream file(path.c_str(), std::ios::binary);
+  return std::vector<char>((std::istreambuf_iterator<char>(file)),
+                           std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+LLM_TEST(Hf, ImportStreamsRowsOfTheTableAndTheHeadInChunks) {
+  // Таблица и несвязанная выходная голова приходят из файла как (строки,
+  // столбцы) и читаются порциями строк. Результат обязан совпасть до байта с
+  // чтением одним куском — для обоих режимов квантования и всех трёх
+  // конфигураций (в третьей эмбеддинги связаны, головы нет).
+  const llm::nn::ModelConfig configs[] = {small_qwen3_moe(), small_qwen35_moe(),
+                                          small_llama()};
+  const llm::nn::WeightStorage modes[] = {
+      llm::nn::WeightStorage::kInt8Only,
+      llm::nn::WeightStorage::kInt8WithTable};
+  int64_t streamed_in_total = 0;
+  for (int c = 0; c < 3; ++c) {
+    const std::string path =
+        "/tmp/llm_hf_stream_" + std::to_string(c) + ".safetensors";
+    llm::nn::Model source(configs[c], 4242);
+    scatter_parameters(&source, 777 + c);
+    llm::serialize::write_safetensors(
+        path, llm::serialize::export_hf_weights(&source));
+    const HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(configs[c]), "своё",
+        configs[c].max_seq_len);
+    const SafeTensors file = SafeTensors::load(path);
+
+    for (int m = 0; m < 2; ++m) {
+      const auto import_and_save = [&](int64_t budget, const char* out) {
+        const ChunkBudget guard(budget);
+        llm::nn::Model model(read.model, 1, modes[m]);
+        const char* const watched[] = {"token_embedding", "lm_head.weight"};
+        int64_t before[2];
+        for (int w = 0; w < 2; ++w) {
+          before[w] = llm::nn::weight_chunks_received(watched[w]);
+        }
+        llm::serialize::import_hf_weights(file, read, &model);
+        // Порции считаются по слотам таблицы и головы: если слот квантован,
+        // он принял ровно ceil(строк / шаг) порций, если нет (float-таблица в
+        // режиме kInt8Only, связанные эмбеддинги без головы) — ни одной. Без
+        // счёта порча «читать целиком» давала бы те же байты.
+        const std::vector<llm::nn::NamedParameter> slots = model.weight_slots();
+        int64_t counted = 0;
+        for (int w = 0; w < 2; ++w) {
+          int64_t expected = 0;
+          for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].name == watched[w] && slots[i].quantized != nullptr) {
+              const int64_t step = llm::nn::weight_rows_per_chunk(slots[i]);
+              expected = (slots[i].width + step - 1) / step;
+            }
+          }
+          LLM_CHECK_MSG(
+              llm::nn::weight_chunks_received(watched[w]) - before[w] ==
+                  expected,
+              "конфигурация "
+                  << c << ", режим " << m << ", слот " << watched[w]
+                  << ": порций "
+                  << llm::nn::weight_chunks_received(watched[w]) - before[w]
+                  << " вместо " << expected);
+          counted += expected;
+        }
+        LLM_CHECK_MSG(budget > 1000 || counted == 0 || counted > 2,
+                      "бюджет не дробит строки — сверять нечего");
+        if (budget <= 1000) {
+          streamed_in_total += counted;
+        }
+        llm::serialize::save_quantized_checkpoint(out, &model, 0);
+        return file_bytes(out);
+      };
+      const std::vector<char> whole =
+          import_and_save(int64_t(1) << 30, "/tmp/llm_hf_stream_whole.llmq");
+      const std::vector<char> pieces =
+          import_and_save(100, "/tmp/llm_hf_stream_pieces.llmq");
+      LLM_CHECK_MSG(!whole.empty() && whole == pieces,
+                    "конфигурация " << c << ", режим " << m
+                                    << ": порционный импорт разошёлся с целым");
+    }
+    std::remove(path.c_str());
+  }
+  LLM_CHECK_MSG(streamed_in_total > 0, "ни один слот не читался порциями");
+  std::remove("/tmp/llm_hf_stream_whole.llmq");
+  std::remove("/tmp/llm_hf_stream_pieces.llmq");
+}
+
+LLM_TEST(Hf, StreamedRowsRefuseAFileWithADifferentNumberOfRows) {
+  // Порции проверяют лишь длину строки, а число строк в файле иначе осталось бы
+  // незамеченным: недостающие строки дали бы нулевые столбцы без единого
+  // сообщения, лишние остались бы непрочитанными. Поэтому форму файла сверяет
+  // сам перенос. Здесь словарь конфигурации на единицу больше файлового.
+  const llm::nn::ModelConfig config = small_qwen3_moe();
+  const std::string path = "/tmp/llm_hf_stream_shape.safetensors";
+  llm::nn::Model source(config, 4242);
+  scatter_parameters(&source, 5);
+  llm::serialize::write_safetensors(path,
+                                    llm::serialize::export_hf_weights(&source));
+  HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  read.model.vocab_size += 1;
+  const SafeTensors file = SafeTensors::load(path);
+  llm::nn::Model model(read.model, 1, llm::nn::WeightStorage::kInt8WithTable);
+  bool refused = false;
+  try {
+    llm::serialize::import_hf_weights(file, read, &model);
+  } catch (const std::exception& error) {
+    refused =
+        std::string(error.what()).find("форма в файле не") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused, "файл с другим числом строк не отвергнут по форме");
+  std::remove(path.c_str());
+}
