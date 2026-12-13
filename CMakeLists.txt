@@ -75,6 +75,7 @@ add_library(llm_core
   src/core/cpu.cpp
   src/core/dims.cpp
   src/core/half.cpp
+  src/core/int8.cpp
   src/core/quantize.cpp
   src/core/random.cpp
   src/core/shape.cpp
@@ -95,6 +96,7 @@ add_library(llm_core
   src/ops/nn.cpp
   src/ops/rope.cpp
   src/ops/gemm.cpp
+  src/ops/int8_dot.cpp
   src/ops/micro_kernel.cpp
   src/ops/matmul.cpp
   src/ops/reduce.cpp
@@ -201,6 +203,7 @@ add_executable(llm_tests
   tests/test_hf.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
+  tests/test_int8.cpp
   tests/test_iterate.cpp
   tests/test_json.cpp
   tests/test_lora.cpp

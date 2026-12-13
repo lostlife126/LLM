@@ -6,6 +6,8 @@
 #include "core/check.h"
 #include "core/thread_pool.h"
 #include "ops/gemm.h"
+#include "ops/int8_dot.h"
+#include "ops/parallel.h"
 
 namespace llm {
 namespace ops {
@@ -112,6 +114,68 @@ void check_operands(const Tensor& a, const Tensor& b) {
 }
 
 }  // namespace
+
+Tensor matmul_int8(const Tensor& a, const Int8Matrix& b) {
+  LLM_CHECK_MSG(a.rank() == 2 || a.rank() == 3,
+                "matmul_int8 ожидает ранг 2 или 3, получено " << a.shape());
+  LLM_CHECK_MSG(a.dim(-1) == b.depth,
+                "несовместимые формы: " << a.shape() << " и матрица " << b.depth
+                                        << " x " << b.width);
+
+  const int64_t k = b.depth;
+  const int64_t n = b.width;
+  const int64_t m = a.dim(-2);
+  const int64_t batch = a.rank() == 3 ? a.dim(0) : 1;
+  const int64_t rows = batch * m;
+
+  Tensor out =
+      Tensor::uninitialized(a.rank() == 2 ? Shape{m, n} : Shape{batch, m, n});
+  if (out.numel() == 0) {
+    return out;
+  }
+
+  const Tensor dense = a.is_contiguous() ? a : a.contiguous();
+  const float* source = dense.data();
+  const int64_t blocks = quant_blocks(k);
+
+  // Квантование левой стороны: один раз на строку, а не на каждый столбец.
+  // Это и есть причина, по которой оно вынесено сюда, а не внутрь цикла по
+  // столбцам: строка A участвует во всех n скалярных произведениях, и
+  // квантовать её n раз значило бы делать работу порядка m * n * k вместо
+  // m * k.
+  std::vector<int8_t> a_values(static_cast<std::size_t>(rows * k), 0);
+  std::vector<float> a_scales(static_cast<std::size_t>(rows * blocks), 0.0f);
+  for_rows(rows, k, [&](int64_t row) {
+    quantize_row_int8(source + row * k, k, a_values.data() + row * k,
+                      a_scales.data() + row * blocks);
+  });
+
+  float* destination = out.data();
+  for_rows(rows, n * k, [&](int64_t row) {
+    const int8_t* a_row = a_values.data() + row * k;
+    const float* a_row_scales = a_scales.data() + row * blocks;
+    float* out_row = destination + row * n;
+    for (int64_t column = 0; column < n; ++column) {
+      const int8_t* b_column = b.values + column * k;
+      const float* b_column_scales = b.scales + column * blocks;
+      // Сумма по блокам — с плавающей точкой и по возрастанию номера блока.
+      // Внутри блока сумма целая и точная, поэтому единственное место, где у
+      // этой функции вообще есть порядок сложений, — вот этот цикл.
+      float total = 0.0f;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const int64_t begin = block * kQuantBlock;
+        const int64_t length =
+            begin + kQuantBlock < k ? kQuantBlock : k - begin;
+        const int32_t product =
+            dot_int8(a_row + begin, b_column + begin, length);
+        total += a_row_scales[block] * b_column_scales[block] *
+                 static_cast<float>(product);
+      }
+      out_row[column] = total;
+    }
+  });
+  return out;
+}
 
 void matmul_into(const Tensor& a, const Tensor& b, float alpha, float beta,
                  Tensor* out) {
