@@ -1105,6 +1105,182 @@ LLM_TEST(Nn, ElementwiseKernelsDoNotDependOnThreadCount) {
   }
 }
 
+LLM_TEST(Nn, SinkTakesMassAwayFromTheKeys) {
+  // Эталон считается в double по независимой записи: p_j =
+  // exp(l_j) / (exp(s) + sum exp(l_k)), где l — отмасштабированные оценки, а s
+  // — сток. Сравнивается и каждая вероятность, и масса строки: именно масса
+  // показывает, что сток попал в ЗНАМЕНАТЕЛЬ, а не просто прибавился куда-то.
+  const int64_t queries = 5;
+  const int64_t keys = 5;
+  const llm::Tensor scores =
+      random_tensor(llm::Shape({1, queries, keys}), 8801);
+  const float scale = 0.5f;
+  llm::Tensor sinks = llm::Tensor::zeros(llm::Shape({1}));
+  sinks(0) = 0.7f;
+
+  const llm::Tensor actual =
+      llm::ops::masked_softmax(scores, scale, 0, 0, sinks);
+
+  bool anything_taken = false;
+  for (int64_t query = 0; query < queries; ++query) {
+    const int64_t limit = query + 1;
+    double total = std::exp(0.7);
+    for (int64_t key = 0; key < limit; ++key) {
+      total += std::exp(static_cast<double>(scores(0, query, key)) * scale);
+    }
+    double mass = 0.0;
+    for (int64_t key = 0; key < limit; ++key) {
+      const double expected =
+          std::exp(static_cast<double>(scores(0, query, key)) * scale) / total;
+      LLM_EXPECT_NEAR(actual(0, query, key), expected, 1e-6);
+      mass += actual(0, query, key);
+    }
+    for (int64_t key = limit; key < keys; ++key) {
+      LLM_CHECK_MSG(actual(0, query, key) == 0.0f,
+                    "закрытая позиция " << key << " не нулевая");
+    }
+    // Масса строки обязана быть МЕНЬШЕ единицы — в этом весь приём.
+    LLM_CHECK_MSG(mass < 0.999, "строка " << query << " в сумме дала " << mass
+                                          << " — сток массы не забрал");
+    if (mass < 0.9) {
+      anything_taken = true;
+    }
+  }
+  // Сторож: хотя бы у одной строки сток должен забрать заметную долю, иначе
+  // проверка прошла бы и при почти нулевом его влиянии.
+  LLM_CHECK_MSG(anything_taken,
+                "сток нигде не забрал заметной доли — проверка вырождена");
+}
+
+LLM_TEST(Nn, SinkBelongsToItsHeadNotToItsBatchElement) {
+  // Ось матриц — это (батч, головы), поэтому голова матрицы m равна
+  // m % heads. Перепутать с m / heads значит выдать головам чужие стоки:
+  // ничего не упадёт, а модель будет считать не то.
+  //
+  // Устройство проверки: два элемента батча по три головы, оценки у ВСЕХ
+  // шести матриц одинаковые, а стоки у голов разные. Тогда масса строки
+  // зависит только от головы, и матрицы обязаны разбиться на пары
+  // (0, 3), (1, 4), (2, 5). При делении вместо остатка парами оказались бы
+  // (0, 1, 2) и (3, 4, 5).
+  const int64_t heads = 3;
+  const int64_t queries = 4;
+  const int64_t keys = 4;
+  llm::Tensor scores =
+      llm::Tensor::zeros(llm::Shape({2 * heads, queries, keys}));
+  const llm::Tensor pattern = random_tensor(llm::Shape({queries, keys}), 8802);
+  for (int64_t matrix = 0; matrix < 2 * heads; ++matrix) {
+    for (int64_t query = 0; query < queries; ++query) {
+      for (int64_t key = 0; key < keys; ++key) {
+        scores(matrix, query, key) = pattern(query, key);
+      }
+    }
+  }
+  llm::Tensor sinks = llm::Tensor::zeros(llm::Shape({heads}));
+  sinks(0) = -3.0f;  // почти не забирает
+  sinks(1) = 0.0f;
+  sinks(2) = 3.0f;  // забирает почти всё
+
+  const llm::Tensor out = llm::ops::masked_softmax(scores, 1.0f, 0, 0, sinks);
+
+  const auto row_mass = [&](int64_t matrix, int64_t query) {
+    double mass = 0.0;
+    for (int64_t key = 0; key < keys; ++key) {
+      mass += out(matrix, query, key);
+    }
+    return mass;
+  };
+  for (int64_t query = 1; query < queries; ++query) {
+    for (int64_t head = 0; head < heads; ++head) {
+      LLM_EXPECT_NEAR(row_mass(head, query), row_mass(heads + head, query),
+                      1e-6);
+    }
+    // И сторож: массы у разных голов обязаны РАЗЛИЧАТЬСЯ, иначе равенство
+    // выше выполнялось бы при любой раскладке.
+    LLM_CHECK_MSG(row_mass(0, query) - row_mass(2, query) > 0.3,
+                  "массы голов 0 и 2 на строке "
+                      << query << " почти совпали (" << row_mass(0, query)
+                      << " и " << row_mass(2, query)
+                      << ") — проверка не различает раскладки");
+  }
+}
+
+LLM_TEST(Nn, AbsentSinkChangesNothingBitForBit) {
+  // Договор: пустой тензор стоков обязан давать РОВНО прежние числа. Иначе
+  // появление признака переписало бы все прежние прогоны, и сравнивать их
+  // между собой стало бы нельзя. Слагаемое стока — точный нуль, и сумма в
+  // double от него не меняется; проверяется это побитово, а не по близости.
+  const llm::Tensor scores = random_tensor(llm::Shape({4, 16, 16}), 8803);
+  const llm::Tensor without = llm::ops::masked_softmax(scores, 0.3125f, 0, 3);
+  const llm::Tensor empty_sinks =
+      llm::ops::masked_softmax(scores, 0.3125f, 0, 3, llm::Tensor());
+  expect_bitwise_equal("пустой сток", without, empty_sinks);
+
+  // И сторож непустоты: непустой сток числа менять ОБЯЗАН.
+  llm::Tensor sinks = llm::Tensor::zeros(llm::Shape({4}));
+  for (int64_t head = 0; head < 4; ++head) {
+    sinks(head) = 0.5f;
+  }
+  const llm::Tensor with =
+      llm::ops::masked_softmax(scores, 0.3125f, 0, 3, sinks);
+  bool differs = false;
+  for (int64_t i = 0; i < with.numel(); ++i) {
+    if (with.data()[i] != without.data()[i]) {
+      differs = true;
+    }
+  }
+  LLM_CHECK_MSG(differs, "сток ничего не изменил — сравнивать нечего");
+}
+
+LLM_TEST(Nn, SinkGradientDoesNotDependOnThreadCount) {
+  // Градиент стока — редукция ПО матрицам, а работа делится тоже по матрицам.
+  // Складывать в общий накопитель значило бы зависимость порядка сложений от
+  // числа потоков; здесь проверяется, что этого не произошло.
+  const llm::Tensor scores = random_tensor(llm::Shape({64, 32, 32}), 8804);
+  const llm::Tensor grad = random_tensor(llm::Shape({64, 32, 32}), 8805);
+  llm::Tensor sinks = llm::Tensor::zeros(llm::Shape({8}));
+  for (int64_t head = 0; head < 8; ++head) {
+    sinks(head) = 0.1f * static_cast<float>(head) - 0.3f;
+  }
+  const llm::Tensor out = llm::ops::masked_softmax(scores, 0.25f, 0, 0, sinks);
+
+  llm::Tensor one_thread;
+  llm::Tensor dx_one;
+  {
+    const WidthGuard guard(1);
+    dx_one =
+        llm::ops::masked_softmax_backward(grad, out, 0.25f, 0, 8, &one_thread);
+  }
+  {
+    const WidthGuard guard(4);
+    llm::Tensor many;
+    const llm::Tensor dx_many =
+        llm::ops::masked_softmax_backward(grad, out, 0.25f, 0, 8, &many);
+    expect_bitwise_equal("градиент стоков", one_thread, many);
+    expect_bitwise_equal("градиент оценок при стоках", dx_one, dx_many);
+  }
+  bool anything_nonzero = false;
+  for (int64_t head = 0; head < 8; ++head) {
+    if (one_thread.data()[head] != 0.0f) {
+      anything_nonzero = true;
+    }
+  }
+  LLM_CHECK_MSG(anything_nonzero,
+                "градиент стоков нулевой — сравнивать нечего");
+}
+
+LLM_TEST(Nn, GradMaskedSoftmaxWithSinks) {
+  // Численная проверка обоих градиентов сразу: и по оценкам, и по стокам.
+  // Градиент по стоку считается из одного только выхода, и численная проверка
+  // — единственный способ увидеть, что выражение для него верное.
+  const auto fn = [](const std::vector<Var>& v) {
+    return weighted_sum(llm::autograd::masked_softmax(v[0], 0.5f, 0, 0, v[1]),
+                        8806);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 4, 4}), 8807),
+                                    random_tensor(llm::Shape({3}), 8808)}));
+}
+
 LLM_TEST(Nn, SoftcapIsTheFormulaItClaims) {
   // Эталон считается в double по независимой записи формулы: сначала масштаб,
   // потом деление на предел, потом тангенс, потом умножение назад. Проверяется

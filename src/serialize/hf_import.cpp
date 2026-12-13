@@ -325,6 +325,14 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
       shape.attn_logit_softcap == 0.0f && shape.final_logit_softcap == 0.0f,
       what << ": мягкие пределы логитов — поля Gemma 2, и в "
               "описании llama и qwen их негде назвать");
+  // Стоки — параметр GPT-OSS, и дело тут не в поле описания, а в ВЕСАХ: на
+  // каждый слой внимания приходится лишний тензор sinks, которого в раскладке
+  // llama и qwen нет. Чужой код его просто не прочитает, а строка матрицы
+  // внимания у него будет нормирована на единицу — то есть модель посчитает
+  // не то, что считали мы.
+  LLM_CHECK_MSG(!shape.attention_sinks,
+                what << ": стоки внимания — параметр GPT-OSS, и в раскладке "
+                        "llama и qwen для них нет ни поля, ни тензора");
 
   const bool linear = shape.full_attention_period != 0;
 

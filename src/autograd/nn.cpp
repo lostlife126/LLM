@@ -346,21 +346,45 @@ Var softcap(const Var& input, float scale, float cap) {
 }
 
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window) {
-  Tensor value =
-      ops::masked_softmax(scores.value(), scale, query_offset, window);
-  if (!tracking(scores)) {
+                   int64_t window, const Var& sinks) {
+  const Tensor& sink_values = sinks.value();
+  Tensor value = ops::masked_softmax(scores.value(), scale, query_offset,
+                                     window, sink_values);
+  const bool track_scores = tracking(scores);
+  const bool track_sinks = tracking(sinks);
+  if (!track_scores && !track_sinks) {
     return Var::constant(std::move(value));
   }
-  // Как и обычному softmax, обратному проходу нужен выход, а не вход.
+
+  std::vector<NodePtr> parents;
+  const NodePtr scores_node = track_scores ? scores.node() : nullptr;
+  const NodePtr sinks_node = track_sinks ? sinks.node() : nullptr;
+  if (scores_node) {
+    parents.push_back(scores_node);
+  }
+  if (sinks_node) {
+    parents.push_back(sinks_node);
+  }
+
+  // Как и обычному softmax, обратному проходу нужен выход, а не вход. Стокам
+  // — тоже только выход: их собственные значения в производную не входят,
+  // разбор в ops/nn.h.
   const Tensor saved_output = value;
-  const NodePtr node = scores.node();
-  return Var::from_op(
-      std::move(value), "masked_softmax", {node},
-      [node, saved_output, scale, query_offset](const Tensor& grad) {
-        node->accumulate(ops::masked_softmax_backward(grad, saved_output, scale,
-                                                      query_offset));
-      });
+  const int64_t sink_heads = sink_values.defined() ? sink_values.numel() : 0;
+  return Var::from_op(std::move(value), "masked_softmax", std::move(parents),
+                      [scores_node, sinks_node, saved_output, scale,
+                       query_offset, sink_heads](const Tensor& grad) {
+                        Tensor sink_grad;
+                        Tensor grad_scores = ops::masked_softmax_backward(
+                            grad, saved_output, scale, query_offset, sink_heads,
+                            sinks_node ? &sink_grad : nullptr);
+                        if (scores_node) {
+                          scores_node->accumulate(std::move(grad_scores));
+                        }
+                        if (sinks_node) {
+                          sinks_node->accumulate(std::move(sink_grad));
+                        }
+                      });
 }
 
 Var causal_mask(const Var& scores, int64_t query_offset, int64_t window) {

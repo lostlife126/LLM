@@ -11,7 +11,7 @@ namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
-const uint32_t kVersion = 17;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 18;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -24,7 +24,8 @@ const uint32_t kVersion = 17;  // 2 — развилки, 3 — QK-норма и
                                // 14 — растяжение позиций,
                                // 15 — период полного внимания при окне,
                                // 16 — сэндвич-нормировка,
-                               // 17 — мягкие пределы логитов
+                               // 17 — мягкие пределы логитов,
+                               // 18 — стоки внимания
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -127,6 +128,7 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.sandwich_norm ? 1 : 0);
   write_pod<float>(file, config.attn_logit_softcap);
   write_pod<float>(file, config.final_logit_softcap);
+  write_pod<uint8_t>(file, config.attention_sinks ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -255,6 +257,13 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // и это поймает сравнение конфигураций.
     config.attn_logit_softcap = read_pod<float>(file, path);
     config.final_logit_softcap = read_pod<float>(file, path);
+  }
+  if (version >= 18) {
+    // Ложь — стоков нет, то есть прежнее поведение. Признак добавляет по
+    // скаляру на голову в каждом слое внимания, и чекпоинт без них с моделью,
+    // у которой они включены, несовместим по числу параметров. Поймает это
+    // сравнение конфигураций, а не чтение весов.
+    config.attention_sinks = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;

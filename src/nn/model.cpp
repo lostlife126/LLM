@@ -327,6 +327,17 @@ Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
     key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start), true,
                           "key_norm");
   }
+
+  // Стоки заводятся последними, то есть случайные числа тратятся после всех
+  // проекций. Разброс тот же, что у весов, — так у них
+  // (modeling_gpt_oss.py:405). Нулём ставить было бы НЕ «выключено»: нуль в
+  // логитах означает экспоненту единица, и сток всё равно забирал бы свою
+  // долю массы.
+  if (config.attention_sinks) {
+    sinks_ =
+        Var::leaf(normal_tensor(Shape({config.n_heads}), config.init_std, rng),
+                  true, "sinks");
+  }
 }
 
 Var Attention::split_heads(const Var& input, int64_t batch, int64_t seq,
@@ -484,8 +495,9 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // закрытые позиции не считает вовсе, поэтому порядок соблюдён сам собой —
   // но назвать это стоит, потому что при раздельной цепочке порядок пришлось
   // бы выдерживать руками.
-  const Var weights = autograd::masked_softmax(
-      scores, softmax_scale, position_offset, config_.layer_window(layer));
+  const Var weights =
+      autograd::masked_softmax(scores, softmax_scale, position_offset,
+                               config_.layer_window(layer), sinks_);
   if (stats != nullptr) {
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));
@@ -530,6 +542,9 @@ void Attention::freeze() {
     query_norm_ = Var::constant(query_norm_.value());
     key_norm_ = Var::constant(key_norm_.value());
   }
+  if (config_.attention_sinks) {
+    sinks_ = Var::constant(sinks_.value());
+  }
   query_.freeze();
   key_.freeze();
   value_.freeze();
@@ -555,6 +570,12 @@ void Attention::collect(const std::string& prefix,
     key_norm.name = prefix + ".key_norm";
     key_norm.value = &key_norm_;
     out->push_back(key_norm);
+  }
+  if (config_.attention_sinks) {
+    NamedParameter sinks;
+    sinks.name = prefix + ".sinks";
+    sinks.value = &sinks_;
+    out->push_back(sinks);
   }
   query_.collect(prefix + ".query", out, prepared);
   key_.collect(prefix + ".key", out, prepared);

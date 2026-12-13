@@ -66,8 +66,10 @@ Var causal_mask(const Var& scores, int64_t query_offset, int64_t window = 0);
 
 // Слитая цепочка внимания: softmax(маска(scores * scale)). Совпадает с
 // раздельной побитово — см. ops/nn.h.
+// sinks — стоки внимания, один обучаемый скаляр на голову; пустой Var
+// означает, что их нет. Разбор — в ops/nn.h.
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window = 0);
+                   int64_t window = 0, const Var& sinks = Var());
 
 // Выбор строк таблицы по индексам токенов. Результат: (ids.size(), dim).
 Var embedding(const Var& weight, const std::vector<int32_t>& ids);

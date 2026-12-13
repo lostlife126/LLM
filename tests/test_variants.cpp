@@ -186,6 +186,10 @@ std::vector<ModelConfig> all_variants() {
   logit_cap.final_logit_softcap = 8.0f;
   variants.push_back(logit_cap);
 
+  ModelConfig sinks = base_config();
+  sinks.attention_sinks = true;
+  variants.push_back(sinks);
+
   // Вторая схема окна: каждый второй слой полный. От первой схемы она
   // отличается набором слоёв, а не числами, поэтому через чекпоинт и подсчёт
   // параметров обязана проходить отдельно.
@@ -961,6 +965,102 @@ LLM_TEST(Variants, AttentionGateAppliedBeforeOutputProjection) {
   }
   // Непустота: эталон обязан быть не нулевым, иначе сходятся два нуля.
   LLM_CHECK_MSG(anything_nonzero, "эталон вышел нулевым — сравнивать нечего");
+}
+
+LLM_TEST(Variants, AttentionSinkWithHugeValueTurnsTheHeadOff) {
+  // Самое наглядное свойство стока: при большом стоке вся масса строки уходит
+  // в него, вероятности ключей обращаются почти в нуль, и внимание отдаёт
+  // почти нуль. То есть голове РАЗРЕШЕНО не смотреть никуда — ради этого приём
+  // и сделан.
+  //
+  // Проверяется этим вся обвязка сразу: что скаляр дошёл до ядра, что он попал
+  // в знаменатель и что его столбец из выхода выброшен. Если бы столбец стока
+  // оставался в выходе, выход был бы не нулевым, а содержал бы единицу в
+  // лишней позиции.
+  ModelConfig config = base_config();
+  config.attention_sinks = true;
+  config.validate();
+
+  llm::Rng rng(8811);
+  llm::nn::Attention attention(config, &rng);
+  std::vector<llm::nn::NamedParameter> parameters;
+  attention.collect("attention", &parameters);
+  llm::Tensor* sinks = find_weight(&parameters, "attention.sinks");
+  LLM_CHECK_EQ(sinks->numel(), config.n_heads);
+
+  const llm::Tensor input =
+      random_tensor(llm::Shape({1, 6, config.d_model}), 8812);
+
+  for (int64_t head = 0; head < config.n_heads; ++head) {
+    sinks->data()[head] = -30.0f;
+  }
+  const Var open = attention.forward(Var::constant(input), 0);
+  for (int64_t head = 0; head < config.n_heads; ++head) {
+    sinks->data()[head] = 30.0f;
+  }
+  const Var shut = attention.forward(Var::constant(input), 0);
+
+  bool open_is_nonzero = false;
+  for (int64_t k = 0; k < shut.value().numel(); ++k) {
+    // exp(-30) против суммы единиц — масса ключей меньше 1e-12, и выход
+    // внимания оказывается нулём в пределах float.
+    LLM_CHECK_MSG(std::fabs(shut.value().data()[k]) < 1e-6f,
+                  "при большом стоке выход внимания не нулевой: "
+                      << shut.value().data()[k]);
+    if (std::fabs(open.value().data()[k]) > 1e-3f) {
+      open_is_nonzero = true;
+    }
+  }
+  // Сторож непустоты: при малом стоке выход обязан быть НЕ нулевым, иначе
+  // проверка выше проходила бы у внимания, которое всегда отдаёт нуль.
+  LLM_CHECK_MSG(open_is_nonzero,
+                "при малом стоке выход тоже нулевой — проверять нечего");
+}
+
+LLM_TEST(Variants, SinksAddOneScalarPerQueryHead) {
+  // Параметров ровно по числу голов ЗАПРОСОВ на каждый слой внимания — не
+  // ключей и не kv. Проверяется и формула подсчёта, и то, что параметр
+  // действительно собран: подсчёт, расходящийся со списком, означает либо
+  // потерянный в чекпоинте тензор, либо посчитанный дважды.
+  ModelConfig plain = base_config();
+  ModelConfig with_sinks = plain;
+  with_sinks.attention_sinks = true;
+  with_sinks.validate();
+  LLM_CHECK_EQ(with_sinks.parameter_count() - plain.parameter_count(),
+               plain.n_heads * plain.n_layers);
+  // Головы ключей вдвое меньше голов запросов — иначе равенство выше не
+  // различало бы эти два числа.
+  LLM_CHECK(plain.n_kv_heads != plain.n_heads);
+
+  Model model(with_sinks, 61);
+  LLM_CHECK_EQ(model.parameter_count(), with_sinks.parameter_count());
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  int64_t found = 0;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name.find(".sinks") != std::string::npos) {
+      LLM_CHECK_EQ(params[i].value->value().numel(), with_sinks.n_heads);
+      ++found;
+    }
+  }
+  LLM_CHECK_EQ(found, with_sinks.n_layers);
+}
+
+LLM_TEST(Variants, SinksArePartOfConfigIdentityAndRefusedByForeignLayout) {
+  // Признак меняет ЧИСЛО параметров, поэтому выпадение его из сравнения
+  // конфигураций означало бы принятый молча чекпоинт не от этой модели.
+  // Сторож sizeof его не поймал — bool лёг в зазор выравнивания, размер
+  // остался 288.
+  ModelConfig plain = base_config();
+  ModelConfig with_sinks = plain;
+  with_sinks.attention_sinks = true;
+  LLM_CHECK(!(plain == with_sinks));
+  LLM_CHECK(plain != with_sinks);
+
+  // Чужая раскладка отвергает: лишнего тензора на слой в ней нет, и чужой код
+  // нормировал бы строку внимания на единицу.
+  with_sinks.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(with_sinks));
+  LLM_CHECK(!llm::serialize::hf_config_json(plain).empty());
 }
 
 LLM_TEST(Variants, AttentionSoftcapMatchesAHandWrittenReference) {

@@ -372,7 +372,7 @@ int64_t ModelConfig::parameter_count() const {
     total += block_norms;
     total += layer_is_sparse(layer) ? sparse_ffn_weights : ffn_weights;
     if (layer_kind(layer) == LayerKind::kAttention) {
-      total += attention + qk_norm_parameter_count();
+      total += attention + qk_norm_parameter_count() + sink_parameter_count();
     } else {
       total += linear;
     }
@@ -406,6 +406,9 @@ std::string ModelConfig::to_string() const {
   }
   if (attention_output_gate) {
     oss << " attn_gate";
+  }
+  if (attention_sinks) {
+    oss << " sinks";
   }
   if (full_attention_period != 0) {
     oss << " full_every=" << full_attention_period;
@@ -582,6 +585,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&
+         lhs.attention_sinks == rhs.attention_sinks &&
          lhs.attention_qkv_bias == rhs.attention_qkv_bias &&
          lhs.sliding_window == rhs.sliding_window &&
          lhs.full_attention_layers == rhs.full_attention_layers &&

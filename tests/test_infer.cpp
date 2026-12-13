@@ -481,6 +481,14 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
     variants.push_back(Variant{"предел выходных логитов", c});
   }
   {
+    // Стоки при кэше: сток берётся по номеру ГОЛОВЫ, а при генерации матрица
+    // та же, но запрос в ней один. Ошибка в раскладке осей здесь дала бы
+    // голове чужой сток — и только на этом пути.
+    ModelConfig c = test_config();
+    c.attention_sinks = true;
+    variants.push_back(Variant{"стоки внимания", c});
+  }
+  {
     ModelConfig c = test_config();
     c.tie_embeddings = false;
     variants.push_back(Variant{"развязанные эмбеддинги", c});

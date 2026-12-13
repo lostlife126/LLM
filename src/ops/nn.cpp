@@ -377,10 +377,19 @@ int64_t first_visible(int64_t position, int64_t window) {
 }  // namespace
 
 Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
-                      int64_t window) {
+                      int64_t window, const Tensor& sinks) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
+
+  const float* sink_data = nullptr;
+  int64_t sink_heads = 0;
+  if (sinks.defined() && sinks.numel() != 0) {
+    LLM_CHECK_MSG(sinks.rank() == 1, "стоки внимания — один скаляр на голову");
+    LLM_CHECK_MSG(sinks.is_contiguous(), "стоки внимания ожидаются сплошными");
+    sink_data = sinks.data();
+    sink_heads = sinks.numel();
+  }
 
   Tensor out = Tensor::uninitialized(scores.shape());
   // Пустой тензор — не ошибка, но и работы с ним нет. Проверка стоит до
@@ -404,6 +413,9 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
   // съелся бы перекосом. У матриц профиль одинаковый, поэтому по ним делить
   // ровно.
   for_rows(matrices, queries * keys, [&](int64_t matrix) {
+    // Голова этой матрицы. Ось матриц — (батч, головы), разбор в заголовке.
+    const float sink =
+        sink_data != nullptr ? sink_data[matrix % sink_heads] : 0.0f;
     for (int64_t query = 0; query < queries; ++query) {
       const int64_t row = matrix * queries + query;
       // Сколько ключей видит этот запрос: себя и всё прошлое, но не больше, чем
@@ -432,6 +444,27 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
           maximum = y_row[i];
         }
       }
+      // Сток входит в максимум наравне с оценками: у них максимум берётся по
+      // объединённой строке (modeling_gpt_oss.py:246).
+      //
+      // На ответ это, как выяснилось, НЕ ВЛИЯЕТ, и сказать это честнее, чем
+      // выдать строку за защиту от переполнения. Переполниться экспонента
+      // стока может только при stock - max_оценок > 88; но тогда правильные
+      // вероятности ключей меньше exp(-88), то есть сами по себе за пределами
+      // float. Измерено: при стоке 200 и оценках порядка единицы обе версии
+      // дают ровно нули. Строка остаётся потому, что вычитание максимума по
+      // ВСЕЙ строке — это инвариант softmax, а не оптимизация, и в double или
+      // в ином порядке действий разница была бы видна. Порча это
+      // подтверждает: убери её — ни один тест не упадёт.
+      float sink_exp = 0.0f;
+      if (sink_data != nullptr) {
+        if (sink > maximum) {
+          maximum = sink;
+        }
+        // Своим же ядром, одним значением: так сток округляется там же, где
+        // оценки, и строка остаётся сравнимой сама с собой.
+        exp_shifted(&sink, maximum, &sink_exp, 1);
+      }
 
       exp_shifted(y_row + first, maximum, y_row + first, limit - first);
       // Голова строки зануляется ДО суммирования, и суммирование идёт с нуля,
@@ -444,7 +477,12 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
       for (int64_t i = 0; i < first; ++i) {
         y_row[i] = 0.0f;
       }
-      const float inverse = static_cast<float>(1.0 / row_sum(y_row, limit));
+      // Сток добавляется к сумме ПОСЛЕДНИМ, и это тот же порядок, в котором
+      // он стоит у них последним столбцом. Без стока слагаемое равно точному
+      // нулю, то есть сумма выходит та же до последнего разряда, и прежние
+      // числа не поехали.
+      const float inverse =
+          static_cast<float>(1.0 / (row_sum(y_row, limit) + sink_exp));
       for (int64_t i = first; i < limit; ++i) {
         y_row[i] *= inverse;
       }
@@ -459,15 +497,31 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
 }
 
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
-                               float scale, int64_t query_offset) {
+                               float scale, int64_t query_offset,
+                               int64_t sink_heads, Tensor* sink_grad) {
   const int64_t keys = output.dim(-1);
   const int64_t queries = output.dim(-2);
 
   Tensor out = Tensor::uninitialized(output.shape());
+  if (sink_grad != nullptr) {
+    LLM_CHECK_MSG(sink_heads > 0, "градиенту стоков нужно число голов");
+    *sink_grad = Tensor::zeros(Shape({sink_heads}));
+  }
   if (output.numel() == 0) {  // см. masked_softmax
     return out;
   }
   const int64_t matrices = output.numel() / (queries * keys);
+
+  // Частичные суммы по матрицам, по одной на матрицу. Нужны потому, что
+  // градиент стока — это редукция ПО матрицам и запросам, а делится работа по
+  // матрицам: складывать в общий накопитель значило бы и гонку, и зависимость
+  // порядка сложений от числа потоков. Здесь каждый поток пишет только свои
+  // клетки, а свёртка идёт отдельным последовательным проходом по возрастанию
+  // номера матрицы.
+  std::vector<double> sink_parts;
+  if (sink_grad != nullptr) {
+    sink_parts.assign(static_cast<std::size_t>(matrices), 0.0);
+  }
 
   Tensor grad_holder;
   Tensor output_holder;
@@ -478,6 +532,7 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
 
   // По матрицам, а не по строкам — по той же причине, что и в прямом проходе.
   for_rows(matrices, queries * keys, [&](int64_t matrix) {
+    double sink_total = 0.0;
     for (int64_t query = 0; query < queries; ++query) {
       const int64_t row = matrix * queries + query;
       const int64_t available = query + query_offset + 1;
@@ -488,6 +543,13 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
       float* dx_row = dx + row * keys;
 
       const double dot = row_dot(g_row, y_row, limit);
+      if (sink_grad != nullptr) {
+        // q_sink * (g_sink - dot), где g_sink = 0, а q_sink — единица минус
+        // масса строки. Масса считается тем же row_sum, что и в прямом
+        // проходе, то есть тем же порядком сложений.
+        const double mass = row_sum(y_row, limit);
+        sink_total += -(1.0 - mass) * dot;
+      }
       for (int64_t i = 0; i < limit; ++i) {
         // Порядок множителей важен: раздельная цепочка сначала считает
         // производную softmax, потом умножает её на масштаб. Другая расстановка
@@ -498,7 +560,24 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
         dx_row[i] = 0.0f;
       }
     }
+    if (sink_grad != nullptr) {
+      sink_parts[static_cast<std::size_t>(matrix)] = sink_total;
+    }
   });
+  if (sink_grad != nullptr) {
+    // Свёртка в порядке возрастания номера матрицы — тот же порядок при любом
+    // числе потоков. Голова матрицы m равна m % sink_heads: ось матриц это
+    // (батч, головы), разбор в заголовке.
+    std::vector<double> totals(static_cast<std::size_t>(sink_heads), 0.0);
+    for (int64_t matrix = 0; matrix < matrices; ++matrix) {
+      totals[static_cast<std::size_t>(matrix % sink_heads)] +=
+          sink_parts[static_cast<std::size_t>(matrix)];
+    }
+    for (int64_t head = 0; head < sink_heads; ++head) {
+      sink_grad->data()[head] =
+          static_cast<float>(totals[static_cast<std::size_t>(head)]);
+    }
+  }
   return out;
 }
 
