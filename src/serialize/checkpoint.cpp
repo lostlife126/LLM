@@ -344,7 +344,10 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
   const int64_t step = read_pod<int64_t>(&file, path);
   const uint32_t count = read_pod<uint32_t>(&file, path);
 
-  std::vector<nn::NamedParameter> parameters = model->parameters();
+  // Слоты, а не parameters(): у модели kInt8Only float-весов нет, и часть
+  // слотов — квантованные матрицы, которые принимают тензор и квантуют его на
+  // лету. Для обычной модели слоты и параметры — одно и то же.
+  std::vector<nn::NamedParameter> parameters = model->weight_slots();
   LLM_CHECK_MSG(count == parameters.size(),
                 "в чекпоинте " << count << " тензоров, а модели нужно "
                                << parameters.size());
@@ -355,20 +358,41 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
                   "порядок параметров разошёлся: в файле '"
                       << name << "', ожидался '" << parameters[i].name << "'");
 
-    Tensor& value = parameters[i].value->value();
+    const nn::NamedParameter& slot = parameters[i];
+    const bool quantized = slot.quantized != nullptr;
+    const uint32_t expected_rank =
+        quantized ? 2u : static_cast<uint32_t>(slot.value->value().rank());
     const uint32_t rank = read_pod<uint32_t>(&file, path);
-    LLM_CHECK_MSG(rank == static_cast<uint32_t>(value.rank()),
+    LLM_CHECK_MSG(rank == expected_rank,
                   "у параметра " << name << " в файле ранг " << rank);
+    std::vector<int64_t> sizes(rank, 0);
     for (uint32_t axis = 0; axis < rank; ++axis) {
-      const int64_t size = read_pod<int64_t>(&file, path);
-      LLM_CHECK_MSG(size == value.dim(static_cast<int>(axis)),
+      sizes[axis] = read_pod<int64_t>(&file, path);
+      const int64_t expected =
+          quantized ? (axis == 0 ? slot.depth : slot.width)
+                    : slot.value->value().dim(static_cast<int>(axis));
+      LLM_CHECK_MSG(sizes[axis] == expected,
                     "у параметра " << name << " разошлась ось " << axis);
+    }
+
+    if (quantized) {
+      // Матрица читается во временный float-тензор, квантуется и
+      // освобождается: float-копия живёт ровно столько, сколько занимает
+      // одна эта матрица, а не вся модель.
+      Tensor matrix = Tensor::uninitialized(Shape({sizes[0], sizes[1]}));
+      file.read(reinterpret_cast<char*>(matrix.data()),
+                static_cast<std::streamsize>(matrix.numel() * sizeof(float)));
+      LLM_CHECK_MSG(file.good(),
+                    "файл " << path << " оборвался на параметре " << name);
+      nn::assign_weight(slot, matrix, name);
+      continue;
     }
 
     // Та же проверка, что и при записи. Читается сплошной кусок длиной в
     // numel, и для разреженного вида это означало бы запись мимо: часть
     // значений легла бы в чужие ячейки, а часть весов осталась бы прежней.
     // Молча — формы-то совпали.
+    Tensor& value = slot.value->value();
     LLM_CHECK_MSG(value.is_contiguous(),
                   "параметр " << name << " лежит не сплошным куском");
     file.read(reinterpret_cast<char*>(value.data()),
@@ -376,6 +400,7 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
     LLM_CHECK_MSG(file.good(),
                   "файл " << path << " оборвался на параметре " << name);
   }
+  model->finish_loading();
   return step;
 }
 

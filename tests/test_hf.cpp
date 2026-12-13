@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "autograd/node.h"
+#include "nn/kv_cache.h"
 #include "nn/model.h"
 #include "ops/rope.h"
 #include "serialize/hf_config.h"
@@ -2644,6 +2646,76 @@ LLM_TEST(Hf, Qwen2MoeWeightsSurviveRoundTripThroughForeignLayout) {
 LLM_TEST(Hf, Qwen35MoeWeightsSurviveRoundTripThroughForeignLayout) {
   expect_round_trip(small_qwen35_moe(), "/tmp/llm_hf_qwen35_moe.safetensors", 2,
                     3);
+}
+
+LLM_TEST(Hf, WeightsImportStraightIntoAModelWithoutFloatMatrices) {
+  // Импорт чужих весов сразу в квантованный вид: каждая матрица, прочитанная из
+  // файла, квантуется на лету и float-копией модели не становится. Модель,
+  // собранная так, обязана считать то же, что обычная модель, импортированная
+  // как обычно и затем квантованная, — до бита: квантуют их одной функцией, и
+  // перестановка каналов, транспонирование и имена при этом одни и те же.
+  //
+  // Две конфигурации: разреженная (роутер остаётся float) и гибридная с
+  // линейным вниманием (beta и decay остаются float).
+  // Третья — с СВЯЗАННЫМИ эмбеддингами: только там модель строит квантованную
+  // выходную проекцию из таблицы после загрузки (finish_loading), и без неё
+  // порча «импорт не вызвал finish_loading» проходила незамеченной — у обеих
+  // прочих конфигураций отдельная голова.
+  const llm::nn::ModelConfig configs[] = {small_qwen3_moe(), small_qwen35_moe(),
+                                          small_llama()};
+  const char* const paths[] = {"/tmp/llm_hf_direct_moe.safetensors",
+                               "/tmp/llm_hf_direct_hybrid.safetensors",
+                               "/tmp/llm_hf_direct_tied.safetensors"};
+  for (int c = 0; c < 3; ++c) {
+    const llm::nn::ModelConfig& config = configs[c];
+    llm::nn::Model source(config, 4242);
+    scatter_parameters(&source, 90210);
+    llm::serialize::write_safetensors(
+        paths[c], llm::serialize::export_hf_weights(&source));
+
+    const HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+    const SafeTensors file = SafeTensors::load(paths[c]);
+
+    llm::nn::Model reference(read.model, 1);
+    llm::serialize::import_hf_weights(file, read, &reference);
+    reference.pack_int8();
+
+    llm::nn::Model only(read.model, 1, llm::nn::WeightStorage::kInt8Only);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(file, read, &only);
+    LLM_CHECK(report.unused.empty());
+    LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+    // Модель без float-матриц заметно меньше: иначе режим ничего не дал.
+    LLM_CHECK_MSG(
+        only.weight_bytes().float_bytes < reference.weight_bytes().float_bytes,
+        "импорт в квантованный вид не убрал float-матриц");
+
+    const llm::autograd::NoGradGuard no_grad;
+    llm::nn::KvCache cache_reference(read.model, 1);
+    llm::nn::KvCache cache_only(read.model, 1);
+    bool anything_nonzero = false;
+    for (int step = 0; step < 6; ++step) {
+      const std::vector<int32_t> id(
+          1, static_cast<int32_t>((step * 5 + 2) % read.model.vocab_size));
+      const llm::Tensor a =
+          reference
+              .forward_last(id, 1, 1, cache_reference.length(),
+                            &cache_reference)
+              .value();
+      const llm::Tensor b =
+          only.forward_last(id, 1, 1, cache_only.length(), &cache_only).value();
+      for (int64_t i = 0; i < a.numel(); ++i) {
+        LLM_CHECK_MSG(a.data()[i] == b.data()[i],
+                      "конфигурация " << c << ", шаг " << step << ", логит "
+                                      << i << " разошёлся");
+        anything_nonzero = anything_nonzero || a.data()[i] != 0.0f;
+      }
+    }
+    LLM_CHECK_MSG(anything_nonzero, "логиты нулевые — сверять нечего");
+    std::remove(paths[c]);
+  }
 }
 
 LLM_TEST(Hf, SparseFfnNamesAreWhatTheirCodeExpects) {

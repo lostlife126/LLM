@@ -141,11 +141,20 @@ void Norm::collect(const std::string& prefix,
 }
 
 Linear::Linear(int64_t in_features, int64_t out_features, float init_std,
-               Rng* rng, bool with_bias)
-    : weight_(Var::leaf(
-          normal_tensor(Shape({in_features, out_features}), init_std, rng),
-          true, "linear.weight")),
-      has_bias_(with_bias) {
+               Rng* rng, bool with_bias, WeightStorage storage)
+    : has_bias_(with_bias),
+      quantized_only_(storage == WeightStorage::kInt8Only),
+      in_features_(in_features),
+      out_features_(out_features) {
+  // Float-вес заводится только в обычном режиме. В kInt8Only его нет вовсе, и
+  // это не оптимизация, а смысл режима: матрица в float не должна появиться в
+  // памяти ни на мгновение, иначе модель, у которой она не помещается, не
+  // загрузится. Свободный член ниже — малый вектор, он остаётся float.
+  if (!quantized_only_) {
+    weight_ = Var::leaf(
+        normal_tensor(Shape({in_features, out_features}), init_std, rng), true,
+        "linear.weight");
+  }
   if (has_bias_) {
     // Нулями, а не случайно. У torch.nn.Linear свободный член разыгрывается
     // равномерно, но здесь он либо перезапишется чужими весами при импорте,
@@ -168,6 +177,9 @@ void Linear::drop_half() {
 }
 
 void Linear::pack_half() {
+  LLM_CHECK_MSG(!quantized_only_,
+                "у слоя нет float-веса (режим kInt8Only): половинную копию "
+                "делать не из чего");
   const Tensor& value = weight_.value();
   half_.resize(static_cast<std::size_t>(value.numel()));
   const Tensor dense = value.is_contiguous() ? value : value.contiguous();
@@ -175,11 +187,20 @@ void Linear::pack_half() {
 }
 
 int64_t Linear::pack_int8() {
+  // В режиме kInt8Only вес УЖЕ квантован, и квантовать больше нечего.
+  if (quantized_only_) {
+    return int8_.bytes();
+  }
   int8_ = quantize_weights_int8(weight_.value());
   return int8_.bytes();
 }
 
 void Linear::drop_int8() {
+  // В режиме kInt8Only квантованная матрица — единственная копия веса, и
+  // сбросить её значило бы уничтожить сам вес. Поэтому там не делается ничего.
+  if (quantized_only_) {
+    return;
+  }
   // Как и у drop_half: память отдаётся, а не только забывается.
   int8_.values.clear();
   int8_.scales.clear();
@@ -187,7 +208,37 @@ void Linear::drop_int8() {
   std::vector<float>().swap(int8_.scales);
 }
 
+Var Linear::forward_quantized_only(const Var& input) const {
+  LLM_CHECK_MSG(!autograd::grad_enabled(),
+                "у слоя нет float-веса (режим kInt8Only), градиент до него "
+                "считать не к чему: модель с такими весами работает только "
+                "внутри NoGradGuard");
+  LLM_CHECK_MSG(!int8_.values.empty(),
+                "веса слоя не загружены: модель в режиме kInt8Only нужно "
+                "заполнить через weight_slots() и вызвать finish_loading()");
+  const Tensor& x = input.value();
+  LLM_CHECK_MSG(x.rank() >= 2 && x.dim(-1) == in_features_,
+                "вход " << x.shape() << " не подходит слою на " << in_features_
+                        << " входов");
+  const int64_t rows = x.numel() / in_features_;
+  Tensor result;
+  if (rows <= kInt8OnlyMaxRows && x.rank() <= 3) {
+    result = ops::matmul_int8(x, int8_.matrix());
+  } else {
+    // Строк больше порога: целочисленный проход медленнее восстановления
+    // весов (kInt8OnlyMaxRows), а float-веса нет. Веса восстанавливаются
+    // кусками и идут в обычный GEMM.
+    LLM_CHECK_MSG(x.rank() <= 3, "ранг входа больше трёх не поддержан");
+    result = ops::matmul_dequantized(x, int8_.matrix());
+  }
+  const Var quantized = Var::constant(std::move(result));
+  return has_bias_ ? autograd::add(quantized, bias_) : quantized;
+}
+
 Var Linear::forward(const Var& input) const {
+  if (quantized_only_) {
+    return forward_quantized_only(input);
+  }
   // Квантованный путь — только на прямом проходе без градиента и только при
   // малом числе строк: на большом он медленнее обычного (kInt8MaxRows).
   // Ранг больше трёх matmul_int8 не принимает, и такие входы идут по обычному
@@ -234,14 +285,20 @@ Var Linear::forward(const Var& input) const {
 
 void Linear::freeze() {
   // Значение остаётся, узел графа исчезает: градиент до веса больше не
-  // доходит, и оптимизатор его не увидит.
-  weight_ = Var::constant(weight_.value());
+  // доходит, и оптимизатор его не увидит. У слоя в режиме kInt8Only
+  // градиента к весу нет изначально.
+  if (!quantized_only_) {
+    weight_ = Var::constant(weight_.value());
+  }
   if (has_bias_) {
     bias_ = Var::constant(bias_.value());
   }
 }
 
 void Linear::enable_lora(int64_t rank, float alpha, Rng* rng) {
+  LLM_CHECK_MSG(!quantized_only_,
+                "у слоя нет float-веса (режим kInt8Only): адаптер LoRA "
+                "вплавлять не во что");
   LLM_CHECK_GT(rank, static_cast<int64_t>(0));
   const int64_t in_features = weight_.shape().dim(0);
   const int64_t out_features = weight_.shape().dim(1);
@@ -303,7 +360,15 @@ void Linear::collect(const std::string& prefix,
 
   NamedParameter parameter;
   parameter.name = prefix + ".weight";
-  parameter.value = &weight_;
+  if (quantized_only_) {
+    // Слот квантованной матрицы: наружу отдаётся не float-тензор (его нет), а
+    // место, куда загрузчик положит квантованное.
+    parameter.quantized = &int8_;
+    parameter.depth = in_features_;
+    parameter.width = out_features_;
+  } else {
+    parameter.value = &weight_;
+  }
   out->push_back(parameter);
 
   if (has_bias_) {
@@ -326,17 +391,20 @@ void Linear::collect(const std::string& prefix,
   }
 }
 
-Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
+Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage)
+    : config_(config) {
   const int64_t d_model = config.d_model;
   // Свободные члены — у этих трёх и только у них; разбор в ModelConfig.
   const bool bias = config.attention_qkv_bias;
-  query_ = Linear(d_model, config.query_width(), config.init_std, rng, bias);
-  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias);
-  value_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias);
+  query_ = Linear(d_model, config.query_width(), config.init_std, rng, bias,
+                  storage);
+  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+  value_ =
+      Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
   // Вход выходной проекции — то, что отдаёт внимание, а не d_model. У Llama
   // это одно и то же, а при самостоятельной размерности головы — нет.
-  output_ =
-      Linear(config.attention_dim(), d_model, residual_init_std(config), rng);
+  output_ = Linear(config.attention_dim(), d_model, residual_init_std(config),
+                   rng, false, storage);
 
   // Таблица частот заводится только при растяжении: пустая означает, что ядро
   // посчитает частоты само, тем же выражением, что и всегда.
@@ -617,15 +685,17 @@ void Attention::collect(const std::string& prefix,
   output_.collect(prefix + ".output", out, prepared);
 }
 
-Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden)
+Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,
+         WeightStorage storage)
     : kind_(config.ffn) {
   const int64_t width = hidden != 0 ? hidden : config.ffn_hidden;
   LLM_CHECK_MSG(width > 0, "ширина FFN " << width << " пуста");
   if (kind_ == FfnKind::kSwiGlu) {
-    gate_ = Linear(config.d_model, width, config.init_std, rng);
+    gate_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
   }
-  up_ = Linear(config.d_model, width, config.init_std, rng);
-  down_ = Linear(width, config.d_model, residual_init_std(config), rng);
+  up_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
+  down_ = Linear(width, config.d_model, residual_init_std(config), rng, false,
+                 storage);
 }
 
 Var Mlp::forward(const Var& input, ForwardStats* stats) const {
@@ -722,17 +792,22 @@ const float kDecayLogHigh = 2.772588722f;  // log(16)
 
 }  // namespace
 
-LinearAttention::LinearAttention(const ModelConfig& config, Rng* rng)
+LinearAttention::LinearAttention(const ModelConfig& config, Rng* rng,
+                                 WeightStorage storage)
     : config_(config) {
   const int64_t d_model = config.d_model;
   const int64_t v_heads = config.linear_v_heads();
 
-  qkv_ = Linear(d_model, config.linear_conv_dim(), config.init_std, rng);
-  gate_ = Linear(d_model, config.linear_v_dim(), config.init_std, rng);
+  qkv_ = Linear(d_model, config.linear_conv_dim(), config.init_std, rng, false,
+                storage);
+  gate_ = Linear(d_model, config.linear_v_dim(), config.init_std, rng, false,
+                 storage);
+  // beta и decay остаются float и в режиме kInt8Only: они и при pack_int8 не
+  // квантуются, причины там же. По байтам это ничто.
   beta_ = Linear(d_model, v_heads, config.init_std, rng);
   decay_ = Linear(d_model, v_heads, config.init_std, rng);
-  output_ =
-      Linear(config.linear_v_dim(), d_model, residual_init_std(config), rng);
+  output_ = Linear(config.linear_v_dim(), d_model, residual_init_std(config),
+                   rng, false, storage);
 
   conv_weight_ = Var::leaf(normal_tensor(Shape({config.linear_conv_dim(),
                                                 config.linear_conv_kernel}),
@@ -912,7 +987,8 @@ int64_t LinearAttention::pack_int8() {
   return qkv_.pack_int8() + gate_.pack_int8() + output_.pack_int8();
 }
 
-MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng) : config_(config) {
+MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
+    : config_(config) {
   LLM_CHECK_GT(config.moe_experts, static_cast<int64_t>(0));
 
   // Роутер — одна матрица без свободного члена: у них это nn.Parameter, а не
@@ -930,11 +1006,11 @@ MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng) : config_(config) {
 
   experts_.reserve(static_cast<std::size_t>(config.moe_experts));
   for (int64_t expert = 0; expert < config.moe_experts; ++expert) {
-    experts_.push_back(Mlp(config, rng, config.moe_hidden));
+    experts_.push_back(Mlp(config, rng, config.moe_hidden, storage));
   }
 
   if (config.moe_shared_hidden != 0) {
-    shared_ = Mlp(config, rng, config.moe_shared_hidden);
+    shared_ = Mlp(config, rng, config.moe_shared_hidden, storage);
     // Вентиль общего эксперта — одно число на токен.
     shared_gate_ = Linear(config.d_model, 1, config.init_std, rng);
   }
@@ -1126,7 +1202,8 @@ void MoeMlp::collect(const std::string& prefix,
   }
 }
 
-Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng)
+Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
+             WeightStorage storage)
     : config_(config),
       kind_(kind),
       attention_norm_(config, rng),
@@ -1145,17 +1222,17 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng)
   // есть модель с линейным слоем и модель без него расходились бы в весах
   // FFN, стоящего ПОСЛЕ.
   if (kind_ == LayerKind::kLinearAttention) {
-    linear_attention_ = LinearAttention(config, rng);
+    linear_attention_ = LinearAttention(config, rng, storage);
   } else {
-    attention_ = Attention(config, rng);
+    attention_ = Attention(config, rng, storage);
   }
   // Та же причина, что и у смешивания позиций: веса рисуются подряд, и если
   // заводить оба вида FFN, поток случайных чисел зависел бы от существования
   // неиспользуемого слоя.
   if (sparse_) {
-    moe_mlp_ = MoeMlp(config, rng);
+    moe_mlp_ = MoeMlp(config, rng, storage);
   } else {
-    mlp_ = Mlp(config, rng);
+    mlp_ = Mlp(config, rng, 0, storage);
   }
 }
 
@@ -1320,7 +1397,8 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   }
 }
 
-Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
+Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
+    : config_(config), storage_(storage) {
   config_.validate();
   Rng rng(seed);
 
@@ -1338,13 +1416,14 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
 
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
     blocks_.push_back(Block(config, config.layer_kind(layer),
-                            config.layer_is_sparse(layer), &rng));
+                            config.layer_is_sparse(layer), &rng, storage));
   }
 
   final_norm_ = Norm(config, &rng);
 
   if (!config.tie_embeddings) {
-    lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng);
+    lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng,
+                      false, storage);
   }
 }
 
@@ -1532,6 +1611,12 @@ void Model::prepare_inference() {
   if (!config_.tie_embeddings) {
     return;  // выходная проекция и так лежит как надо
   }
+  // У модели kInt8Only это была бы вторая float-копия таблицы эмбеддингов — а
+  // экономия памяти и есть смысл режима. Строки больше порога идут по
+  // непереложенной таблице, чуть медленнее.
+  if (weights_quantized_only()) {
+    return;
+  }
   const Tensor& table = token_embedding_.value();
   const Tensor dense = table.is_contiguous() ? table : table.contiguous();
   const int64_t vocab = dense.dim(0);
@@ -1591,7 +1676,7 @@ int64_t Model::pack_int8() {
   return bytes + int8_embedding_.bytes();
 }
 
-std::vector<NamedParameter> Model::parameters() {
+std::vector<NamedParameter> Model::weight_slots() {
   // Те же соображения, что у Linear::collect: наружу уходят изменяемые ссылки,
   // значит подготовленные для инференса копии больше не обязаны совпадать с
   // весами. Переложенная таблица эмбеддингов сбрасывается здесь, копии
@@ -1600,6 +1685,43 @@ std::vector<NamedParameter> Model::parameters() {
   std::vector<Half>().swap(half_embedding_transposed_);
   int8_embedding_ = Int8Weights();
   return collect_parameters(Prepared::kRelease);
+}
+
+std::vector<NamedParameter> Model::parameters() {
+  LLM_CHECK_MSG(
+      !weights_quantized_only(),
+      "у модели нет float-весов (режим kInt8Only): отдавать наружу на "
+      "изменение нечего, а обучение, экспорт и LoRA без них "
+      "невозможны. Загрузчикам предназначен weight_slots()");
+  return weight_slots();
+}
+
+void Model::finish_loading() {
+  if (!weights_quantized_only() || !config_.tie_embeddings) {
+    return;
+  }
+  // Квантованная выходная проекция — из таблицы эмбеддингов, которая при
+  // загрузке пришла float: она нужна и как таблица строк на входе, там
+  // квантованной её использовать нельзя. Строка таблицы — столбец выходного
+  // веса, поэтому квантуется транспонированный вид без перекладывания.
+  int8_embedding_ =
+      quantize_weights_int8(token_embedding_.value().transpose(0, 1));
+}
+
+Model::WeightBytes Model::weight_bytes() {
+  WeightBytes bytes;
+  const std::vector<NamedParameter> all = collect_parameters(Prepared::kKeep);
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    if (all[i].quantized != nullptr) {
+      bytes.quantized_bytes += all[i].quantized->bytes();
+    } else {
+      bytes.float_bytes += all[i].value->numel() * 4;
+    }
+  }
+  // Квантованная выходная проекция при связанных эмбеддингах — отдельная копия
+  // таблицы, и она тоже занимает память.
+  bytes.quantized_bytes += int8_embedding_.bytes();
+  return bytes;
 }
 
 std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
@@ -1676,11 +1798,20 @@ int64_t Model::trainable_parameter_count() {
   // отдаёт ссылки на изменение и потому отзывает подготовленные копии.
   const std::vector<NamedParameter> all = collect_parameters(Prepared::kKeep);
   for (std::size_t i = 0; i < all.size(); ++i) {
-    if (all[i].value->requires_grad()) {
+    // У квантованного слота value нет: обучать такую матрицу нечем.
+    if (all[i].value != nullptr && all[i].value->requires_grad()) {
       total += all[i].value->numel();
     }
   }
   return total;
+}
+
+int64_t Model::prepared_table_bytes() const {
+  int64_t bytes = static_cast<int64_t>(half_embedding_transposed_.size()) * 2;
+  if (embedding_transposed_.value().defined()) {
+    bytes += embedding_transposed_.value().numel() * 4;
+  }
+  return bytes;
 }
 
 int64_t Model::parameter_count() {
@@ -1690,9 +1821,41 @@ int64_t Model::parameter_count() {
   // модели прямо посреди замера скорости.
   const std::vector<NamedParameter> all = collect_parameters(Prepared::kKeep);
   for (std::size_t i = 0; i < all.size(); ++i) {
-    total += all[i].value->numel();
+    total += slot_numel(all[i]);
   }
   return total;
+}
+
+int64_t slot_numel(const NamedParameter& slot) {
+  return slot.quantized != nullptr ? slot.depth * slot.width
+                                   : slot.value->numel();
+}
+
+void assign_weight(const NamedParameter& slot, const Tensor& source,
+                   const std::string& what) {
+  if (slot.quantized != nullptr) {
+    // Квантуется на лету: float-копия матрицы живёт ровно столько, сколько
+    // этот вызов, и новой не заводится.
+    LLM_CHECK_MSG(source.rank() == 2 && source.dim(0) == slot.depth &&
+                      source.dim(1) == slot.width,
+                  what << ": форма " << source.shape() << ", а слоту "
+                       << slot.name << " нужна (" << slot.depth << ", "
+                       << slot.width << ")");
+    *slot.quantized = quantize_weights_int8(source);
+    return;
+  }
+  Tensor& target = slot.value->value();
+  LLM_CHECK_MSG(source.rank() == target.rank(),
+                what << ": ранг " << source.rank() << ", а слоту " << slot.name
+                     << " нужен " << target.rank());
+  for (int axis = 0; axis < source.rank(); ++axis) {
+    LLM_CHECK_MSG(source.dim(axis) == target.dim(axis),
+                  what << ": ось " << axis << " равна " << source.dim(axis)
+                       << ", а слоту " << slot.name << " нужна "
+                       << target.dim(axis));
+  }
+  const Tensor dense = source.contiguous();
+  std::copy(dense.data(), dense.data() + dense.numel(), target.data());
 }
 
 }  // namespace nn

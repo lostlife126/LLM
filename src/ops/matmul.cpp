@@ -181,6 +181,68 @@ Tensor matmul_int8(const Tensor& a, const Int8Matrix& b) {
   return out;
 }
 
+Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
+  LLM_CHECK_MSG(
+      a.rank() == 2 || a.rank() == 3,
+      "matmul_dequantized ожидает ранг 2 или 3, получено " << a.shape());
+  LLM_CHECK_MSG(a.dim(-1) == b.depth,
+                "несовместимые формы: " << a.shape() << " и матрица " << b.depth
+                                        << " x " << b.width);
+  const int64_t k = b.depth;
+  const int64_t n = b.width;
+  const int64_t m = a.dim(-2);
+  const int64_t batch = a.rank() == 3 ? a.dim(0) : 1;
+  const int64_t rows = batch * m;
+
+  Tensor out =
+      Tensor::uninitialized(a.rank() == 2 ? Shape{m, n} : Shape{batch, m, n});
+  if (out.numel() == 0) {
+    return out;
+  }
+  const Tensor dense = a.is_contiguous() ? a : a.contiguous();
+  const int64_t blocks = quant_blocks(k);
+
+  // Кусок — столько столбцов, чтобы float-копия куска занимала порядка четырёх
+  // мегабайт. Не меньше одного столбца: у очень глубокой матрицы кусок из
+  // одного столбца тоже допустим, он просто неэффективен.
+  const int64_t chunk = std::max<int64_t>(
+      1, std::min<int64_t>(n, (1 << 20) / std::max<int64_t>(k, 1)));
+
+  float* destination = out.data();
+  for (int64_t first = 0; first < n; first += chunk) {
+    const int64_t width = std::min(chunk, n - first);
+    Tensor weight = Tensor::uninitialized(Shape{k, width});
+    float* target = weight.data();
+
+    // Разворачивание делится по столбцам куска: каждый столбец пишет только
+    // свои значения, и порядок на результат не влияет. Столбец сначала
+    // восстанавливается подряд, потом раскладывается по строкам: запись в
+    // (k, width) идёт с шагом width, и делать её поэлементно из
+    // dequantize_row_int8 нельзя.
+    parallel_range(width, std::max<int64_t>(1, 16384 / std::max<int64_t>(k, 1)),
+                   [&](int64_t begin, int64_t end) {
+                     std::vector<float> column(static_cast<std::size_t>(k));
+                     for (int64_t j = begin; j < end; ++j) {
+                       dequantize_row_int8(b.values + (first + j) * k,
+                                           b.scales + (first + j) * blocks, k,
+                                           column.data());
+                       for (int64_t i = 0; i < k; ++i) {
+                         target[i * width + j] =
+                             column[static_cast<std::size_t>(i)];
+                       }
+                     }
+                   });
+
+    const Tensor part = matmul(dense, weight);
+    const float* source = part.data();
+    for (int64_t row = 0; row < rows; ++row) {
+      std::copy(source + row * width, source + (row + 1) * width,
+                destination + row * n + first);
+    }
+  }
+  return out;
+}
+
 void matmul_into(const Tensor& a, const Tensor& b, float alpha, float beta,
                  Tensor* out) {
   LLM_CHECK(out != nullptr);

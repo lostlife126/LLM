@@ -147,6 +147,8 @@ add_executable(bench_int8 apps/bench_int8.cpp)
 target_link_libraries(bench_int8 PRIVATE llm_core)
 add_executable(quant_quality apps/quant_quality.cpp)
 target_link_libraries(quant_quality PRIVATE llm_core)
+add_executable(load_peak apps/load_peak.cpp)
+target_link_libraries(load_peak PRIVATE llm_core)
 
 add_executable(bench_qk apps/bench_qk.cpp)
 target_link_libraries(bench_qk PRIVATE llm_core)
@@ -208,6 +210,7 @@ add_executable(llm_tests
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
   tests/test_int8.cpp
+  tests/test_int8_only.cpp
   tests/test_iterate.cpp
   tests/test_json.cpp
   tests/test_lora.cpp

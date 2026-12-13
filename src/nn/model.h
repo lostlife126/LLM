@@ -30,10 +30,46 @@
 namespace llm {
 namespace nn {
 
+// Как хранятся большие матрицы весов линейных слоёв.
+//
+//   kFloat     — обычно: float-вес, из которого при желании делаются копии для
+//                инференса (pack_half, pack_int8). Единственный режим, в
+//                котором модель можно обучать, дообучать и экспортировать.
+//   kInt8Only  — float-веса НЕ СУЩЕСТВУЮТ. Матрица хранится только квантованной
+//                (core/int8.h), и это единственный способ вместить модель,
+//                float-копия которой не лезет в память: pack_int8 кладёт
+//                квантованную копию РЯДОМ с float-весом и памяти не экономит.
+//
+// Режим kInt8Only — для инференса, и всё, что требует float-веса, в нём
+// ОТКАЗЫВАЕТ с сообщением: обучение (нет градиента к чему считать), LoRA,
+// pack_half, parameters() и экспорт (нечего отдавать наружу на изменение).
+// Загрузка весов идёт через weight_slots(): там каждая квантуемая матрица
+// квантуется на лету при чтении, и float-копия не возникает ни на одно
+// мгновение дольше, чем нужно, чтобы её квантовать.
+enum class WeightStorage { kFloat, kInt8Only };
+
+// Слот параметра: куда класть загруженный вес.
+//
+// Ровно одно из двух: value (обычный параметр, float) или quantized (матрица,
+// живущая только квантованной; тогда value == nullptr, а форма — это
+// (depth, width) логической матрицы (вход, выход)).
 struct NamedParameter {
   std::string name;
-  autograd::Var* value;
+  autograd::Var* value = nullptr;
+  Int8Weights* quantized = nullptr;
+  int64_t depth = 0;  // только для quantized
+  int64_t width = 0;  // только для quantized
 };
+
+// Кладёт тензор в слот. Для float-слота это копирование, для квантованного —
+// квантование: тензор обязан быть матрицей (вход, выход) в НАШЕЙ раскладке.
+// Проверка формы одна на оба случая и сообщает имя, потому что расхождение
+// оси здесь — самая частая ошибка импорта.
+void assign_weight(const NamedParameter& slot, const Tensor& source,
+                   const std::string& what);
+
+// Размер слота в числе значений — и у float-параметра, и у квантованного.
+int64_t slot_numel(const NamedParameter& slot);
 
 // Что роутер разреженного слоя решил на этом прямом проходе.
 //
@@ -144,13 +180,36 @@ class Norm {
 // соседей не зависит: каждая квантуется отдельно.
 constexpr int64_t kInt8MaxRows = 2;
 
+// То же для слоя в режиме kInt8Only, где float-веса НЕТ, и альтернатива
+// целочисленному проходу — не float-GEMM по готовым весам, а восстановление
+// матрицы кусками с последующим GEMM (ops::matmul_dequantized). Восстановление
+// стоит k * n на вызов и от числа строк не зависит, поэтому перелом сильно
+// позже: отношение времени целых ко времени восстановления на четырёх формах
+// (256x704, 256x4096, 384x8192, 2048x2048), два прогона, при m = 1 равно
+// 0.01-0.07 (целые быстрее в 15-100 раз), при m = 16 — 0.16-1.26, при m = 32 —
+// 0.26-1.58, при m = 64 — 0.5-2.5. Восстановление догоняет целые в диапазоне
+// m = 16-128 в зависимости от формы.
+//
+// 16 — наибольшее m, при котором целые выигрывают или идут вничью на всех
+// четырёх формах. Это ПОРОГ ПО ЗАМЕРУ НА ОДНОЙ МАШИНЕ с четырьмя потоками; на
+// другой он сдвинется, и пересчитывать его надо там же, где решается вопрос.
+constexpr int64_t kInt8OnlyMaxRows = 16;
+
 class Linear {
  public:
   Linear() {}
+  // storage = kInt8Only: float-веса нет, матрица создаётся пустой и должна
+  // быть загружена через assign_weight. Случайных чисел при этом не тратится —
+  // а значит, ничего, что было бы разыграно дальше по потоку, не сдвигается
+  // относительно float-модели только потому, что этот слой не разыгрывался.
+  // Сами значения при загрузке всё равно перезаписываются.
   Linear(int64_t in_features, int64_t out_features, float init_std, Rng* rng,
-         bool with_bias = false);
+         bool with_bias = false, WeightStorage storage = WeightStorage::kFloat);
 
   bool has_bias() const { return has_bias_; }
+
+  // Хранится ли матрица только квантованной. См. WeightStorage.
+  bool quantized_only() const { return quantized_only_; }
 
   autograd::Var forward(const autograd::Var& input) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
@@ -237,6 +296,8 @@ class Linear {
   void drop_half();
 
  private:
+  autograd::Var forward_quantized_only(const autograd::Var& input) const;
+
   autograd::Var weight_;
   autograd::Var bias_;
   autograd::Var lora_a_;
@@ -244,6 +305,12 @@ class Linear {
   float lora_scale_ = 0.0f;
   bool has_lora_ = false;
   bool has_bias_ = false;
+  // Только квантованный вес: float-матрицы нет, weight_ пуст. Форма логической
+  // матрицы (вход, выход) хранится отдельно, потому что узнать её больше не
+  // откуда.
+  bool quantized_only_ = false;
+  int64_t in_features_ = 0;
+  int64_t out_features_ = 0;
   std::vector<Half> half_;
   Int8Weights int8_;
 };
@@ -264,7 +331,8 @@ autograd::Var repeat_kv(const autograd::Var& input, int64_t batch,
 class Attention {
  public:
   Attention() {}
-  Attention(const ModelConfig& config, Rng* rng);
+  Attention(const ModelConfig& config, Rng* rng,
+            WeightStorage storage = WeightStorage::kFloat);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
@@ -329,7 +397,8 @@ class Mlp {
   // шириной со свой собственный, и обе ширины — поля конфигурации, не
   // совпадающие с ffn_hidden. То же сигнальное значение, что у полей
   // конфигурации с нулём.
-  Mlp(const ModelConfig& config, Rng* rng, int64_t hidden = 0);
+  Mlp(const ModelConfig& config, Rng* rng, int64_t hidden = 0,
+      WeightStorage storage = WeightStorage::kFloat);
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr) const;
@@ -377,7 +446,8 @@ class Mlp {
 class LinearAttention {
  public:
   LinearAttention() {}
-  LinearAttention(const ModelConfig& config, Rng* rng);
+  LinearAttention(const ModelConfig& config, Rng* rng,
+                  WeightStorage storage = WeightStorage::kFloat);
 
   // state — состояние, с которого начинать; пустое означает нули. final_state,
   // если не nullptr, получает состояние после последней позиции. При обучении
@@ -429,7 +499,8 @@ class LinearAttention {
 class MoeMlp {
  public:
   MoeMlp() {}
-  MoeMlp(const ModelConfig& config, Rng* rng);
+  MoeMlp(const ModelConfig& config, Rng* rng,
+         WeightStorage storage = WeightStorage::kFloat);
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr,
@@ -456,7 +527,8 @@ class Block {
   // kind — чем слой смешивает позиции, sparse — разреженный ли у него FFN.
   // Оба передаются отдельно от конфигурации, потому что это свойства СЛОЯ, а
   // не модели: в разнородном стеке слои разные, а конфигурация одна.
-  Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng);
+  Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
+        WeightStorage storage = WeightStorage::kFloat);
 
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
@@ -504,7 +576,13 @@ class Block {
 
 class Model {
  public:
-  Model(const ModelConfig& config, uint64_t seed);
+  Model(const ModelConfig& config, uint64_t seed,
+        WeightStorage storage = WeightStorage::kFloat);
+
+  // Хранятся ли большие матрицы только квантованными. См. WeightStorage.
+  bool weights_quantized_only() const {
+    return storage_ == WeightStorage::kInt8Only;
+  }
 
   const ModelConfig& config() const { return config_; }
 
@@ -527,8 +605,42 @@ class Model {
                      int64_t seq, ForwardStats* stats = nullptr) const;
 
   // Все параметры: и обучаемые, и замороженные. Чекпоинту нужны все.
+  //
+  // У модели kInt8Only отказывает: float-весов у неё нет, и отдавать наружу на
+  // изменение нечего. Для неё есть weight_slots().
   std::vector<NamedParameter> parameters();
+
+  // То же, но с квантованными слотами: у слота либо value, либо quantized. Это
+  // вход загрузчиков — чекпоинта и импорта чужой модели. Подготовленные для
+  // инференса копии объявляет недействительными ровно как parameters(): слот
+  // отдаётся на изменение.
+  //
+  // После записи в слоты загрузчик обязан вызвать finish_loading().
+  std::vector<NamedParameter> weight_slots();
+
+  // Достраивает то, что получается из загруженных весов: у модели kInt8Only при
+  // связанных эмбеддингах — квантованную выходную проекцию из таблицы. У
+  // обычной модели ничего не делает.
+  void finish_loading();
+
   int64_t parameter_count();
+
+  // Сколько байт занимают веса в памяти прямо сейчас: float-параметры отдельно,
+  // квантованные матрицы отдельно. Нужно замеру вместимости — той цели, ради
+  // которой режим kInt8Only и заведён. Копии для инференса (половинная,
+  // квантованная рядом с float) сюда НЕ входят: это счёт самих весов.
+  struct WeightBytes {
+    int64_t float_bytes = 0;
+    int64_t quantized_bytes = 0;
+  };
+  WeightBytes weight_bytes();
+
+  // Сколько байт занимают копии ТАБЛИЦЫ ЭМБЕДДИНГОВ, подготовленные для
+  // инференса: переложенная float и половинная. Это не веса, а их дубликаты, и
+  // у модели kInt8Only эта величина обязана оставаться нулём — вторая
+  // float-копия таблицы была бы ровно той памятью, ради экономии которой режим
+  // заведён.
+  int64_t prepared_table_bytes() const;
 
   // Только те, до которых доходит градиент. Оптимизатор берёт их: заводить
   // моменты Адама на замороженный вес — чистая трата памяти.
@@ -607,6 +719,7 @@ class Model {
   autograd::Var project_logits(const autograd::Var& hidden) const;
 
   ModelConfig config_;
+  WeightStorage storage_ = WeightStorage::kFloat;
   autograd::Var token_embedding_;
   autograd::Var position_embedding_;  // только при обучаемых позициях
   std::vector<Block> blocks_;

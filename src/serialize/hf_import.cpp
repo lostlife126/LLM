@@ -35,30 +35,24 @@ Tensor transpose_matrix(const Tensor& input) {
   return out;
 }
 
-void copy_into(const Tensor& source, autograd::Var* destination,
+// Кладёт тензор в слот модели. Слот либо float (значение копируется), либо
+// квантованная матрица (значение квантуется на лету) — разбор в
+// nn::assign_weight. Источник приходит уже в нашей раскладке, поэтому для
+// квантованного слота это ровно (вход, выход), как нужно квантователю.
+void copy_into(const Tensor& source, const nn::NamedParameter* destination,
                const std::string& name, int64_t* values_copied) {
-  Tensor& target = destination->value();
-  LLM_CHECK_MSG(source.rank() == target.rank(),
-                "у " << name << " ранг " << source.rank() << ", а нужен "
-                     << target.rank());
-  for (int axis = 0; axis < source.rank(); ++axis) {
-    LLM_CHECK_MSG(source.dim(axis) == target.dim(axis),
-                  "у " << name << " ось " << axis << " равна "
-                       << source.dim(axis) << ", а нужна " << target.dim(axis));
-  }
-  const Tensor dense = source.contiguous();
-  std::copy(dense.data(), dense.data() + dense.numel(), target.data());
-  *values_copied += dense.numel();
+  nn::assign_weight(*destination, source, name);
+  *values_copied += source.numel();
 }
 
 // Ищет параметр модели по имени. Имена у нас складываются из префиксов, и
 // опечатка в префиксе дала бы «параметр не найден» на ровном месте, поэтому
 // сообщение показывает, что вообще есть.
-autograd::Var* find_parameter(std::vector<nn::NamedParameter>* parameters,
-                              const std::string& name) {
+const nn::NamedParameter* find_parameter(
+    std::vector<nn::NamedParameter>* parameters, const std::string& name) {
   for (std::size_t i = 0; i < parameters->size(); ++i) {
     if ((*parameters)[i].name == name) {
-      return (*parameters)[i].value;
+      return &(*parameters)[i];
     }
   }
   std::ostringstream available;
@@ -544,7 +538,10 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         "размерности линейного внимания в модели и в config.json расходятся");
   }
 
-  std::vector<nn::NamedParameter> parameters = model->parameters();
+  // Слоты, а не parameters(): у модели kInt8Only float-весов нет, и каждая
+  // линейная матрица, прочитанная ниже, квантуется сразу, не успев стать
+  // float-копией модели.
+  std::vector<nn::NamedParameter> parameters = model->weight_slots();
   HfImportReport report;
   std::vector<std::string> used;
 
@@ -704,6 +701,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   }
 
   report.tensors_used = static_cast<int64_t>(used.size());
+  model->finish_loading();
 
   // Чего не тронули. Обычно это lm_head.weight у модели со связанными
   // эмбеддингами, записанный на всякий случай, либо rotary_emb.inv_freq —
