@@ -143,7 +143,7 @@ void Norm::collect(const std::string& prefix,
 Linear::Linear(int64_t in_features, int64_t out_features, float init_std,
                Rng* rng, bool with_bias, WeightStorage storage)
     : has_bias_(with_bias),
-      quantized_only_(storage == WeightStorage::kInt8Only),
+      quantized_only_(storage_is_quantized(storage)),
       in_features_(in_features),
       out_features_(out_features) {
   // Float-вес заводится только в обычном режиме. В kInt8Only его нет вовсе, и
@@ -1402,10 +1402,14 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
   config_.validate();
   Rng rng(seed);
 
-  token_embedding_ =
-      Var::leaf(normal_tensor(Shape({config.vocab_size, config.d_model}),
-                              config.init_std, &rng),
-                true, "token_embedding");
+  // В режиме kInt8WithTable float-таблицы нет: она заполняется через слот и
+  // живёт только квантованной (token_table_).
+  if (storage != WeightStorage::kInt8WithTable) {
+    token_embedding_ =
+        Var::leaf(normal_tensor(Shape({config.vocab_size, config.d_model}),
+                                config.init_std, &rng),
+                  true, "token_embedding");
+  }
 
   if (config.position == PositionKind::kLearned) {
     position_embedding_ =
@@ -1427,6 +1431,35 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
   }
 }
 
+Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
+                 int64_t seq) const {
+  if (!table_quantized()) {
+    return autograd::reshape(autograd::embedding(token_embedding_, ids),
+                             Shape({batch, seq, config_.d_model}));
+  }
+  LLM_CHECK_MSG(!autograd::grad_enabled(),
+                "у модели нет float-таблицы эмбеддингов (режим "
+                "kInt8WithTable), градиент до неё считать не к чему: модель "
+                "работает только внутри NoGradGuard");
+  LLM_CHECK_MSG(!token_table_.values.empty(),
+                "таблица эмбеддингов не загружена: модель нужно заполнить "
+                "через weight_slots() и вызвать finish_loading()");
+  const int64_t d = config_.d_model;
+  const int64_t blocks = quant_blocks(d);
+  Tensor out = Tensor::uninitialized(Shape({batch, seq, d}));
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const int64_t id = ids[i];
+    LLM_CHECK_MSG(id >= 0 && id < config_.vocab_size,
+                  "токен " << id << " вне словаря из " << config_.vocab_size);
+    // Строка восстанавливается, а не копируется: одно умножение на значение.
+    // Строка таблицы — столбец хранилища, и лежит она подряд по глубине.
+    dequantize_row_int8(token_table_.values.data() + id * d,
+                        token_table_.scales.data() + id * blocks, d,
+                        out.data() + static_cast<int64_t>(i) * d);
+  }
+  return Var::constant(std::move(out));
+}
+
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache, ForwardStats* stats,
                    RouterTrace* trace) const {
@@ -1440,8 +1473,7 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
   // сами, чтобы слой эмбеддингов не знал про батчи.
-  Var hidden = autograd::reshape(autograd::embedding(token_embedding_, ids),
-                                 Shape({batch, seq, config_.d_model}));
+  Var hidden = embed(ids, batch, seq);
 
   if (config_.position == PositionKind::kLearned) {
     // Обучаемая позиция прибавляется к эмбеддингу токена один раз, на входе.
@@ -1483,6 +1515,22 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 }
 
 Var Model::project_logits(const Var& hidden) const {
+  if (config_.tie_embeddings && table_quantized()) {
+    // Квантованная таблица — она же выходная проекция: строка таблицы это
+    // столбец выходного веса, и хранилище одно. Float-таблицы нет, поэтому
+    // порог здесь тот же, что у слоя без float-веса (kInt8OnlyMaxRows): при
+    // большем числе строк веса восстанавливаются кусками.
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "у модели нет float-таблицы эмбеддингов: градиент через "
+                  "выходную проекцию считать не к чему");
+    LLM_CHECK_MSG(hidden.shape().rank() >= 2 && hidden.shape().rank() <= 3,
+                  "ранг входа выходной проекции должен быть 2 или 3");
+    const int64_t rows = hidden.value().numel() / config_.d_model;
+    return Var::constant(
+        rows <= kInt8OnlyMaxRows
+            ? ops::matmul_int8(hidden.value(), token_table_.matrix())
+            : ops::matmul_dequantized(hidden.value(), token_table_.matrix()));
+  }
   if (config_.tie_embeddings) {
     // Квантованный путь — при малом числе строк, как у Linear::forward.
     if (!int8_embedding_.values.empty() && !autograd::grad_enabled() &&
@@ -1668,6 +1716,11 @@ int64_t Model::pack_int8() {
   if (!config_.tie_embeddings) {
     return bytes + lm_head_.pack_int8();
   }
+  // В режиме kInt8WithTable таблица уже квантована и сама служит выходной
+  // проекцией: делать нечего.
+  if (table_quantized()) {
+    return bytes;
+  }
   // Таблица (словарь, d_model) — это выходной вес (d_model, словарь),
   // транспонированный. Транспонированный ВИД читается по индексам, и
   // квантователь собирает из него столбцы без отдельной копии.
@@ -1697,7 +1750,10 @@ std::vector<NamedParameter> Model::parameters() {
 }
 
 void Model::finish_loading() {
-  if (!weights_quantized_only() || !config_.tie_embeddings) {
+  // В режиме kInt8WithTable квантованная таблица загружена прямо в слот и она
+  // же — выходная проекция: достраивать нечего.
+  if (!weights_quantized_only() || !config_.tie_embeddings ||
+      table_quantized()) {
     return;
   }
   // Квантованная выходная проекция — из таблицы эмбеддингов, которая при
@@ -1729,7 +1785,16 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
 
   NamedParameter embedding;
   embedding.name = "token_embedding";
-  embedding.value = &token_embedding_;
+  if (table_quantized()) {
+    // Слот квантованной таблицы: источник приходит построчно (словарь,
+    // d_model), строка — столбец хранилища.
+    embedding.quantized = &token_table_;
+    embedding.depth = config_.d_model;
+    embedding.width = config_.vocab_size;
+    embedding.rows = true;
+  } else {
+    embedding.value = &token_embedding_;
+  }
   result.push_back(embedding);
 
   if (config_.position == PositionKind::kLearned) {
@@ -1754,6 +1819,9 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
 }
 
 void Model::enable_lora(const LoraConfig& config) {
+  LLM_CHECK_MSG(!weights_quantized_only(),
+                "у модели нет float-весов (режим kInt8Only/kInt8WithTable): "
+                "адаптеры LoRA вплавлять не во что");
   Rng rng(config.seed);
 
   // Сначала замораживается всё, потом навешиваются адаптеры. Порядок важен:
@@ -1836,6 +1904,15 @@ void assign_weight(const NamedParameter& slot, const Tensor& source,
   if (slot.quantized != nullptr) {
     // Квантуется на лету: float-копия матрицы живёт ровно столько, сколько
     // этот вызов, и новой не заводится.
+    if (slot.rows) {
+      LLM_CHECK_MSG(source.rank() == 2 && source.dim(0) == slot.width &&
+                        source.dim(1) == slot.depth,
+                    what << ": форма " << source.shape() << ", а слоту "
+                         << slot.name << " нужна (" << slot.width << ", "
+                         << slot.depth << ") — по строке на столбец");
+      *slot.quantized = quantize_rows_int8(source);
+      return;
+    }
     LLM_CHECK_MSG(source.rank() == 2 && source.dim(0) == slot.depth &&
                       source.dim(1) == slot.width,
                   what << ": форма " << source.shape() << ", а слоту "

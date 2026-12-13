@@ -3,13 +3,15 @@
 // Запуск:
 //   generate <чекпоинт.llmw|.llmq> <словарь> ["затравка"] [токенов]
 //   [температура]
-//            [int8]
+//            [int8|int8-table]
 //
 // Чекпоинт бывает float (.llmw) и квантованный (.llmq); вид определяется по
 // метке в файле, а не по имени. Квантованный читается в модель без float-весов.
 // Последний необязательный аргумент int8 загружает и float-файл так же — сразу
 // в квантованный вид: это даёт ту же экономию памяти при загрузке, а файл
-// остаётся прежним. В таком режиме сравнения скоростей (без кэша, половинная
+// остаётся прежним. int8-table квантует ещё и таблицу эмбеддингов. Для
+// квантованного файла режим таблицы берётся из самого файла, и аргумент не
+// нужен. В таком режиме сравнения скоростей (без кэша, половинная
 // разрядность) не делаются: float-весов, с которыми сравнивать, нет.
 //
 // Словарь бывает двух видов: наш .bpe и чужой tokenizer.json от модели
@@ -47,7 +49,7 @@ bool ends_with(const std::string& text, const std::string& suffix) {
 int main(int argc, char** argv) {
   const char* const usage =
       "<чекпоинт.llmw|.llmq> <словарь.bpe> [\"затравка\"] [токенов] "
-      "[температура] [int8]";
+      "[температура] [int8|int8-table]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
@@ -64,11 +66,15 @@ int main(int argc, char** argv) {
   // Шестой аргумент — единственное допустимое слово int8; всё прочее отказ, а
   // не молчаливое «обычный режим».
   bool force_quantized = false;
+  bool force_table = false;
   if (argc > 6) {
-    LLM_CHECK_MSG(
-        std::string(argv[6]) == "int8",
-        "шестой аргумент '" << argv[6] << "' неизвестен: ожидалось " << "int8");
+    const std::string mode = argv[6];
+    LLM_CHECK_MSG(mode == "int8" || mode == "int8-table",
+                  "шестой аргумент '" << mode
+                                      << "' неизвестен: ожидалось int8 или "
+                                         "int8-table");
     force_quantized = true;
+    force_table = mode == "int8-table";
   }
 
   const bool foreign = ends_with(vocab_path, ".json");
@@ -108,12 +114,20 @@ int main(int argc, char** argv) {
       llm::serialize::read_config(checkpoint_path);
   // Квантованный файл читается только в модель без float-весов; float-файл —
   // в любую, и в квантованный вид его грузит аргумент int8.
-  const bool quantized_model =
-      force_quantized ||
+  const bool quantized_file =
       llm::serialize::checkpoint_is_quantized(checkpoint_path);
-  llm::nn::Model model(config, 0,
-                       quantized_model ? llm::nn::WeightStorage::kInt8Only
-                                       : llm::nn::WeightStorage::kFloat);
+  const bool quantized_model = force_quantized || quantized_file;
+  // Режим таблицы: у квантованного файла он записан в файле и должен совпасть
+  // с моделью, у float-файла выбирается аргументом.
+  const bool table_model =
+      quantized_file
+          ? llm::serialize::checkpoint_table_is_quantized(checkpoint_path)
+          : force_table;
+  llm::nn::Model model(
+      config, 0,
+      !quantized_model ? llm::nn::WeightStorage::kFloat
+                       : (table_model ? llm::nn::WeightStorage::kInt8WithTable
+                                      : llm::nn::WeightStorage::kInt8Only));
   const int64_t step = llm::serialize::load_checkpoint(checkpoint_path, &model);
 
   std::printf("модель: %s\n", config.to_string().c_str());

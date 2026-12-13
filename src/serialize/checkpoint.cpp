@@ -352,8 +352,10 @@ void read_float_entry(std::ifstream* file, const std::string& path,
   std::vector<int64_t> sizes(rank, 0);
   for (uint32_t axis = 0; axis < rank; ++axis) {
     sizes[axis] = read_pod<int64_t>(file, path);
+    // У квантованного слота-матрицы оси (глубина, ширина); у слота-таблицы
+    // (rows) источник приходит построчно, то есть (ширина, глубина).
     const int64_t expected =
-        quantized ? (axis == 0 ? slot.depth : slot.width)
+        quantized ? ((axis == 0) == !slot.rows ? slot.depth : slot.width)
                   : slot.value->value().dim(static_cast<int>(axis));
     LLM_CHECK_MSG(sizes[axis] == expected,
                   "у параметра " << name << " разошлась ось " << axis);
@@ -476,12 +478,17 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
     LLM_CHECK_MSG(kind <= 1, "у параметра " << name
                                             << " неизвестный вид записи "
                                             << static_cast<int>(kind));
-    LLM_CHECK_MSG((kind == 1) == slot_is_quantized,
-                  "у параметра "
-                      << name << " в файле "
-                      << (kind == 1 ? "квантованная" : "float")
-                      << " запись, а слот "
-                      << (slot_is_quantized ? "квантованный" : "float"));
+    LLM_CHECK_MSG(
+        (kind == 1) == slot_is_quantized,
+        "у параметра "
+            << name << " в файле " << (kind == 1 ? "квантованная" : "float")
+            << " запись, а слот "
+            << (slot_is_quantized ? "квантованный" : "float")
+            << (name == "token_embedding"
+                    ? " (режим таблицы эмбеддингов не совпадает с файлом: "
+                      "kInt8Only держит её float, kInt8WithTable — "
+                      "квантованной)"
+                    : ""));
     if (kind == 1) {
       read_quantized_entry(&file, path, slot, name);
     } else {
@@ -551,6 +558,26 @@ void save_quantized_checkpoint(const std::string& path, nn::Model* model,
   // строки модель, которую только что сохранили, продолжила бы работать с
   // потерянной проекцией.
   model->finish_loading();
+}
+
+bool checkpoint_table_is_quantized(const std::string& path) {
+  std::ifstream file(path.c_str(), std::ios::binary);
+  LLM_CHECK_MSG(file.good(), "не удалось открыть: " << path);
+  bool quantized = false;
+  const uint32_t version = read_header(&file, path, &quantized);
+  if (!quantized) {
+    return false;
+  }
+  read_config_body(&file, path, version);
+  read_pod<int64_t>(&file, path);   // шаг
+  read_pod<int32_t>(&file, path);   // размер блока
+  read_pod<uint32_t>(&file, path);  // число записей
+  // Таблица эмбеддингов — всегда первая запись.
+  const std::string name = read_string(&file, path);
+  LLM_CHECK_MSG(name == "token_embedding", "первая запись файла "
+                                               << path << " — '" << name
+                                               << "', а не token_embedding");
+  return read_pod<uint8_t>(&file, path) == 1;
 }
 
 bool checkpoint_is_quantized(const std::string& path) {

@@ -45,6 +45,11 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model);
 void save_quantized_checkpoint(const std::string& path, nn::Model* model,
                                int64_t step);
 
+// Квантована ли в файле таблица эмбеддингов. У float-файла ложь. Нужна тем, кто
+// создаёт модель под файл: квантованный файл читается только в модель с тем же
+// режимом таблицы, и угадать его по имени нельзя.
+bool checkpoint_table_is_quantized(const std::string& path);
+
 // Квантованный ли файл. Нужен тем, кто выбирает режим хранения модели до её
 // создания: float-файл можно читать в оба режима, квантованный — в один.
 bool checkpoint_is_quantized(const std::string& path);

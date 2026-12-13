@@ -99,4 +99,24 @@ Int8Weights quantize_weights_int8(const Tensor& weight) {
   return result;
 }
 
+Int8Weights quantize_rows_int8(const Tensor& rows) {
+  LLM_CHECK_MSG(
+      rows.rank() == 2,
+      "построчное квантование ожидает ранг 2, получено " << rows.shape());
+  const Tensor dense = rows.is_contiguous() ? rows : rows.contiguous();
+  Int8Weights result;
+  result.width = dense.dim(0);
+  result.depth = dense.dim(1);
+  const int64_t blocks = quant_blocks(result.depth);
+  result.values.assign(static_cast<std::size_t>(result.width * result.depth),
+                       0);
+  result.scales.assign(static_cast<std::size_t>(result.width * blocks), 0.0f);
+  for (int64_t row = 0; row < result.width; ++row) {
+    quantize_row_int8(dense.data() + row * result.depth, result.depth,
+                      result.values.data() + row * result.depth,
+                      result.scales.data() + row * blocks);
+  }
+  return result;
+}
+
 }  // namespace llm

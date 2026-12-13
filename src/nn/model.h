@@ -46,7 +46,19 @@ namespace nn {
 // Загрузка весов идёт через weight_slots(): там каждая квантуемая матрица
 // квантуется на лету при чтении, и float-копия не возникает ни на одно
 // мгновение дольше, чем нужно, чтобы её квантовать.
-enum class WeightStorage { kFloat, kInt8Only };
+enum class WeightStorage {
+  kFloat,
+  kInt8Only,
+  // То же, и таблица эмбеддингов тоже квантована. Отдельным режимом, потому что
+  // у неё цена другая: ошибка квантования на ВХОДЕ попадает во все слои, а не
+  // в один. Её цена измерена и записана в README; по умолчанию таблица float.
+  kInt8WithTable,
+};
+
+// Режим без float-матриц? Любой, кроме обычного.
+inline bool storage_is_quantized(WeightStorage storage) {
+  return storage != WeightStorage::kFloat;
+}
 
 // Слот параметра: куда класть загруженный вес.
 //
@@ -59,6 +71,11 @@ struct NamedParameter {
   Int8Weights* quantized = nullptr;
   int64_t depth = 0;  // только для quantized
   int64_t width = 0;  // только для quantized
+  // Только для quantized: источник приходит построчно, то есть как матрица
+  // (width, depth), строка которой — столбец хранилища. Так лежит таблица
+  // эмбеддингов (словарь, d_model), и транспонировать её для квантования не
+  // нужно.
+  bool rows = false;
 };
 
 // Кладёт тензор в слот. Для float-слота это копирование, для квантованного —
@@ -580,9 +597,27 @@ class Model {
         WeightStorage storage = WeightStorage::kFloat);
 
   // Хранятся ли большие матрицы только квантованными. См. WeightStorage.
-  bool weights_quantized_only() const {
-    return storage_ == WeightStorage::kInt8Only;
+  bool weights_quantized_only() const { return storage_is_quantized(storage_); }
+
+  // Квантована ли таблица эмбеддингов (kInt8WithTable). Тогда float-таблицы нет
+  // вовсе: строки на входе восстанавливаются из квантованного хранилища, а при
+  // связанных эмбеддингах оно же служит выходной проекцией — второй копии нет.
+  bool table_quantized() const {
+    return storage_ == WeightStorage::kInt8WithTable;
   }
+
+  // Строки таблицы для токенов: (batch, seq, d_model). Открыто, потому что в
+  // режиме kInt8WithTable это не просто выборка строк, а восстановление, и
+  // проверять его надо отдельно от остальной модели.
+  autograd::Var embed(const std::vector<int32_t>& ids, int64_t batch,
+                      int64_t seq) const;
+
+  // Выходная проекция: из скрытого состояния в логиты словаря. Путей у неё
+  // несколько — связанные эмбеддинги в нескольких раскладках, квантованная
+  // таблица и отдельная голова, — а мягкий предел логитов нужен один и поверх
+  // любого. Открыта ради проверки: порог числа строк у квантованной таблицы
+  // живёт именно здесь, и изнутри модели его не видно.
+  autograd::Var project_logits(const autograd::Var& hidden) const;
 
   const ModelConfig& config() const { return config_; }
 
@@ -711,13 +746,6 @@ class Model {
   // и признак.
   std::vector<NamedParameter> collect_parameters(Prepared prepared);
 
-  // Выходная проекция: из скрытого состояния в логиты словаря. Отдельным
-  // методом потому, что путей у неё четыре — связанные эмбеддинги в трёх
-  // раскладках и отдельная голова, — а мягкий предел логитов нужен один и
-  // поверх любого из них. Пока это был набор return'ов в середине forward,
-  // забыть предел на одном из путей было бы проще всего.
-  autograd::Var project_logits(const autograd::Var& hidden) const;
-
   ModelConfig config_;
   WeightStorage storage_ = WeightStorage::kFloat;
   autograd::Var token_embedding_;
@@ -737,6 +765,12 @@ class Model {
   // лежит квантованный вес. Пуста, пока pack_int8 не вызван или эмбеддинги не
   // связаны.
   Int8Weights int8_embedding_;
+
+  // Таблица эмбеддингов в режиме kInt8WithTable: строка таблицы — столбец
+  // хранилища (глубина d_model, ширина — словарь). Она же выходная проекция при
+  // связанных эмбеддингах. В отличие от int8_embedding_, это САМИ ВЕСА, а не
+  // подготовленная копия, и обход слотов её не сбрасывает.
+  Int8Weights token_table_;
 
   // Она же в обычной разрядности. Не определена, пока prepare_inference не
   // вызван или эмбеддинги не связаны.

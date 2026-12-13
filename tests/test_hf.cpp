@@ -2716,6 +2716,45 @@ LLM_TEST(Hf, WeightsImportStraightIntoAModelWithoutFloatMatrices) {
     }
     LLM_CHECK_MSG(anything_nonzero, "логиты нулевые — сверять нечего");
 
+    // Квантованная таблица эмбеддингов: чужая таблица embed_tokens приходит
+    // построчно (словарь, hidden), и квантуется она по строкам, а не как
+    // обычная матрица. Модель, собранная импортом напрямую, обязана совпасть до
+    // бита с моделью, загруженной из float-чекпоинта того же импорта: так
+    // проверяется именно путь HuggingFace -> слот таблицы, отдельно от самого
+    // квантования.
+    {
+      llm::nn::Model tabled(read.model, 1,
+                            llm::nn::WeightStorage::kInt8WithTable);
+      const llm::serialize::HfImportReport table_report =
+          llm::serialize::import_hf_weights(file, read, &tabled);
+      LLM_CHECK(table_report.unused.empty());
+      LLM_CHECK_EQ(table_report.values_copied, source.parameter_count());
+      const std::string float_path = std::string(paths[c]) + ".llmw";
+      llm::serialize::save_checkpoint(float_path, &reference, 0);
+      llm::nn::Model from_file(read.model, 1,
+                               llm::nn::WeightStorage::kInt8WithTable);
+      llm::serialize::load_checkpoint(float_path, &from_file);
+      llm::nn::KvCache cache_direct(read.model, 1);
+      llm::nn::KvCache cache_file(read.model, 1);
+      for (int step = 0; step < 4; ++step) {
+        const std::vector<int32_t> id(
+            1, static_cast<int32_t>((step * 5 + 3) % read.model.vocab_size));
+        const llm::Tensor a =
+            tabled.forward_last(id, 1, 1, cache_direct.length(), &cache_direct)
+                .value();
+        const llm::Tensor b =
+            from_file.forward_last(id, 1, 1, cache_file.length(), &cache_file)
+                .value();
+        for (int64_t i = 0; i < a.numel(); ++i) {
+          LLM_CHECK_MSG(a.data()[i] == b.data()[i],
+                        "конфигурация " << c << ": импорт в квантованную "
+                                        << "таблицу разошёлся с загрузкой из "
+                                        << "файла, логит " << i);
+        }
+      }
+      std::remove(float_path.c_str());
+    }
+
     // И замыкание круга: импортированное записывается квантованным файлом и
     // читается обратно в такую же модель. Это тот самый конвейер import_hf ->
     // generate, пройденный целиком, а не по частям.

@@ -1,6 +1,7 @@
 // Перенос модели HuggingFace в наш формат.
 //
 // Запуск: import_hf <каталог модели> <выход.llmw | выход.llmq> [окно]
+//                   [int8-table]
 //
 // Расширение выхода выбирает формат:
 //   .llmw — float-чекпоинт (4 байта на вес). Модель собирается в памяти целиком
@@ -85,12 +86,13 @@ int main(int argc, char** argv) {
 namespace {
 
 int run(int argc, char** argv) {
-  const char* const usage = "<каталог модели> <выход.llmw|выход.llmq> [окно]";
+  const char* const usage =
+      "<каталог модели> <выход.llmw|выход.llmq> [окно] [int8-table]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
   }
-  bench::expect_at_most(argc, 3, usage);
+  bench::expect_at_most(argc, 4, usage);
   const std::string directory = argv[1];
   const std::string output = argv[2];
   const int64_t max_seq_len =
@@ -145,9 +147,23 @@ int run(int argc, char** argv) {
   // Зерно не важно: все веса будут перезаписаны. Важно, что модель создаётся
   // по прочитанной конфигурации, а не по какой-нибудь похожей.
   const bool quantized_output = ends_with(output, ".llmq");
-  llm::nn::Model model(config.model, 1,
-                       quantized_output ? llm::nn::WeightStorage::kInt8Only
-                                        : llm::nn::WeightStorage::kFloat);
+  // Четвёртый аргумент квантует и таблицу эмбеддингов; без него она float. Он
+  // имеет смысл только для .llmq: float-файл квантованной таблицы не хранит.
+  bool with_table = false;
+  if (argc > 4) {
+    LLM_CHECK_MSG(std::string(argv[4]) == "int8-table",
+                  "четвёртый аргумент '" << argv[4]
+                                         << "' неизвестен: ожидалось "
+                                            "int8-table");
+    LLM_CHECK_MSG(quantized_output,
+                  "int8-table имеет смысл только для выхода .llmq");
+    with_table = true;
+  }
+  llm::nn::Model model(
+      config.model, 1,
+      !quantized_output ? llm::nn::WeightStorage::kFloat
+                        : (with_table ? llm::nn::WeightStorage::kInt8WithTable
+                                      : llm::nn::WeightStorage::kInt8Only));
   const llm::serialize::HfImportReport report =
       llm::serialize::import_hf_weights(file, config, &model);
 

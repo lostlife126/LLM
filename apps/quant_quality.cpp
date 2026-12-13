@@ -131,66 +131,100 @@ int main(int argc, char** argv) {
   llm::serialize::load_checkpoint(argv[1], &quantized);
   const int64_t bytes = quantized.pack_int8();
 
+  // Третья модель: без float-весов вовсе, и таблица эмбеддингов тоже
+  // квантована. Это единственный способ узнать, чего стоит квантовать таблицу:
+  // ошибка на входе попадает во все слои, и её цену нельзя вывести из цены
+  // квантования отдельных матриц.
+  llm::nn::Model tabled(config, 0, llm::nn::WeightStorage::kInt8WithTable);
+  llm::serialize::load_checkpoint(argv[1], &tabled);
+
   const Decoded a = decode(plain, windows);
   const Decoded b = decode(quantized, windows);
-
+  const Decoded c = decode(tabled, windows);
   const std::size_t steps = a.log_probability.size();
+
+  // Сравнение одной модели с обычной: разница потерь с парной стандартной
+  // ошибкой, доля совпавших наибольших логитов и худшее отклонение логита.
+  //
+  // Ошибка РАЗНИЦЫ парная: на каждом шаге обе модели предсказывают один и тот
+  // же токен, и сравнивать надо разности по шагам, а не две средних со своими
+  // разбросами — иначе разброс самих токенов, на порядки больший, чем разница,
+  // скрыл бы её. Без этого числа слова «в пределах шума» были бы ощущением, а
+  // не измерением.
+  struct Comparison {
+    double loss = 0.0;
+    double difference = 0.0;
+    double standard_error = 0.0;
+    std::size_t agree = 0;
+    double worst = 0.0;
+  };
+  const auto compare = [&](const Decoded& other) {
+    Comparison result;
+    double base = 0.0;
+    for (std::size_t i = 0; i < steps; ++i) {
+      base -= a.log_probability[i];
+      result.loss -= other.log_probability[i];
+      result.agree += a.argmax[i] == other.argmax[i] ? 1 : 0;
+      float low = a.logits[i][0];
+      float high = a.logits[i][0];
+      double error = 0.0;
+      for (std::size_t j = 0; j < a.logits[i].size(); ++j) {
+        low = std::fmin(low, a.logits[i][j]);
+        high = std::fmax(high, a.logits[i][j]);
+        error =
+            std::fmax(error, std::fabs(a.logits[i][j] - other.logits[i][j]));
+      }
+      result.worst = std::fmax(result.worst, error / (high - low));
+    }
+    base /= static_cast<double>(steps);
+    result.loss /= static_cast<double>(steps);
+    result.difference = result.loss - base;
+    double sum_squares = 0.0;
+    for (std::size_t i = 0; i < steps; ++i) {
+      const double d = -other.log_probability[i] + a.log_probability[i];
+      sum_squares += (d - result.difference) * (d - result.difference);
+    }
+    result.standard_error =
+        std::sqrt(sum_squares / static_cast<double>(steps - 1)) /
+        std::sqrt(static_cast<double>(steps));
+    return result;
+  };
   double loss_plain = 0.0;
-  double loss_quantized = 0.0;
-  std::size_t agree = 0;
-  double worst = 0.0;
   for (std::size_t i = 0; i < steps; ++i) {
     loss_plain -= a.log_probability[i];
-    loss_quantized -= b.log_probability[i];
-    agree += a.argmax[i] == b.argmax[i] ? 1 : 0;
-    float low = a.logits[i][0];
-    float high = a.logits[i][0];
-    double error = 0.0;
-    for (std::size_t j = 0; j < a.logits[i].size(); ++j) {
-      low = std::fmin(low, a.logits[i][j]);
-      high = std::fmax(high, a.logits[i][j]);
-      error = std::fmax(error, std::fabs(a.logits[i][j] - b.logits[i][j]));
-    }
-    worst = std::fmax(worst, error / (high - low));
   }
   loss_plain /= static_cast<double>(steps);
-  loss_quantized /= static_cast<double>(steps);
-
-  // Стандартная ошибка РАЗНИЦЫ потерь. Парная: на каждом шаге обе модели
-  // предсказывают один и тот же токен, и сравнивать надо разности по шагам, а
-  // не две средних со своими разбросами — иначе разброс самих токенов, на
-  // порядки больший, чем разница, скрыл бы её. Без этого числа слова «в
-  // пределах шума» были бы ощущением, а не измерением.
-  double sum_squares = 0.0;
-  const double mean_difference = loss_quantized - loss_plain;
-  for (std::size_t i = 0; i < steps; ++i) {
-    const double difference = -b.log_probability[i] + a.log_probability[i];
-    sum_squares +=
-        (difference - mean_difference) * (difference - mean_difference);
-  }
-  const double standard_error =
-      std::sqrt(sum_squares / static_cast<double>(steps - 1)) /
-      std::sqrt(static_cast<double>(steps));
+  const Comparison with_copy = compare(b);
+  const Comparison with_table = compare(c);
 
   std::printf("модель: %s\n", config.to_string().c_str());
   std::printf("проверочных окон %lld по %lld токенов, предсказаний %zu\n",
               static_cast<long long>(used), static_cast<long long>(seq), steps);
+  std::printf("потери обычной модели: %.4f nat, перплексия %.2f\n", loss_plain,
+              std::exp(loss_plain));
+  const auto print = [&](const char* label, const Comparison& r) {
+    std::printf(
+        "%-26s разница потерь %+.4f (± %.4f)  argmax %5.1f%%  логит до "
+        "%.2f%% размаха\n",
+        label, r.difference, r.standard_error,
+        100.0 * static_cast<double>(r.agree) / static_cast<double>(steps),
+        100.0 * r.worst);
+  };
+  print("матрицы квантованы:", with_copy);
+  print("и таблица квантована:", with_table);
   std::printf(
-      "потери (nat):  обычные %.4f  квантованные %.4f  разница %+.4f "
-      "(± %.4f, парная ошибка)\n",
-      loss_plain, loss_quantized, loss_quantized - loss_plain, standard_error);
-  std::printf("перплексия:    обычные %.2f  квантованные %.2f\n",
-              std::exp(loss_plain), std::exp(loss_quantized));
-  std::printf("наибольший логит совпал в %zu из %zu шагов (%.1f%%)\n", agree,
-              steps,
-              100.0 * static_cast<double>(agree) / static_cast<double>(steps));
-  std::printf("худшее отклонение логита: %.2f%% размаха логитов\n",
-              100.0 * worst);
-  std::printf(
-      "скорость:      обычные %.0f ток/с  квантованные %.0f ток/с (%.2fx)\n",
+      "скорость:      обычные %.0f ток/с  квантованные %.0f ток/с (%.2fx)  "
+      "с таблицей %.0f ток/с (%.2fx)\n",
       static_cast<double>(steps) / a.seconds,
-      static_cast<double>(steps) / b.seconds, a.seconds / b.seconds);
+      static_cast<double>(steps) / b.seconds, a.seconds / b.seconds,
+      static_cast<double>(steps) / c.seconds, a.seconds / c.seconds);
+  const llm::nn::Model::WeightBytes table_bytes = tabled.weight_bytes();
   std::printf("квантованные копии весов заняли %lld байт сверх обычных\n",
               static_cast<long long>(bytes));
+  std::printf(
+      "модель без float-весов с таблицей: float %.1f МБ + квантованные %.1f "
+      "МБ\n",
+      static_cast<double>(table_bytes.float_bytes) / 1048576.0,
+      static_cast<double>(table_bytes.quantized_bytes) / 1048576.0);
   return 0;
 }

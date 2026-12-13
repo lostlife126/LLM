@@ -726,3 +726,324 @@ LLM_TEST(Int8Only, QuantisedCheckpointRefusesWhatItCannotTrust) {
   std::remove(good_path.c_str());
   std::remove(float_path.c_str());
 }
+
+// --- Квантованная таблица эмбеддингов ----------------------------------------
+
+LLM_TEST(Int8Table, RowQuantiserEqualsTheQuantiserOfTheTransposedMatrix) {
+  // На этом равенстве стоит повторное использование: строка таблицы (словарь,
+  // d_model) — это столбец выходного веса (d_model, словарь), и одно
+  // квантованное хранилище обязано служить обоим. Если построчное квантование
+  // отличалось бы от квантования транспонированной матрицы хоть на бит,
+  // выходная проекция через таблицу считала бы не то, что выходной вес.
+  //
+  // Глубина 45 — не кратна блоку: неполный последний блок у строки.
+  for (int64_t depth : {45, 64}) {
+    const llm::Tensor table = random_tensor(llm::Shape({37, depth}), 9401);
+    const llm::Int8Weights by_rows = llm::quantize_rows_int8(table);
+    const llm::Int8Weights by_transpose =
+        llm::quantize_weights_int8(table.transpose(0, 1));
+    LLM_CHECK_EQ(by_rows.depth, depth);
+    LLM_CHECK_EQ(by_rows.width, static_cast<int64_t>(37));
+    LLM_CHECK_MSG(by_rows.depth == by_transpose.depth &&
+                      by_rows.width == by_transpose.width &&
+                      by_rows.values == by_transpose.values &&
+                      by_rows.scales == by_transpose.scales,
+                  "глубина " << depth
+                             << ": построчное квантование разошлось с "
+                                "квантованием транспонированной матрицы");
+    LLM_CHECK_MSG(!by_rows.values.empty() && by_rows.scales[0] != 0.0f,
+                  "хранилище пустое — сверять нечего");
+  }
+}
+
+LLM_TEST(Int8Table, EmbedRestoresEachRowFromItsOwnBlocks) {
+  // Строки на входе восстанавливаются из квантованного хранилища. Ожидаемое
+  // считается здесь НЕЗАВИСИМО: каждая строка float-таблицы квантуется и
+  // восстанавливается функциями уровня строки, а не теми, что использует
+  // модель для всей таблицы, — иначе проверка сверяла бы код с самим собой.
+  ModelConfig config = dense_config();
+  const std::string path = write_checkpoint(config, "table_embed");
+  Model plain(config, 0);
+  llm::serialize::load_checkpoint(path, &plain);
+  Model tabled(config, 0, WeightStorage::kInt8WithTable);
+  llm::serialize::load_checkpoint(path, &tabled);
+
+  std::vector<llm::nn::NamedParameter> parameters = plain.parameters();
+  const llm::Tensor table = parameters[0].value->value();
+  LLM_CHECK(parameters[0].name == "token_embedding");
+
+  const std::vector<int32_t> ids = {0, 5, 95, 17, 5, 63};
+  const llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor restored_rows = tabled.embed(ids, 2, 3).value();
+  const llm::Tensor float_rows = plain.embed(ids, 2, 3).value();
+  LLM_CHECK(restored_rows.shape() == llm::Shape({2, 3, config.d_model}));
+
+  const int64_t d = config.d_model;
+  const int64_t blocks = llm::quant_blocks(d);
+  bool anything_differs = false;
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    std::vector<int8_t> values(static_cast<std::size_t>(d));
+    std::vector<float> scales(static_cast<std::size_t>(blocks));
+    std::vector<float> expected(static_cast<std::size_t>(d));
+    llm::quantize_row_int8(table.data() + ids[i] * d, d, values.data(),
+                           scales.data());
+    llm::dequantize_row_int8(values.data(), scales.data(), d, expected.data());
+    for (int64_t j = 0; j < d; ++j) {
+      const float actual =
+          restored_rows.data()[static_cast<int64_t>(i) * d + j];
+      LLM_CHECK_MSG(actual == expected[static_cast<std::size_t>(j)],
+                    "токен " << ids[i] << ", канал " << j
+                             << ": строка восстановлена иначе, чем ожидалось");
+      // Модель с float-таблицей отдаёт строку как есть.
+      LLM_CHECK_MSG(float_rows.data()[static_cast<int64_t>(i) * d + j] ==
+                        table.data()[ids[i] * d + j],
+                    "float-таблица отдала строку не как есть");
+      anything_differs =
+          anything_differs || actual != table.data()[ids[i] * d + j];
+    }
+  }
+  // Сторож: квантование действительно изменило значения.
+  LLM_CHECK_MSG(anything_differs, "восстановленные строки совпали с float");
+
+  // Токен вне словаря отвергается, а не читается мимо хранилища.
+  LLM_EXPECT_THROWS(
+      tabled.embed({static_cast<int32_t>(config.vocab_size)}, 1, 1));
+  LLM_EXPECT_THROWS(tabled.embed({-1}, 1, 1));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Int8Table, TiedProjectionReusesTheTableAndNoFloatTableRemains) {
+  // Вместимость — то, ради чего режим: float-таблицы нет, и второй квантованной
+  // копии для выходной проекции тоже нет. Проверяется по байтам, а не по
+  // «меньше»:
+  //   - квантованных байт столько же, сколько у kInt8Only (там копия таблицы,
+  //     здесь сама таблица);
+  //   - float-байт меньше ровно на четыре байта на значение таблицы.
+  ModelConfig untied = dense_config();
+  untied.tie_embeddings = false;
+  untied.validate();
+  const ModelConfig configs[] = {dense_config(), untied, ModelConfig::qwen()};
+  for (int c = 0; c < 3; ++c) {
+    const ModelConfig& config = configs[c];
+    const std::string path = write_checkpoint(config, "table_bytes");
+    Model only(config, 0, WeightStorage::kInt8Only);
+    llm::serialize::load_checkpoint(path, &only);
+    Model tabled(config, 0, WeightStorage::kInt8WithTable);
+    llm::serialize::load_checkpoint(path, &tabled);
+
+    const int64_t table_numel = config.vocab_size * config.d_model;
+    const Model::WeightBytes a = only.weight_bytes();
+    const Model::WeightBytes b = tabled.weight_bytes();
+    LLM_CHECK_MSG(a.float_bytes - b.float_bytes == table_numel * 4,
+                  "конфигурация " << c << ": float-часть уменьшилась на "
+                                  << a.float_bytes - b.float_bytes
+                                  << " байт, ожидалось " << table_numel * 4);
+    const int64_t expected_quantised =
+        config.tie_embeddings
+            ? a.quantized_bytes
+            : a.quantized_bytes +
+                  matrix_bytes(config.d_model, config.vocab_size);
+    LLM_CHECK_MSG(b.quantized_bytes == expected_quantised,
+                  "конфигурация "
+                      << c << ": квантованных " << b.quantized_bytes
+                      << " байт, ожидалось " << expected_quantised
+                      << (config.tie_embeddings ? " (таблица вместо копии)"
+                                                : " (таблица сверх головы)"));
+    // Число параметров режим не меняет.
+    LLM_CHECK_EQ(tabled.parameter_count(), only.parameter_count());
+    // prepare_inference копий таблицы не делает.
+    tabled.prepare_inference();
+    LLM_CHECK_EQ(tabled.prepared_table_bytes(), static_cast<int64_t>(0));
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Int8Table, TiedProjectionUsesTheMeasuredThreshold) {
+  // Порог записан ЧИСЛОМ: тот же 16, что у слоя без float-веса, и по той же
+  // причине — float-таблицы нет, а альтернатива целочисленному проходу —
+  // восстановление. Читать константу в тесте нельзя: он двигался бы вместе с
+  // ней.
+  const int64_t measured_threshold = 16;
+  LLM_CHECK_EQ(llm::nn::kInt8OnlyMaxRows, measured_threshold);
+
+  const ModelConfig config = dense_config();
+  const std::string path = write_checkpoint(config, "table_threshold");
+  Model tabled(config, 0, WeightStorage::kInt8WithTable);
+  llm::serialize::load_checkpoint(path, &tabled);
+  std::vector<llm::nn::NamedParameter> slots = tabled.weight_slots();
+  LLM_CHECK(slots[0].name == "token_embedding" &&
+            slots[0].quantized != nullptr);
+  const llm::Int8Matrix matrix = slots[0].quantized->matrix();
+  tabled.finish_loading();
+
+  const llm::autograd::NoGradGuard no_grad;
+  for (int64_t rows : {1, 2, 3, 16, 17, 40}) {
+    const llm::Tensor hidden =
+        random_tensor(llm::Shape({1, rows, config.d_model}),
+                      9410 + static_cast<uint64_t>(rows));
+    const llm::Tensor actual =
+        tabled.project_logits(Var::constant(hidden)).value();
+    const llm::Tensor by_integers = llm::ops::matmul_int8(hidden, matrix);
+    const llm::Tensor by_restoring =
+        llm::ops::matmul_dequantized(hidden, matrix);
+    if (rows <= measured_threshold) {
+      LLM_CHECK_MSG(bitwise_equal(actual, by_integers),
+                    "при " << rows << " строках путь не целочисленный");
+    } else {
+      LLM_CHECK_MSG(bitwise_equal(actual, by_restoring),
+                    "при " << rows << " строках путь не через восстановление");
+    }
+    // Сторож: два пути на этих данных действительно дают разное.
+    LLM_CHECK_MSG(!bitwise_equal(by_integers, by_restoring),
+                  "при " << rows << " строках оба пути дали одно и то же");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Int8Table, CheckpointRoundTripsAndKnowsItsTableMode) {
+  ModelConfig untied = dense_config();
+  untied.tie_embeddings = false;
+  untied.validate();
+  ModelConfig shared = ModelConfig::moe_nano();
+  shared.moe_shared_hidden = 64;
+  shared.validate();
+  ModelConfig biased = dense_config();
+  biased.qk_norm = true;
+  biased.attention_qkv_bias = true;
+  biased.validate();
+  const ModelConfig configs[] = {dense_config(), untied, shared,
+                                 ModelConfig::qwen(), biased};
+  const char* const names[] = {"плотная", "без связанных эмбеддингов",
+                               "разреженная с общим экспертом", "гибридная",
+                               "со свободными членами"};
+  for (int c = 0; c < 5; ++c) {
+    const std::string float_path = write_checkpoint(configs[c], "table_rt");
+    const std::string quantised_path = float_path + ".llmq";
+    const std::string plain_quantised_path = float_path + ".plain.llmq";
+
+    Model first(configs[c], 0, WeightStorage::kInt8WithTable);
+    llm::serialize::load_checkpoint(float_path, &first);
+    llm::serialize::save_quantized_checkpoint(quantised_path, &first, 7);
+    // Модель, только что сохранённая, остаётся рабочей.
+    Model second(configs[c], 0, WeightStorage::kInt8WithTable);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(quantised_path, &second),
+                 static_cast<int64_t>(7));
+
+    const std::vector<float> expected = decode(first, configs[c], 8);
+    const std::vector<float> actual = decode(second, configs[c], 8);
+    LLM_CHECK(expected.size() == actual.size());
+    bool anything_nonzero = false;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      LLM_CHECK_MSG(expected[i] == actual[i],
+                    names[c] << ", логит " << i
+                             << " разошёлся после записи на диск и чтения");
+      anything_nonzero = anything_nonzero || expected[i] != 0.0f;
+    }
+    LLM_CHECK_MSG(anything_nonzero, names[c] << ": логиты нулевые");
+
+    // Режим таблицы записан в файле и читается без модели.
+    LLM_CHECK(llm::serialize::checkpoint_table_is_quantized(quantised_path));
+    LLM_CHECK(!llm::serialize::checkpoint_table_is_quantized(float_path));
+    Model only(configs[c], 0, WeightStorage::kInt8Only);
+    llm::serialize::load_checkpoint(float_path, &only);
+    llm::serialize::save_quantized_checkpoint(plain_quantised_path, &only, 7);
+    LLM_CHECK(llm::serialize::checkpoint_is_quantized(plain_quantised_path));
+    LLM_CHECK(
+        !llm::serialize::checkpoint_table_is_quantized(plain_quantised_path));
+
+    // Режимы не смешиваются: файл с квантованной таблицей не читается в модель,
+    // держащую её float, и наоборот. Причина проверяется по тексту — иначе
+    // отказ мог бы прийти от чего угодно.
+    const auto refusal = [&](const std::string& path, WeightStorage storage) {
+      Model target(configs[c], 0, storage);
+      try {
+        llm::serialize::load_checkpoint(path, &target);
+      } catch (const llm::CheckFailure& error) {
+        return std::string(error.what());
+      }
+      return std::string();
+    };
+    const std::string wrong_a =
+        refusal(quantised_path, WeightStorage::kInt8Only);
+    const std::string wrong_b =
+        refusal(plain_quantised_path, WeightStorage::kInt8WithTable);
+    LLM_CHECK_MSG(
+        wrong_a.find("режим таблицы эмбеддингов не совпадает") !=
+            std::string::npos,
+        names[c] << ": файл с квантованной таблицей принят моделью с "
+                 << "float-таблицей или отвергнут не по той причине: '"
+                 << wrong_a << "'");
+    LLM_CHECK_MSG(wrong_b.find("режим таблицы эмбеддингов не совпадает") !=
+                      std::string::npos,
+                  names[c] << ": файл с float-таблицей принят моделью с "
+                           << "квантованной или отвергнут не по той причине: '"
+                           << wrong_b << "'");
+    std::remove(float_path.c_str());
+    std::remove(quantised_path.c_str());
+    std::remove(plain_quantised_path.c_str());
+  }
+}
+
+LLM_TEST(Int8Table, DecodingStaysCloseToFloat) {
+  // Порог снят измерением на восьми моделях со случайными весами: худшее
+  // отклонение логита 0.54% размаха (без квантованной таблицы — 0.42%). Берётся
+  // 1.2%. Модели со случайными весами показателем качества не служат — оно
+  // измерено на обученных чекпоинтах (apps/quant_quality, README), — но на
+  // коррелированность с float они проверяют.
+  const ModelConfig config = dense_config();
+  const std::string path = write_checkpoint(config, "table_close");
+  Model plain(config, 0);
+  llm::serialize::load_checkpoint(path, &plain);
+  Model tabled(config, 0, WeightStorage::kInt8WithTable);
+  llm::serialize::load_checkpoint(path, &tabled);
+
+  const llm::autograd::NoGradGuard no_grad;
+  llm::nn::KvCache cache_plain(config, 1);
+  llm::nn::KvCache cache_tabled(config, 1);
+  bool anything_differs = false;
+  for (int step = 0; step < 12; ++step) {
+    const std::vector<int32_t> id(
+        1, static_cast<int32_t>((step * 7 + 3) % config.vocab_size));
+    const llm::Tensor a =
+        plain.forward_last(id, 1, 1, cache_plain.length(), &cache_plain)
+            .value();
+    const llm::Tensor b =
+        tabled.forward_last(id, 1, 1, cache_tabled.length(), &cache_tabled)
+            .value();
+    LLM_CHECK_MSG(worst_difference(a, b) < 0.012 * spread_of(a),
+                  "шаг " << step << ": логиты ушли от float");
+    anything_differs = anything_differs || !bitwise_equal(a, b);
+  }
+  LLM_CHECK_MSG(anything_differs, "логиты совпали с float до бита");
+
+  // Затравка длиннее порога идёт через восстановление таблицы, а не по float.
+  std::vector<int32_t> prompt;
+  for (int64_t i = 0; i < 30; ++i) {
+    prompt.push_back(static_cast<int32_t>((i * 11 + 5) % config.vocab_size));
+  }
+  const llm::Tensor a = plain.forward_last(prompt, 1, 30, 0).value();
+  const llm::Tensor b = tabled.forward_last(prompt, 1, 30, 0).value();
+  LLM_CHECK_MSG(worst_difference(a, b) < 0.012 * spread_of(a),
+                "затравка ушла от float");
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Int8Table, RefusesWhatNeedsAFloatTable) {
+  const ModelConfig config = dense_config();
+  Model tabled(config, 0, WeightStorage::kInt8WithTable);
+  LLM_CHECK(tabled.table_quantized() && tabled.weights_quantized_only());
+  // Не загружена.
+  {
+    const llm::autograd::NoGradGuard no_grad;
+    LLM_EXPECT_THROWS(tabled.embed({1}, 1, 1));
+  }
+  const std::string path = write_checkpoint(config, "table_refuse");
+  llm::serialize::load_checkpoint(path, &tabled);
+  // Градиент до таблицы считать не к чему.
+  LLM_CHECK(llm::autograd::grad_enabled());
+  LLM_EXPECT_THROWS(tabled.embed({1}, 1, 1));
+  LLM_EXPECT_THROWS(tabled.parameters());
+  llm::nn::LoraConfig lora;
+  LLM_EXPECT_THROWS(tabled.enable_lora(lora));
+  std::remove(path.c_str());
+}

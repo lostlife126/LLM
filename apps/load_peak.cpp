@@ -9,9 +9,10 @@
 // за всю жизнь процесса, а не текущий, и именно он решает, влезла ли модель.
 // Только Linux; на другой системе приложение скажет, что пика не знает.
 //
-// Запуск: ./load_peak <чекпоинт.llmw> [float|int8]
-//   float — обычная загрузка (по умолчанию);
-//   int8  — загрузка сразу в квантованный вид.
+// Запуск: ./load_peak <чекпоинт.llmw|.llmq> [float|int8|int8-table]
+//   float      — обычная загрузка (по умолчанию);
+//   int8       — загрузка сразу в квантованный вид, таблица эмбеддингов float;
+//   int8-table — то же, и таблица эмбеддингов квантована.
 // Режимы надо запускать ОТДЕЛЬНЫМИ процессами: пик не уменьшается, и второй
 // режим в том же процессе показал бы пик первого.
 
@@ -45,20 +46,24 @@ double status_megabytes(const char* key) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* const usage = "<чекпоинт.llmw> [float|int8]";
+  const char* const usage = "<чекпоинт.llmw|.llmq> [float|int8|int8-table]";
   if (argc < 2) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
   }
   bench::expect_at_most(argc, 2, usage);
   const std::string mode = argc > 2 ? argv[2] : "float";
-  LLM_CHECK_MSG(mode == "float" || mode == "int8",
-                "режим '" << mode << "' неизвестен: ожидалось float или int8");
+  LLM_CHECK_MSG(mode == "float" || mode == "int8" || mode == "int8-table",
+                "режим '" << mode
+                          << "' неизвестен: ожидалось float, int8 или "
+                             "int8-table");
 
   const llm::nn::ModelConfig config = llm::serialize::read_config(argv[1]);
   llm::nn::Model model(config, 0,
-                       mode == "int8" ? llm::nn::WeightStorage::kInt8Only
-                                      : llm::nn::WeightStorage::kFloat);
+                       mode == "int8-table"
+                           ? llm::nn::WeightStorage::kInt8WithTable
+                           : (mode == "int8" ? llm::nn::WeightStorage::kInt8Only
+                                             : llm::nn::WeightStorage::kFloat));
   llm::serialize::load_checkpoint(argv[1], &model);
 
   const llm::nn::Model::WeightBytes bytes = model.weight_bytes();
