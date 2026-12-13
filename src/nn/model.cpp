@@ -2051,7 +2051,8 @@ Var Model::output_logits(const Var& hidden) const {
 
 Var Model::mtp_hidden(int64_t depth, const Var& previous,
                       const std::vector<int32_t>& ids, int64_t batch,
-                      int64_t seq) const {
+                      int64_t seq, int64_t position_offset,
+                      KvCache* cache) const {
   LLM_CHECK_MSG(depth >= 1 && depth <= static_cast<int64_t>(mtp_.size()),
                 "модуль MTP " << depth << " вне 1.." << mtp_.size());
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
@@ -2071,9 +2072,9 @@ Var Model::mtp_hidden(int64_t depth, const Var& previous,
       module.from_hidden.forward(module.hidden_norm.forward(previous));
   // Блок продолжает нумерацию слоёв: от номера зависят окно и основание
   // поворота, а не только имена параметров.
-  const Var mixed =
-      module.block.forward(autograd::add(from_token, from_state), 0, nullptr,
-                           config_.n_layers + depth - 1, nullptr, nullptr);
+  const Var mixed = module.block.forward(
+      autograd::add(from_token, from_state), position_offset, cache,
+      config_.n_layers + depth - 1, nullptr, nullptr);
   return module.out_norm.forward(mixed);
 }
 

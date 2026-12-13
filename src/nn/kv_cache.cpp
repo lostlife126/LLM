@@ -1,5 +1,7 @@
 #include "nn/kv_cache.h"
 
+#include <algorithm>
+
 #include "core/check.h"
 #include "ops/elementwise.h"
 
@@ -7,7 +9,9 @@ namespace llm {
 namespace nn {
 
 KvCache::KvCache(const ModelConfig& config, int64_t batch)
-    : batch_(batch),
+    : main_layers_(config.n_layers),
+      module_lengths_(static_cast<std::size_t>(config.mtp_depth), 0),
+      batch_(batch),
       capacity_(config.max_seq_len),
       kv_heads_(config.mla() ? 1 : config.n_kv_heads),
       key_dim_(config.mla() ? config.mla_kv_rank : config.head_dim()),
@@ -22,8 +26,12 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
   const Shape window_shape(
       {batch_, config.linear_conv_kernel - 1, config.linear_conv_dim()});
 
-  for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-    const LayerKind kind = config.layer_kind(layer);
+  // Сверх основных слоёв — по слоту на модуль MTP: блок модуля всегда обычного
+  // внимания. Память под них занята даже без спекулятивной генерации; платить
+  // за неё стоит только модели, у которой модули есть.
+  for (int64_t layer = 0; layer < config.n_layers + config.mtp_depth; ++layer) {
+    const LayerKind kind = layer < config.n_layers ? config.layer_kind(layer)
+                                                   : LayerKind::kAttention;
     kinds_.push_back(kind);
     // Выделяется только то, что нужно слою этого вида. Пустые тензоры у
     // чужого слота — не экономия, а защита: обращение к нему отказывает по
@@ -97,16 +105,22 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
   LLM_CHECK_EQ(keys.shape().dim(3), key_dim_);
   LLM_CHECK_EQ(values.shape().dim(3), value_dim_);
 
+  // Слот модуля пишется со своей длины, слот основного слоя — с общей.
+  const bool module_slot = layer >= main_layers_;
+  const int64_t base =
+      module_slot
+          ? module_lengths_[static_cast<std::size_t>(layer - main_layers_)]
+          : length_;
   const int64_t incoming = keys.shape().dim(2);
-  const int64_t total = length_ + incoming;
+  const int64_t total = base + incoming;
   LLM_CHECK_MSG(
       total <= capacity_,
       "кэш переполнен: " << total << " позиций при ёмкости " << capacity_);
 
   Tensor key_slot =
-      keys_[static_cast<std::size_t>(layer)].slice(2, length_, incoming);
+      keys_[static_cast<std::size_t>(layer)].slice(2, base, incoming);
   Tensor value_slot =
-      values_[static_cast<std::size_t>(layer)].slice(2, length_, incoming);
+      values_[static_cast<std::size_t>(layer)].slice(2, base, incoming);
   ops::copy_into(keys, &key_slot);
   ops::copy_into(values, &value_slot);
 
@@ -116,6 +130,7 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
 
 void KvCache::reset() {
   length_ = 0;
+  std::fill(module_lengths_.begin(), module_lengths_.end(), 0);
   // Состояния обнуляются, и это не перестраховка. У ключей со значениями
   // обнулять нечего: читается только записанный префикс длиной length_, и
   // сброс длины сам отрезает прошлое. А состояние читается ЦЕЛИКОМ, и
@@ -133,6 +148,34 @@ void KvCache::advance(int64_t count) {
   LLM_CHECK_GE(count, static_cast<int64_t>(0));
   LLM_CHECK_LE(length_ + count, capacity_);
   length_ += count;
+}
+
+void KvCache::truncate(int64_t length) {
+  LLM_CHECK_MSG(length >= 0 && length <= length_,
+                "откат кэша до " << length << " при длине " << length_
+                                 << ": можно только назад");
+  length_ = length;
+}
+
+int64_t KvCache::module_length(int64_t depth) const {
+  LLM_CHECK_MSG(
+      depth >= 1 && depth <= static_cast<int64_t>(module_lengths_.size()),
+      "модуль MTP " << depth << " вне 1.." << module_lengths_.size());
+  return module_lengths_[static_cast<std::size_t>(depth - 1)];
+}
+
+void KvCache::advance_module(int64_t depth, int64_t count) {
+  const int64_t current = module_length(depth);
+  LLM_CHECK_GE(count, static_cast<int64_t>(0));
+  LLM_CHECK_LE(current + count, capacity_);
+  module_lengths_[static_cast<std::size_t>(depth - 1)] = current + count;
+}
+
+void KvCache::truncate_module(int64_t depth, int64_t length) {
+  const int64_t current = module_length(depth);
+  LLM_CHECK_MSG(length >= 0 && length <= current,
+                "откат кэша модуля до " << length << " при длине " << current);
+  module_lengths_[static_cast<std::size_t>(depth - 1)] = length;
 }
 
 }  // namespace nn

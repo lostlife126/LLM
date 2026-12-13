@@ -780,9 +780,14 @@ class Model {
   // говорит previous. Обе величины одной длины seq; результат — скрытое
   // состояние этой глубины после нормировки, (batch, seq, d_model).
   // Вызывающий отвечает за выравнивание: именно оно — главное место ошибки.
+  //
+  // position_offset и cache нужны только генерации: модуль ведёт СВОЙ кэш
+  // (слот n_layers + depth - 1 общего KvCache) и считает позиции от его длины,
+  // которая не равна длине основного кэша. Без них — как при обучении, с нуля.
   autograd::Var mtp_hidden(int64_t depth, const autograd::Var& previous,
                            const std::vector<int32_t>& ids, int64_t batch,
-                           int64_t seq) const;
+                           int64_t seq, int64_t position_offset = 0,
+                           KvCache* cache = nullptr) const;
 
   // ids — batch * seq идентификаторов в порядке (батч, позиция).
   // Возвращает логиты формы (batch, seq, vocab).

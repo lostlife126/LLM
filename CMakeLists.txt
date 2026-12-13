@@ -222,6 +222,7 @@ add_executable(llm_tests
   tests/test_matmul.cpp
   tests/test_mla.cpp
   tests/test_mtp.cpp
+  tests/test_speculative.cpp
   tests/test_measure.cpp
   tests/test_model.cpp
   tests/test_moe.cpp
