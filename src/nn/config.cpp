@@ -309,12 +309,46 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(final_logit_softcap >= 0.0f, "предел выходных логитов "
                                                  << final_logit_softcap
                                                  << " отрицателен");
+  // Масштаб внимания и локальное основание: ноль выключает, отрицательное и
+  // бесконечное бессмысленны. Нуль в знаменателе не страшен — он означает
+  // «по умолчанию», — а вот отрицательный дал бы корень из отрицательного,
+  // то есть NaN во всех оценках.
+  LLM_CHECK_MSG(
+      query_pre_attn_scalar >= 0.0f && std::isfinite(query_pre_attn_scalar),
+      "query_pre_attn_scalar " << query_pre_attn_scalar
+                               << " отрицателен или не конечен");
+  LLM_CHECK_MSG(rope_local_theta >= 0.0f && std::isfinite(rope_local_theta),
+                "локальное основание поворота "
+                    << rope_local_theta << " отрицательно или не конечно");
+  // Локальное основание относится к слоям с окном; без окна оно не относилось
+  // бы ни к одному слою и молча ничего не значило бы.
+  LLM_CHECK_MSG(rope_local_theta == 0.0f || sliding_window > 0,
+                "задано локальное основание поворота, а скользящего окна нет: "
+                "применять его не к чему");
   LLM_CHECK_MSG(std::isfinite(attn_logit_softcap),
                 "предел логитов внимания не конечен: " << attn_logit_softcap);
   LLM_CHECK_MSG(std::isfinite(final_logit_softcap),
                 "предел выходных логитов не конечен: " << final_logit_softcap);
   // Дропаут ограничен сверху единицей, то есть бесконечность отсечена
   // проверкой выше. Названа здесь для полноты списка вещественных полей.
+}
+
+float ModelConfig::attention_scale() const {
+  // Выражение то же, что стояло в слое внимания: при умолчании результат
+  // совпадает с прежним до бита.
+  const float denominator = query_pre_attn_scalar > 0.0f
+                                ? query_pre_attn_scalar
+                                : static_cast<float>(head_dim());
+  return 1.0f / std::sqrt(denominator);
+}
+
+float ModelConfig::embedding_multiplier() const {
+  // Корень берётся от double и один раз округляется до float: так Python у них
+  // считает hidden_size ** 0.5, и sqrt по стандарту IEEE точно округлён на
+  // любой машине, то есть множитель не зависит от платформы.
+  return scale_embeddings
+             ? static_cast<float>(std::sqrt(static_cast<double>(d_model)))
+             : 1.0f;
 }
 
 int64_t ModelConfig::ffn_hidden_matching(FfnKind other) const {
@@ -327,7 +361,7 @@ int64_t ModelConfig::ffn_hidden_matching(FfnKind other) const {
   // то есть модель выросла бы в полтора раза, и сравнение перестало бы быть
   // сравнением устройств.
   const int64_t current = ffn_matrix_count();
-  const int64_t target = other == FfnKind::kSwiGlu ? 3 : 2;
+  const int64_t target = other == FfnKind::kGeluMlp ? 2 : 3;
   // Деление с округлением к ближайшему: точное совпадение получается, когда
   // ширина делится нацело, что верно для всех пресетов проекта.
   return (ffn_hidden * current + target / 2) / target;
@@ -397,7 +431,10 @@ std::string ModelConfig::to_string() const {
   } else {
     oss << "none";
   }
-  oss << " ffn_kind=" << (ffn == FfnKind::kSwiGlu ? "swiglu" : "gelu");
+  oss << " ffn_kind="
+      << (ffn == FfnKind::kSwiGlu
+              ? "swiglu"
+              : (ffn == FfnKind::kGeGlu ? "geglu" : "gelu"));
   if (rope_rotary_dim != 0) {
     oss << " rotary=" << rope_rotary_dim;
   }
@@ -461,6 +498,15 @@ std::string ModelConfig::to_string() const {
   }
   if (z_loss_coef > 0.0f) {
     oss << " z_loss=" << z_loss_coef;
+  }
+  if (scale_embeddings) {
+    oss << " embed_scale";
+  }
+  if (query_pre_attn_scalar > 0.0f) {
+    oss << " q_scalar=" << query_pre_attn_scalar;
+  }
+  if (rope_local_theta > 0.0f) {
+    oss << " local_theta=" << rope_local_theta;
   }
   if (attn_logit_softcap > 0.0f) {
     oss << " attn_cap=" << attn_logit_softcap;
@@ -582,6 +628,9 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.z_loss_coef == rhs.z_loss_coef &&
          lhs.attn_logit_softcap == rhs.attn_logit_softcap &&
          lhs.final_logit_softcap == rhs.final_logit_softcap &&
+         lhs.scale_embeddings == rhs.scale_embeddings &&
+         lhs.query_pre_attn_scalar == rhs.query_pre_attn_scalar &&
+         lhs.rope_local_theta == rhs.rope_local_theta &&
          lhs.dropout == rhs.dropout &&
          lhs.zero_centered_norm == rhs.zero_centered_norm &&
          lhs.attention_output_gate == rhs.attention_output_gate &&

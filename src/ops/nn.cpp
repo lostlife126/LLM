@@ -887,11 +887,19 @@ Tensor gelu(const Tensor& input) {
   const float* x = dense_data(input, &holder);
   Tensor out = Tensor::uninitialized(input.shape());
   float* y = out.data();
-  for_elements(input.numel(), [&](int64_t i) {
-    const float value = x[i];
-    const float inner =
-        kGeluCoefficient * (value + kGeluCubic * value * value * value);
-    y[i] = 0.5f * value * (1.0f + std::tanh(inner));
+  // Тангенс — свой (tanh_array), а не std::tanh из libm: libm у двух машин
+  // вправе разойтись в последнем разряде, и GELU был единственным местом на
+  // пути модели, где это так. Границы кусков на результат не влияют:
+  // тангенс поэлементный, хвост куска считается тем же кодом, что и середина.
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const float value = x[i];
+      y[i] = kGeluCoefficient * (value + kGeluCubic * value * value * value);
+    }
+    tanh_array(y + begin, y + begin, end - begin);
+    for (int64_t i = begin; i < end; ++i) {
+      y[i] = 0.5f * x[i] * (1.0f + y[i]);
+    }
   });
   return out;
 }
@@ -947,16 +955,24 @@ Tensor gelu_backward(const Tensor& grad_output, const Tensor& input) {
   const float* x = dense_data(input, &input_holder);
   Tensor out = Tensor::uninitialized(input.shape());
   float* dx = out.data();
-  for_elements(input.numel(), [&](int64_t i) {
-    const float value = x[i];
-    const float inner =
-        kGeluCoefficient * (value + kGeluCubic * value * value * value);
-    const float tanh_inner = std::tanh(inner);
-    const float inner_derivative =
-        kGeluCoefficient * (1.0f + 3.0f * kGeluCubic * value * value);
-    dx[i] = g[i] * (0.5f * (1.0f + tanh_inner) +
-                    0.5f * value * (1.0f - tanh_inner * tanh_inner) *
-                        inner_derivative);
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    // Тангенс аргумента пишется во временное место — в сам результат: он всё
+    // равно будет перезаписан следующим проходом (тот же приём, что в
+    // silu_backward).
+    for (int64_t i = begin; i < end; ++i) {
+      const float value = x[i];
+      dx[i] = kGeluCoefficient * (value + kGeluCubic * value * value * value);
+    }
+    tanh_array(dx + begin, dx + begin, end - begin);
+    for (int64_t i = begin; i < end; ++i) {
+      const float value = x[i];
+      const float tanh_inner = dx[i];
+      const float inner_derivative =
+          kGeluCoefficient * (1.0f + 3.0f * kGeluCubic * value * value);
+      dx[i] = g[i] * (0.5f * (1.0f + tanh_inner) +
+                      0.5f * value * (1.0f - tanh_inner * tanh_inner) *
+                          inner_derivative);
+    }
   });
   return out;
 }

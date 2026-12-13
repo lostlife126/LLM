@@ -522,13 +522,19 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // При других способах кодирования позиции внимание остаётся полностью
   // симметричным по позициям, и порядок задаётся только каузальной маской.
   if (config_.position == PositionKind::kRope) {
-    const Span<const double> frequencies = make_span(rope_frequencies_);
-    queries =
-        autograd::rope(queries, position_offset, config_.rope_theta,
-                       config_.rope_rotary_dim, frequencies, rope_magnitude_);
-    keys =
-        autograd::rope(keys, position_offset, config_.rope_theta,
-                       config_.rope_rotary_dim, frequencies, rope_magnitude_);
+    // Слой с окном при заданном локальном основании вращается со своим
+    // основанием и БЕЗ растяжения: растяжение у Gemma 3 относится к глобальным
+    // слоям (разбор — у rope_local_theta). Пустая таблица частот означает, что
+    // ядро посчитает их само из основания.
+    const bool local = config_.layer_uses_local_rope(layer);
+    const Span<const double> frequencies =
+        local ? Span<const double>() : make_span(rope_frequencies_);
+    const float magnitude = local ? 1.0f : rope_magnitude_;
+    const float theta = config_.layer_rope_theta(layer);
+    queries = autograd::rope(queries, position_offset, theta,
+                             config_.rope_rotary_dim, frequencies, magnitude);
+    keys = autograd::rope(keys, position_offset, theta, config_.rope_rotary_dim,
+                          frequencies, magnitude);
   }
 
   // Ключей и значений может быть больше, чем запросов: при генерации запрос
@@ -563,7 +569,9 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // Деление на корень из размерности головы удерживает дисперсию оценок
   // около единицы. Без него при большой размерности softmax насыщается,
   // превращаясь в почти детерминированный выбор, и градиент исчезает.
-  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  // У Gemma знаменатель — query_pre_attn_scalar, а не размерность головы;
+  // разбор в ModelConfig::attention_scale.
+  const float scale = config_.attention_scale();
 
   Var scores = autograd::matmul(queries, autograd::transpose(keys, -2, -1));
 
@@ -691,7 +699,7 @@ Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,
     : kind_(config.ffn) {
   const int64_t width = hidden != 0 ? hidden : config.ffn_hidden;
   LLM_CHECK_MSG(width > 0, "ширина FFN " << width << " пуста");
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
   }
   up_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
@@ -700,7 +708,7 @@ Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,
 }
 
 Var Mlp::forward(const Var& input, ForwardStats* stats) const {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     // Вентиль решает, какие каналы пропустить дальше, и решение зависит от
     // входа. У обычного FFN такого выбора нет: активация применяется к
     // каждому каналу одинаково.
@@ -712,7 +720,9 @@ Var Mlp::forward(const Var& input, ForwardStats* stats) const {
       stats->gate_open_fraction.push_back(
           ops::positive_fraction(raw_gate.value()));
     }
-    const Var gate = autograd::silu(raw_gate);
+    // Активация вентиля — единственное, чем SwiGLU отличается от GeGLU.
+    const Var gate = kind_ == FfnKind::kGeGlu ? autograd::gelu(raw_gate)
+                                              : autograd::silu(raw_gate);
     const Var up = up_.forward(input);
     return down_.forward(autograd::mul(gate, up));
   }
@@ -723,7 +733,7 @@ void Mlp::enable_lora(const LoraConfig& config, Rng* rng) {
   if (!config.ffn) {
     return;
   }
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_.enable_lora(config.rank, config.alpha, rng);
   }
   up_.enable_lora(config.rank, config.alpha, rng);
@@ -731,7 +741,7 @@ void Mlp::enable_lora(const LoraConfig& config, Rng* rng) {
 }
 
 void Mlp::merge_lora() {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_.merge_lora();
   }
   up_.merge_lora();
@@ -739,7 +749,7 @@ void Mlp::merge_lora() {
 }
 
 void Mlp::freeze() {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_.freeze();
   }
   up_.freeze();
@@ -747,7 +757,7 @@ void Mlp::freeze() {
 }
 
 void Mlp::pack_half() {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_.pack_half();
   }
   up_.pack_half();
@@ -756,7 +766,7 @@ void Mlp::pack_half() {
 
 int64_t Mlp::pack_int8() {
   int64_t bytes = 0;
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     bytes += gate_.pack_int8();
   }
   return bytes + up_.pack_int8() + down_.pack_int8();
@@ -764,7 +774,7 @@ int64_t Mlp::pack_int8() {
 
 void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out,
                   Prepared prepared) {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (gated()) {
     gate_.collect(prefix + ".gate", out, prepared);
   }
   up_.collect(prefix + ".up", out, prepared);
@@ -1434,9 +1444,16 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
 
 Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
                  int64_t seq) const {
+  // Множитель входа (Gemma): единица для остальных, и тогда умножения нет
+  // вовсе, чтобы прежние модели считали ровно то же, что считали.
+  const float multiplier = config_.embedding_multiplier();
   if (!table_quantized()) {
-    return autograd::reshape(autograd::embedding(token_embedding_, ids),
-                             Shape({batch, seq, config_.d_model}));
+    const Var looked_up =
+        autograd::reshape(autograd::embedding(token_embedding_, ids),
+                          Shape({batch, seq, config_.d_model}));
+    return config_.scale_embeddings
+               ? autograd::mul_scalar(looked_up, multiplier)
+               : looked_up;
   }
   LLM_CHECK_MSG(!autograd::grad_enabled(),
                 "у модели нет float-таблицы эмбеддингов (режим "
@@ -1457,6 +1474,12 @@ Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
     dequantize_row_int8(token_table_.values.data() + id * d,
                         token_table_.scales.data() + id * blocks, d,
                         out.data() + static_cast<int64_t>(i) * d);
+  }
+  if (config_.scale_embeddings) {
+    float* values = out.data();
+    for (int64_t i = 0; i < out.numel(); ++i) {
+      values[i] *= multiplier;
+    }
   }
   return Var::constant(std::move(out));
 }

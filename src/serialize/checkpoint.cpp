@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 18;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 19;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -32,7 +32,9 @@ const uint32_t kVersion = 18;  // 2 — развилки, 3 — QK-норма и
                                // 15 — период полного внимания при окне,
                                // 16 — сэндвич-нормировка,
                                // 17 — мягкие пределы логитов,
-                               // 18 — стоки внимания
+                               // 18 — стоки внимания,
+                               // 19 — GeGLU, множитель эмбеддингов,
+                               // масштаб внимания, локальное основание RoPE
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -136,6 +138,9 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<float>(file, config.attn_logit_softcap);
   write_pod<float>(file, config.final_logit_softcap);
   write_pod<uint8_t>(file, config.attention_sinks ? 1 : 0);
+  write_pod<uint8_t>(file, config.scale_embeddings ? 1 : 0);
+  write_pod<float>(file, config.query_pre_attn_scalar);
+  write_pod<float>(file, config.rope_local_theta);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -161,7 +166,7 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
         static_cast<nn::NormKind>(read_choice(file, path, "нормировки", 2));
     config.position =
         static_cast<nn::PositionKind>(read_choice(file, path, "позиций", 3));
-    config.ffn = static_cast<nn::FfnKind>(read_choice(file, path, "FFN", 2));
+    config.ffn = static_cast<nn::FfnKind>(read_choice(file, path, "FFN", 3));
     config.post_norm = read_pod<uint8_t>(file, path) != 0;
   }
   if (version >= 3) {
@@ -271,6 +276,14 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // у которой они включены, несовместим по числу параметров. Поймает это
     // сравнение конфигураций, а не чтение весов.
     config.attention_sinks = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 19) {
+    // Нули и ложь — прежнее поведение. Новых параметров эти три поля не
+    // добавляют (GeGLU — тот же набор матриц, что у SwiGLU), то есть веса
+    // совместимы; несовместимы ответы, и это поймает сравнение конфигураций.
+    config.scale_embeddings = read_pod<uint8_t>(file, path) != 0;
+    config.query_pre_attn_scalar = read_pod<float>(file, path);
+    config.rope_local_theta = read_pod<float>(file, path);
   }
   config.validate();
   return config;

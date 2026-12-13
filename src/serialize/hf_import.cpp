@@ -195,7 +195,12 @@ namespace {
 // Проверка общая у чтения и записи. Разойдясь, они дали бы модель, которая
 // записывается одним набором имён, а читается другим, — и круговая проверка,
 // на которой здесь всё держится, перестала бы что-либо значить.
-enum class Layout { kLlama, kQwen2, kQwen3, kQwen35 };
+enum class Layout { kLlama, kQwen2, kQwen3, kQwen35, kGemma, kGemma2, kGemma3 };
+
+bool is_gemma(Layout layout) {
+  return layout == Layout::kGemma || layout == Layout::kGemma2 ||
+         layout == Layout::kGemma3;
+}
 
 // Развилки, которых в чужом config.json нет вовсе, выбираются одним словом
 // model_type — то есть набором, а не по отдельности. Поэтому раскладка
@@ -328,17 +333,98 @@ Layout check_rest(const nn::ModelConfig& shape, Layout layout,
   return layout;
 }
 
+// Раскладка Gemma. Три семейства различаются НАБОРОМ развилок, и перечислены
+// именно наборы — по той же причине, что у Qwen: в чужом файле признаков нет,
+// их выбирает одно слово model_type.
+//
+//   gemma   — две нормировки на слой, обычное внимание, ни окна, ни пределов;
+//   gemma2  — сэндвич (четыре нормировки), свой масштаб внимания, мягкие
+//             пределы логитов, окно через слой;
+//   gemma3  — то же плюс нормировка запросов с ключами и своё основание
+//             поворота у слоёв с окном.
+//
+// У всех трёх вентиль GELU, нулевой центр веса нормировок и множитель
+// эмбеддингов: без любого из них раскладка — не Gemma, и записывать её нечем.
+Layout check_gemma(const nn::ModelConfig& shape, const char* what) {
+  LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
+                    shape.position == nn::PositionKind::kRope &&
+                    !shape.post_norm && shape.zero_centered_norm &&
+                    shape.scale_embeddings,
+                what << ": GeGLU у Gemma идёт вместе с RMS-нормировкой, "
+                        "поворотом, нормировкой с нулевым центром веса и "
+                        "множителем эмбеддингов; без любого из них набор "
+                        "развилок не Gemma");
+  LLM_CHECK_MSG(!shape.attention_output_gate && !shape.attention_qkv_bias &&
+                    !shape.attention_sinks &&
+                    shape.full_attention_period == 0 &&
+                    shape.moe_experts == 0 && shape.rope_rotary_dim == 0,
+                what << ": вентиль на выходе внимания, свободные члены у "
+                        "проекций, стоки, линейные слои, разреженный FFN и "
+                        "частичный поворот в описании Gemma не выражаются");
+  LLM_CHECK_MSG(shape.full_attention_layers == 0,
+                what << ": у Gemma окно задаётся периодом, а не числом первых "
+                        "слоёв полного внимания");
+  LLM_CHECK_MSG(shape.sliding_window == 0 || shape.sliding_window_period != 0,
+                what << ": у Gemma скользящие слои чередуются с полными, а "
+                        "схемы «первые N полных» в их описании нет");
+
+  if (!shape.sandwich_norm) {
+    // Первая Gemma.
+    LLM_CHECK_MSG(!shape.qk_norm && shape.attn_logit_softcap == 0.0f &&
+                      shape.final_logit_softcap == 0.0f &&
+                      shape.sliding_window == 0 &&
+                      shape.query_pre_attn_scalar == 0.0f &&
+                      shape.rope_local_theta == 0.0f,
+                  what << ": без сэндвич-нормировки это первая Gemma, а у неё "
+                          "нет ни нормировки запросов с ключами, ни пределов "
+                          "логитов, ни окна, ни своего масштаба внимания, ни "
+                          "локального основания поворота");
+    return Layout::kGemma;
+  }
+  // Растяжение у Gemma 3 относится к слоям без окна, а у слоёв с окном его
+  // нет. Наше «без локального основания» означало бы растяжение на ВСЕХ слоях,
+  // то есть другую модель, поэтому при растяжении и окне основание задаётся
+  // явно (пусть даже равным общему).
+  LLM_CHECK_MSG(shape.rope_scaling == ops::RopeScaling::kNone ||
+                    shape.sliding_window == 0 || shape.rope_local_theta > 0.0f,
+                what << ": при растяжении позиций и скользящем окне "
+                        "растяжение у Gemma 3 касается только слоёв без "
+                        "окна, и локальное основание обязано быть задано");
+  if (!shape.qk_norm) {
+    LLM_CHECK_MSG(shape.rope_local_theta == 0.0f,
+                  what << ": локальное основание поворота — особенность Gemma "
+                          "3, а без нормировки запросов с ключами это Gemma 2");
+    return Layout::kGemma2;
+  }
+  return Layout::kGemma3;
+}
+
 Layout check_layout(const nn::ModelConfig& shape, const char* what) {
+  // GeGLU — признак Gemma; все остальные раскладки читают только SwiGLU.
+  if (shape.ffn == nn::FfnKind::kGeGlu) {
+    return check_gemma(shape, what);
+  }
   LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
                     shape.position == nn::PositionKind::kRope &&
                     shape.ffn == nn::FfnKind::kSwiGlu && !shape.post_norm,
                 what << ": чужая раскладка описывает только RMS-нормировку, "
                         "поворот позиций, SwiGLU и нормировку ПЕРЕД подслоем");
-  // Сэндвич — расположение Gemma 2 и Gemma 3, а их семейств мы не читаем
-  // вовсе. Дело не только в имени: у Gemma на слой четыре нормировки, и имя
-  // post_attention_layernorm означает у неё ДРУГОЕ место, чем у Llama (там это
-  // нормировка перед FFN). Записать сэндвич в описание llama или qwen значило
-  // бы разложить четыре нормировки по именам, рассчитанным на две.
+  // Множитель эмбеддингов, масштаб внимания и локальное основание поворота —
+  // особенности Gemma. Их семейства читаются отдельной раскладкой (check_gemma
+  // выше), а в описании llama и qwen для них нет полей: молча отбросить их
+  // значило бы записать другую модель.
+  LLM_CHECK_MSG(!shape.scale_embeddings &&
+                    shape.query_pre_attn_scalar == 0.0f &&
+                    shape.rope_local_theta == 0.0f,
+                what << ": множитель эмбеддингов, свой масштаб внимания и "
+                        "локальное основание поворота — особенности Gemma, и "
+                        "в описании llama и qwen их нет: молча отбросить их "
+                        "значило бы описать другую модель");
+  // Сэндвич — расположение Gemma 2 и 3. Дело не только в имени: у Gemma на
+  // слой четыре нормировки, и post_attention_layernorm означает у неё ДРУГОЕ
+  // место, чем у Llama (там это нормировка перед FFN). Записать сэндвич в
+  // описание llama или qwen значило бы разложить четыре нормировки по именам,
+  // рассчитанным на две.
   LLM_CHECK_MSG(!shape.sandwich_norm,
                 what << ": сэндвич-нормировка — расположение Gemma, и в "
                         "описании llama и qwen она не выражается: там на слой "
@@ -694,8 +780,21 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       }
     }
 
-    plain(source + "post_attention_layernorm.weight",
-          target + "mlp_norm.weight");
+    if (shape.sandwich_norm) {
+      // У сэндвича (Gemma 2 и 3) имя post_attention_layernorm означает
+      // нормировку ПОСЛЕ внимания, а нормировка перед FFN зовётся
+      // pre_feedforward_layernorm — не то, что у Llama, где то же имя стоит
+      // перед FFN. Подробности — в ModelConfig::sandwich_norm.
+      plain(source + "post_attention_layernorm.weight",
+            target + "attention_post_norm.weight");
+      plain(source + "pre_feedforward_layernorm.weight",
+            target + "mlp_norm.weight");
+      plain(source + "post_feedforward_layernorm.weight",
+            target + "mlp_post_norm.weight");
+    } else {
+      plain(source + "post_attention_layernorm.weight",
+            target + "mlp_norm.weight");
+    }
 
     // FFN не зависит от вида смешивания позиций, но зависит от того,
     // разреженный он у этого слоя или плотный. В разнородном стеке бывают оба,
@@ -868,8 +967,17 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
       }
     }
 
-    plain(source + "mlp_norm.weight",
-          destination + "post_attention_layernorm.weight");
+    if (shape.sandwich_norm) {
+      plain(source + "attention_post_norm.weight",
+            destination + "post_attention_layernorm.weight");
+      plain(source + "mlp_norm.weight",
+            destination + "pre_feedforward_layernorm.weight");
+      plain(source + "mlp_post_norm.weight",
+            destination + "post_feedforward_layernorm.weight");
+    } else {
+      plain(source + "mlp_norm.weight",
+            destination + "post_attention_layernorm.weight");
+    }
 
     const std::string mlp_to = destination + "mlp.";
     if (shape.layer_is_sparse(layer)) {
@@ -937,6 +1045,145 @@ std::string exact_float(float value) {
   return out.str();
 }
 
+// Растяжение позиций вложенным объектом rope_parameters — то же, что пишет
+// ветка Qwen и Llama; вынесено, чтобы Gemma не копировала этот кусок.
+void write_rope_parameters(std::ostringstream& out,
+                           const nn::ModelConfig& config) {
+  if (config.rope_scaling == ops::RopeScaling::kNone) {
+    return;
+  }
+  out << "  \"rope_parameters\": {\"rope_type\": \"";
+  if (config.rope_scaling == ops::RopeScaling::kLinear) {
+    out << "linear";
+  } else if (config.rope_scaling == ops::RopeScaling::kYarn) {
+    out << "yarn";
+  } else {
+    out << "llama3";
+  }
+  out << "\", \"factor\": " << exact_float(config.rope_scaling_factor);
+  if (config.rope_original_max_position != 0) {
+    out << ", \"original_max_position_embeddings\": "
+        << config.rope_original_max_position;
+  }
+  if (config.rope_beta_fast != 0.0f) {
+    out << ", \"beta_fast\": " << exact_float(config.rope_beta_fast);
+  }
+  if (config.rope_beta_slow != 0.0f) {
+    out << ", \"beta_slow\": " << exact_float(config.rope_beta_slow);
+  }
+  if (config.rope_attention_factor != 0.0f) {
+    out << ", \"attention_factor\": "
+        << exact_float(config.rope_attention_factor);
+  }
+  if (config.rope_low_freq_factor != 0.0f) {
+    out << ", \"low_freq_factor\": "
+        << exact_float(config.rope_low_freq_factor);
+  }
+  if (config.rope_high_freq_factor != 0.0f) {
+    out << ", \"high_freq_factor\": "
+        << exact_float(config.rope_high_freq_factor);
+  }
+  out << "},\n";
+}
+
+// Описание Gemma. Отдельной функцией, а не ветками общей: набор полей у неё
+// другой почти целиком (нет mlp_bias, зато есть пределы, масштаб внимания и
+// схема слоёв), и перемешивать это с Qwen значило бы на каждом поле гадать,
+// чьё оно.
+//
+// Поля, у которых «нет в файле» и «null» читаются по-разному, пишутся
+// ЯВНО: пределы логитов у Gemma 2 без поля означают 50 и 30
+// (configuration_gemma2.py), и модель без пределов, записанная пропуском,
+// вернулась бы с ними.
+std::string gemma_config_json(const nn::ModelConfig& config, Layout layout) {
+  const bool second = layout != Layout::kGemma;
+  const bool third = layout == Layout::kGemma3;
+  const char* architecture =
+      layout == Layout::kGemma
+          ? "GemmaForCausalLM"
+          : (third ? "Gemma3ForCausalLM" : "Gemma2ForCausalLM");
+  const char* type_name =
+      layout == Layout::kGemma ? "gemma" : (third ? "gemma3_text" : "gemma2");
+  const bool windowed = config.sliding_window != 0;
+
+  std::ostringstream out;
+  out << "{\n";
+  out << "  \"architectures\": [\"" << architecture << "\"],\n";
+  if (second) {
+    out << "  \"attn_logit_softcapping\": ";
+    if (config.attn_logit_softcap > 0.0f) {
+      out << exact_float(config.attn_logit_softcap);
+    } else {
+      out << "null";
+    }
+    out << ",\n";
+  }
+  out << "  \"attention_bias\": false,\n";
+  if (second) {
+    out << "  \"final_logit_softcapping\": ";
+    if (config.final_logit_softcap > 0.0f) {
+      out << exact_float(config.final_logit_softcap);
+    } else {
+      out << "null";
+    }
+    out << ",\n";
+  }
+  // Размерность головы пишется всегда: у Gemma это поле класса со значением
+  // по умолчанию 256, и вывод делением у них не принят.
+  out << "  \"head_dim\": " << config.head_dim() << ",\n";
+  out << "  \"" << (second ? "hidden_activation" : "hidden_act")
+      << "\": \"gelu_pytorch_tanh\",\n";
+  out << "  \"hidden_size\": " << config.d_model << ",\n";
+  out << "  \"intermediate_size\": " << config.ffn_hidden << ",\n";
+  if (second) {
+    out << "  \"layer_types\": [";
+    for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+      out << (layer == 0 ? "" : ", ") << "\""
+          << (config.layer_window(layer) != 0 ? "sliding_attention"
+                                              : "full_attention")
+          << "\"";
+    }
+    out << "],\n";
+  }
+  out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
+  out << "  \"model_type\": \"" << type_name << "\",\n";
+  out << "  \"num_attention_heads\": " << config.n_heads << ",\n";
+  out << "  \"num_hidden_layers\": " << config.n_layers << ",\n";
+  out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";
+  if (second) {
+    // Ноль у нас — «по размерности головы»; у них поле всегда число.
+    const float scalar = config.query_pre_attn_scalar > 0.0f
+                             ? config.query_pre_attn_scalar
+                             : static_cast<float>(config.head_dim());
+    out << "  \"query_pre_attn_scalar\": " << exact_float(scalar) << ",\n";
+  }
+  out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
+  if (third && windowed) {
+    // Локальное основание пишется всегда, когда есть окно: без поля чтение
+    // взяло бы десять тысяч, и модель с другим общим основанием вернулась бы
+    // с чужим. Нулю у нас соответствует «то же, что общее».
+    const float local = config.rope_local_theta > 0.0f ? config.rope_local_theta
+                                                       : config.rope_theta;
+    out << "  \"rope_local_base_freq\": " << exact_float(local) << ",\n";
+  }
+  write_rope_parameters(out, config);
+  out << "  \"rope_theta\": " << exact_float(config.rope_theta) << ",\n";
+  if (second) {
+    out << "  \"sliding_window\": ";
+    if (windowed) {
+      out << config.sliding_window;
+    } else {
+      out << "null";
+    }
+    out << ",\n";
+  }
+  out << "  \"tie_word_embeddings\": "
+      << (config.tie_embeddings ? "true" : "false") << ",\n";
+  out << "  \"vocab_size\": " << config.vocab_size << "\n";
+  out << "}\n";
+  return out.str();
+}
+
 }  // namespace
 
 std::string hf_config_json(const nn::ModelConfig& config) {
@@ -944,6 +1191,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
+  if (is_gemma(layout)) {
+    return gemma_config_json(config, layout);
+  }
   // Qwen3 и Qwen3.5 отличаются набором развилок, но почти всем остальным
   // похожи: имена весов те же, head_dim объявляется полем, mlp_bias их классы
   // не объявляют. Поэтому где можно — одно условие на оба семейства.

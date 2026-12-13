@@ -3473,3 +3473,454 @@ LLM_TEST(Hf, StreamedRowsRefuseAFileWithADifferentNumberOfRows) {
   LLM_CHECK_MSG(refused, "файл с другим числом строк не отвергнут по форме");
   std::remove(path.c_str());
 }
+
+// --- Gemma ---------------------------------------------------------------
+
+namespace {
+
+// Первая Gemma: две нормировки, GeGLU, MQA и размерность головы 8 при
+// делении 6 — чтобы забытый head_dim выдал себя формой весов.
+llm::nn::ModelConfig small_gemma() {
+  llm::nn::ModelConfig config;
+  config.vocab_size = 37;
+  config.d_model = 24;
+  config.n_layers = 2;
+  config.n_heads = 4;
+  config.n_kv_heads = 1;
+  config.attention_head_dim = 8;
+  config.max_seq_len = 8;
+  config.ffn_hidden = 40;
+  config.ffn = llm::nn::FfnKind::kGeGlu;
+  config.zero_centered_norm = true;
+  config.scale_embeddings = true;
+  config.norm_eps = 1e-6f;
+  config.validate();
+  return config;
+}
+
+// Gemma 2: сэндвич, масштаб внимания не по головам, оба предела, окно через
+// слой.
+llm::nn::ModelConfig small_gemma2() {
+  llm::nn::ModelConfig config = small_gemma();
+  config.n_layers = 4;
+  config.sandwich_norm = true;
+  config.query_pre_attn_scalar = 7.0f;
+  config.attn_logit_softcap = 40.0f;
+  config.final_logit_softcap = 25.0f;
+  config.sliding_window = 3;
+  config.sliding_window_period = 2;
+  config.validate();
+  return config;
+}
+
+// Gemma 2 без пределов и без окна: «ничего не включено» обязано записываться
+// явно, иначе чтение подставит значения по умолчанию их класса (50 и 30).
+llm::nn::ModelConfig small_gemma2_plain() {
+  llm::nn::ModelConfig config = small_gemma();
+  config.sandwich_norm = true;
+  config.validate();
+  return config;
+}
+
+// Gemma 3: нормировка запросов с ключами, окно «две из трёх», своё основание у
+// слоёв с окном и растяжение у глобальных.
+llm::nn::ModelConfig small_gemma3() {
+  llm::nn::ModelConfig config = small_gemma2();
+  config.attn_logit_softcap = 0.0f;
+  config.final_logit_softcap = 0.0f;
+  config.qk_norm = true;
+  config.sliding_window_period = 3;
+  config.rope_theta = 5000.0f;
+  config.rope_local_theta = 100.0f;
+  config.rope_scaling = llm::ops::RopeScaling::kLinear;
+  config.rope_scaling_factor = 4.0f;
+  config.validate();
+  return config;
+}
+
+// Gemma 3, у которой локальное основание ВЫЧИСЛЕНО равным общему, но растяжение
+// есть: нулём такое основание записывать нельзя, потому что ноль у нас означает
+// «растяжение и у локальных слоёв тоже».
+llm::nn::ModelConfig small_gemma3_same_theta() {
+  llm::nn::ModelConfig config = small_gemma3();
+  config.rope_local_theta = config.rope_theta;
+  config.validate();
+  return config;
+}
+
+std::vector<llm::nn::ModelConfig> gemma_configs() {
+  return {small_gemma(), small_gemma2(), small_gemma2_plain(), small_gemma3(),
+          small_gemma3_same_theta()};
+}
+
+}  // namespace
+
+LLM_TEST(Hf, GeneratedGemmaConfigsAreReadBackWhole) {
+  // Каждое описание читается в ТУ ЖЕ конфигурацию целиком, а не по выбранным
+  // полям. Конфигурация без пределов и окна важна отдельно: у Gemma 2 поле,
+  // пропущенное в файле, означает 50 и 30, а не «нет».
+  const char* const architectures[] = {"GemmaForCausalLM", "Gemma2ForCausalLM",
+                                       "Gemma2ForCausalLM", "Gemma3ForCausalLM",
+                                       "Gemma3ForCausalLM"};
+  const std::vector<llm::nn::ModelConfig> configs = gemma_configs();
+  for (std::size_t c = 0; c < configs.size(); ++c) {
+    const HfConfig parsed = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(configs[c]), "своё",
+        configs[c].max_seq_len);
+    LLM_CHECK_MSG(parsed.model == configs[c],
+                  "конфигурация " << c << " прочиталась другой: "
+                                  << parsed.model.to_string() << " против "
+                                  << configs[c].to_string());
+    LLM_CHECK(parsed.tie_embeddings);
+    LLM_CHECK_EQ(parsed.architecture, std::string(architectures[c]));
+  }
+}
+
+LLM_TEST(Hf, GemmaWeightsSurviveRoundTripThroughForeignLayout) {
+  // Сквозная проверка: запись в чужой раскладке, чтение обратно, логиты
+  // побитово те же. Круговая проверка не ловит перепутанные пары имён
+  // (post_attention_layernorm у сэндвича и у Llama — разные места): их
+  // проверяет тест имён ниже.
+  const std::vector<llm::nn::ModelConfig> configs = gemma_configs();
+  for (std::size_t c = 0; c < configs.size(); ++c) {
+    const llm::nn::ModelConfig& config = configs[c];
+    llm::nn::Model source(config, 4242);
+    scatter_parameters(&source, 777 + static_cast<std::uint32_t>(c));
+    const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+    const llm::Tensor before = source.forward(ids, 2, 3).value().contiguous();
+
+    const std::string path = "/tmp/llm_hf_gemma_roundtrip.safetensors";
+    llm::serialize::write_safetensors(
+        path, llm::serialize::export_hf_weights(&source));
+    const HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+    llm::nn::Model restored(read.model, 1);
+    const SafeTensors file = SafeTensors::load(path);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(file, read, &restored);
+    LLM_CHECK(report.unused.empty());
+    LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+
+    const llm::Tensor after = restored.forward(ids, 2, 3).value().contiguous();
+    float spread = 0.0f;
+    for (int64_t i = 1; i < before.numel(); ++i) {
+      spread = std::max(spread, std::fabs(before.data()[i] - before.data()[0]));
+    }
+    LLM_CHECK_MSG(spread > 1e-3f, "конфигурация " << c
+                                                  << ": логиты почти "
+                                                     "одинаковы");
+    for (int64_t i = 0; i < before.numel(); ++i) {
+      LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                    "конфигурация " << c << ", логит " << i << " разошёлся");
+    }
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Hf, GemmaTensorNamesAreTheirsAndSandwichNormsLandInTheRightPlaces) {
+  // Имена тензоров и соответствие нормировок выписаны из modeling_gemma.py,
+  // modeling_gemma2.py и modeling_gemma3.py: в слое Gemma 2 и 3 четыре
+  // нормировки, причём post_attention_layernorm стоит ПОСЛЕ внимания (а у
+  // Llama то же имя — перед FFN), и перед FFN у них pre_feedforward_layernorm.
+  // Сравнивается с весами нашей модели напрямую, а не через обратное чтение:
+  // там перепутанная пара имён сократилась бы.
+  llm::nn::Model sandwich(small_gemma2(), 11);
+  scatter_parameters(&sandwich, 31);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&sandwich);
+  const auto find = [&](const std::string& name) -> const llm::Tensor& {
+    for (std::size_t i = 0; i < exported.size(); ++i) {
+      if (exported[i].name == name) {
+        return exported[i].value;
+      }
+    }
+    LLM_CHECK_MSG(false, "нет тензора " << name);
+    return exported[0].value;
+  };
+  std::vector<llm::nn::NamedParameter> ours = sandwich.parameters();
+  const auto mine = [&](const std::string& name) -> const llm::Tensor& {
+    for (std::size_t i = 0; i < ours.size(); ++i) {
+      if (ours[i].name == name) {
+        return ours[i].value->value();
+      }
+    }
+    LLM_CHECK_MSG(false, "нет параметра " << name);
+    return ours[0].value->value();
+  };
+  const std::string pairs[][2] = {
+      {"block.1.attention_norm.weight",
+       "model.layers.1.input_layernorm.weight"},
+      {"block.1.attention_post_norm.weight",
+       "model.layers.1.post_attention_layernorm.weight"},
+      {"block.1.mlp_norm.weight",
+       "model.layers.1.pre_feedforward_layernorm.weight"},
+      {"block.1.mlp_post_norm.weight",
+       "model.layers.1.post_feedforward_layernorm.weight"},
+      {"final_norm.weight", "model.norm.weight"},
+  };
+  for (std::size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+    const llm::Tensor& a = mine(pairs[i][0]);
+    const llm::Tensor& b = find(pairs[i][1]);
+    LLM_CHECK_EQ(a.numel(), b.numel());
+    for (int64_t k = 0; k < a.numel(); ++k) {
+      LLM_CHECK_MSG(a.data()[k] == b.data()[k],
+                    pairs[i][0] << " -> " << pairs[i][1] << ", элемент " << k);
+    }
+  }
+  // Сторож: четыре нормировки слоя различаются между собой (иначе пары
+  // выше сходились бы при любой перестановке).
+  LLM_CHECK(mine("block.1.attention_post_norm.weight").data()[0] !=
+            mine("block.1.mlp_norm.weight").data()[0]);
+  // Связанные эмбеддинги: головы нет.
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    LLM_CHECK(exported[i].name != "lm_head.weight");
+  }
+
+  // Первая Gemma: две нормировки на слой, и post_attention_layernorm — это
+  // нормировка ПЕРЕД FFN, как у Llama.
+  llm::nn::Model first(small_gemma(), 12);
+  scatter_parameters(&first, 32);
+  const std::vector<NamedTensor> first_exported =
+      llm::serialize::export_hf_weights(&first);
+  bool found_post_attention = false;
+  for (std::size_t i = 0; i < first_exported.size(); ++i) {
+    LLM_CHECK(first_exported[i].name.find("pre_feedforward") ==
+              std::string::npos);
+    LLM_CHECK(first_exported[i].name.find("post_feedforward") ==
+              std::string::npos);
+    if (first_exported[i].name ==
+        "model.layers.0.post_attention_layernorm.weight") {
+      found_post_attention = true;
+      std::vector<llm::nn::NamedParameter> first_ours = first.parameters();
+      for (std::size_t k = 0; k < first_ours.size(); ++k) {
+        if (first_ours[k].name == "block.0.mlp_norm.weight") {
+          LLM_CHECK(first_ours[k].value->value().data()[0] ==
+                    first_exported[i].value.data()[0]);
+        }
+      }
+    }
+  }
+  LLM_CHECK(found_post_attention);
+}
+
+LLM_TEST(Hf, GemmaQkNormWeightsArePermutedLikeTheirProjectionRows) {
+  // У Gemma 3 вес нормировки запросов — вектор по каналам головы, и строки
+  // проекции мы переставляем (половинки -> пары), значит и вектор тоже: тот же
+  // довод, что для Qwen3. Круговая проверка пропуск перестановки сокращает, и
+  // поэтому ожидаемое выписано вручную: наш канал 2i — их i, наш 2i+1 — их
+  // i + half.
+  const llm::nn::ModelConfig config = small_gemma3();
+  llm::nn::Model model(config, 21);
+  scatter_parameters(&model, 41);
+  std::vector<llm::nn::NamedParameter> ours = model.parameters();
+  const llm::Tensor* query_norm = nullptr;
+  for (std::size_t i = 0; i < ours.size(); ++i) {
+    if (ours[i].name == "block.0.attention.query_norm") {
+      query_norm = &ours[i].value->value();
+    }
+  }
+  LLM_CHECK(query_norm != nullptr);
+  const std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&model);
+  const llm::Tensor* theirs = nullptr;
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    if (exported[i].name == "model.layers.0.self_attn.q_norm.weight") {
+      theirs = &exported[i].value;
+    }
+  }
+  LLM_CHECK(theirs != nullptr);
+  const int64_t head_dim = config.head_dim();
+  LLM_CHECK_EQ(head_dim, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(theirs->numel(), head_dim);
+  for (int64_t i = 0; i < head_dim / 2; ++i) {
+    LLM_CHECK_MSG(
+        query_norm->data()[2 * i] == theirs->data()[i] &&
+            query_norm->data()[2 * i + 1] == theirs->data()[i + head_dim / 2],
+        "пара " << i);
+  }
+  LLM_CHECK(query_norm->data()[0] != query_norm->data()[1]);
+}
+
+LLM_TEST(Hf, GemmaConfigDefaultsFollowTheirClasses) {
+  // Файлы Gemma часто опускают поля, и их смысл тогда определяется значением по
+  // умолчанию КЛАССА (configuration_gemma2.py:86-93, configuration_gemma3.py).
+  // Здесь JSON собран вручную по этим классам, а не взят из настоящего
+  // выпуска (config.json чужих моделей не читались).
+  const std::string head =
+      "{\"vocab_size\": 40, \"hidden_size\": 32, \"num_hidden_layers\": 6, "
+      "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
+      "\"intermediate_size\": 48, \"rms_norm_eps\": 1e-6, "
+      "\"max_position_embeddings\": 64, \"head_dim\": 8, ";
+  const auto parse = [&](const std::string& body) {
+    return llm::serialize::parse_hf_config(head + body + "}", "ручной", 16);
+  };
+
+  // Gemma 2 без полей: связанные эмбеддинги, пределы 50 и 30, окно 4096 при
+  // чередовании через слой, масштаб внимания 256.
+  const HfConfig g2 = parse("\"model_type\": \"gemma2\"");
+  LLM_CHECK(g2.tie_embeddings);
+  LLM_CHECK_EQ(g2.model.attn_logit_softcap, 50.0f);
+  LLM_CHECK_EQ(g2.model.final_logit_softcap, 30.0f);
+  LLM_CHECK_EQ(g2.model.sliding_window, static_cast<int64_t>(4096));
+  LLM_CHECK_EQ(g2.model.sliding_window_period, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(g2.model.query_pre_attn_scalar, 256.0f);
+  LLM_CHECK(g2.model.sandwich_norm && g2.model.scale_embeddings &&
+            g2.model.zero_centered_norm && !g2.model.qk_norm);
+  LLM_CHECK(g2.model.ffn == llm::nn::FfnKind::kGeGlu);
+  LLM_CHECK_EQ(g2.model.rope_theta, 10000.0f);
+
+  // null — «выключено», а не «по умолчанию».
+  const HfConfig g2_off = parse(
+      "\"model_type\": \"gemma2\", \"attn_logit_softcapping\": null, "
+      "\"final_logit_softcapping\": null, \"sliding_window\": null, "
+      "\"layer_types\": [\"full_attention\", \"full_attention\", "
+      "\"full_attention\", \"full_attention\", \"full_attention\", "
+      "\"full_attention\"], \"query_pre_attn_scalar\": 8");
+  LLM_CHECK_EQ(g2_off.model.attn_logit_softcap, 0.0f);
+  LLM_CHECK_EQ(g2_off.model.final_logit_softcap, 0.0f);
+  LLM_CHECK_EQ(g2_off.model.sliding_window, static_cast<int64_t>(0));
+  // Масштаб, равный размерности головы, записывается нулём.
+  LLM_CHECK_EQ(g2_off.model.query_pre_attn_scalar, 0.0f);
+
+  // Gemma 3 без полей: основание 1e6 у глобальных слоёв и 1e4 у локальных,
+  // «пять скользящих и один полный», пределов нет, нормировка запросов есть.
+  const HfConfig g3 = parse("\"model_type\": \"gemma3_text\"");
+  LLM_CHECK_EQ(g3.model.rope_theta, 1000000.0f);
+  LLM_CHECK_EQ(g3.model.rope_local_theta, 10000.0f);
+  LLM_CHECK_EQ(g3.model.sliding_window_period, static_cast<int64_t>(6));
+  LLM_CHECK_EQ(g3.model.attn_logit_softcap, 0.0f);
+  LLM_CHECK_EQ(g3.model.final_logit_softcap, 0.0f);
+  LLM_CHECK(g3.model.qk_norm && g3.model.sandwich_norm);
+
+  // Старое поле sliding_window_pattern и устаревшее имя активации.
+  const HfConfig g3_old = parse(
+      "\"model_type\": \"gemma3_text\", \"sliding_window_pattern\": 3, "
+      "\"hidden_activation\": \"gelu\", \"rope_local_base_freq\": 500.0, "
+      "\"rope_theta\": 20000.0");
+  LLM_CHECK_EQ(g3_old.model.sliding_window_period, static_cast<int64_t>(3));
+  LLM_CHECK_EQ(g3_old.model.rope_local_theta, 500.0f);
+  LLM_CHECK_EQ(g3_old.model.rope_theta, 20000.0f);
+
+  // Вложенное описание поворота по типу слоя: растяжение у глобальных, своё
+  // основание у локальных.
+  const HfConfig nested = parse(
+      "\"model_type\": \"gemma3_text\", \"rope_parameters\": "
+      "{\"full_attention\": {\"rope_type\": \"linear\", \"factor\": 8.0, "
+      "\"rope_theta\": 1000000.0}, \"sliding_attention\": {\"rope_type\": "
+      "\"default\", \"rope_theta\": 7000.0}}");
+  LLM_CHECK(nested.model.rope_scaling == llm::ops::RopeScaling::kLinear);
+  LLM_CHECK_EQ(nested.model.rope_scaling_factor, 8.0f);
+  LLM_CHECK_EQ(nested.model.rope_theta, 1000000.0f);
+  LLM_CHECK_EQ(nested.model.rope_local_theta, 7000.0f);
+
+  // Без head_dim у Gemma берётся 256 — поле класса, а не деление.
+  const HfConfig no_head = llm::serialize::parse_hf_config(
+      "{\"vocab_size\": 40, \"hidden_size\": 32, \"num_hidden_layers\": 2, "
+      "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
+      "\"intermediate_size\": 48, \"rms_norm_eps\": 1e-6, "
+      "\"model_type\": \"gemma\"}",
+      "ручной", 16);
+  LLM_CHECK_EQ(no_head.model.head_dim(), static_cast<int64_t>(256));
+
+  // Первая Gemma: ни окна, ни пределов, ни масштаба внимания.
+  const HfConfig g1 = parse("\"model_type\": \"gemma\"");
+  LLM_CHECK(!g1.model.sandwich_norm && !g1.model.qk_norm);
+  LLM_CHECK_EQ(g1.model.sliding_window, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(g1.model.attn_logit_softcap, 0.0f);
+  LLM_CHECK_EQ(g1.model.query_pre_attn_scalar, 0.0f);
+  LLM_CHECK(g1.tie_embeddings);
+  // Явное «нет» у связанных эмбеддингов побеждает умолчание.
+  LLM_CHECK(!parse("\"model_type\": \"gemma\", \"tie_word_embeddings\": false")
+                 .tie_embeddings);
+}
+
+LLM_TEST(Hf, GemmaConfigRefusesWhatItCannotExpress) {
+  const std::string head =
+      "{\"vocab_size\": 40, \"hidden_size\": 32, \"num_hidden_layers\": 6, "
+      "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
+      "\"intermediate_size\": 48, \"rms_norm_eps\": 1e-6, "
+      "\"max_position_embeddings\": 64, \"head_dim\": 8, ";
+  const auto refused = [&](const std::string& body,
+                           const std::string& fragment) {
+    try {
+      llm::serialize::parse_hf_config(head + body + "}", "ручной", 16);
+    } catch (const std::exception& error) {
+      return std::string(error.what()).find(fragment) != std::string::npos;
+    }
+    return false;
+  };
+  // Многомодальная Gemma 3: зрительной башни у нас нет.
+  LLM_CHECK(refused("\"model_type\": \"gemma3\"", "многомодальной"));
+  // Режим энкодера.
+  LLM_CHECK(refused(
+      "\"model_type\": \"gemma2\", \"use_bidirectional_attention\": true",
+      "каузальная"));
+  // Точный GELU через erf не реализован.
+  LLM_CHECK(
+      refused("\"model_type\": \"gemma2\", \"hidden_activation\": "
+              "\"gelu_new\"",
+              "GELU через тангенс"));
+  // Схема слоёв, не сводящаяся к периоду.
+  LLM_CHECK(refused(
+      "\"model_type\": \"gemma2\", \"layer_types\": [\"sliding_attention\", "
+      "\"full_attention\", \"full_attention\", \"sliding_attention\", "
+      "\"sliding_attention\", \"full_attention\"]",
+      "периодом"));
+  // Окно у моделей без скользящих слоёв в списке — противоречие.
+  LLM_CHECK(refused(
+      "\"model_type\": \"gemma2\", \"sliding_window\": null, \"layer_types\": "
+      "[\"sliding_attention\", \"full_attention\", \"sliding_attention\", "
+      "\"full_attention\", \"sliding_attention\", \"full_attention\"]",
+      "окно не задано"));
+  // Свободные члены у проекций: у Gemma это общий флаг на четыре.
+  LLM_CHECK(refused("\"model_type\": \"gemma\", \"attention_bias\": true",
+                    "attention_bias"));
+  // Поля Gemma 2 у первой Gemma — чужие.
+  LLM_CHECK(refused("\"model_type\": \"gemma\", \"sliding_window\": 8",
+                    "смысл которого нам неизвестен"));
+}
+
+LLM_TEST(Hf, ForeignLayoutRefusesGemmaCombinationsItCannotWrite) {
+  // GeGLU без остальных признаков Gemma, и признаки Gemma без GeGLU, в чужом
+  // описании не выражаются, и записывать их молча нельзя.
+  llm::nn::ModelConfig no_scale = small_gemma();
+  no_scale.scale_embeddings = false;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(no_scale));
+
+  llm::nn::ModelConfig no_centre = small_gemma();
+  no_centre.zero_centered_norm = false;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(no_centre));
+
+  // Окно по схеме «первые N полных» у Gemma не выражается.
+  llm::nn::ModelConfig first_n = small_gemma2();
+  first_n.sliding_window_period = 0;
+  first_n.full_attention_layers = 1;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(first_n));
+
+  // Первая Gemma не знает пределов.
+  llm::nn::ModelConfig capped_first = small_gemma();
+  capped_first.final_logit_softcap = 30.0f;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(capped_first));
+
+  // Локальное основание без нормировки запросов с ключами — не Gemma 3.
+  llm::nn::ModelConfig local_in_second = small_gemma2();
+  local_in_second.rope_local_theta = 100.0f;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(local_in_second));
+
+  // Растяжение при окне без явного локального основания записало бы другую
+  // модель: у Gemma 3 растяжение касается только слоёв без окна.
+  llm::nn::ModelConfig stretched = small_gemma3();
+  stretched.rope_local_theta = 0.0f;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(stretched));
+
+  // Llama и Qwen не знают GeGLU — но GeGLU и не их раскладка: сочетание
+  // с вентилем на выходе внимания у Gemma не бывает.
+  llm::nn::ModelConfig gated_gemma = small_gemma();
+  gated_gemma.attention_output_gate = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(gated_gemma));
+
+  // Сторож непустоты: сами четыре конфигурации записываются.
+  for (const llm::nn::ModelConfig& config : gemma_configs()) {
+    LLM_CHECK(!llm::serialize::hf_config_json(config).empty());
+  }
+}

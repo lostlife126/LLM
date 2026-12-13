@@ -4,11 +4,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "autograd/nn.h"
 #include "autograd/ops.h"
+#include "core/int8.h"
 #include "core/random.h"
 #include "gradcheck.h"
 #include "nn/model.h"
@@ -197,6 +200,28 @@ std::vector<ModelConfig> all_variants() {
   window_period.sliding_window = 3;
   window_period.sliding_window_period = 2;
   variants.push_back(window_period);
+
+  // Механизмы Gemma 1-3, каждый отдельно от остальных.
+  ModelConfig geglu = base_config();
+  geglu.ffn = FfnKind::kGeGlu;
+  variants.push_back(geglu);
+
+  ModelConfig embed_scale = base_config();
+  embed_scale.scale_embeddings = true;
+  variants.push_back(embed_scale);
+
+  // Знаменатель масштаба внимания не равен ни размерности головы (4), ни
+  // степени двойки: иначе ошибка масштаба на степень двойки пряталась бы в
+  // точной арифметике.
+  ModelConfig score_scalar = base_config();
+  score_scalar.query_pre_attn_scalar = 7.0f;
+  variants.push_back(score_scalar);
+
+  ModelConfig local_rope = base_config();
+  local_rope.sliding_window = 3;
+  local_rope.sliding_window_period = 2;
+  local_rope.rope_local_theta = 100.0f;
+  variants.push_back(local_rope);
 
   ModelConfig rope_llama3 = base_config();
   rope_llama3.rope_scaling = llm::ops::RopeScaling::kLlama3;
@@ -2686,4 +2711,428 @@ LLM_TEST(Variants, SandwichNormIsPartOfConfigIdentityAndRefusals) {
   LLM_EXPECT_THROWS(llm::serialize::hf_config_json(sandwich));
   // Сторож непустоты: без сэндвича та же конфигурация записывается.
   llm::serialize::hf_config_json(plain);
+}
+
+namespace {
+
+// Тензор, умноженный на число: нужен, чтобы веса были заметной величины. При
+// начальном разбросе 0.02 выходы подслоёв так малы, что сравнение с эталоном
+// проходило бы и у неверной формулы.
+llm::Tensor scaled_random(const llm::Shape& shape, std::uint32_t seed,
+                          float factor) {
+  llm::Tensor tensor = random_tensor(shape, seed);
+  for (int64_t i = 0; i < tensor.numel(); ++i) {
+    tensor.data()[i] *= factor;
+  }
+  return tensor;
+}
+
+void assign_all(std::vector<llm::nn::NamedParameter>* parameters,
+                const std::string& name, const llm::Tensor& value) {
+  llm::Tensor* target = find_weight(parameters, name);
+  LLM_CHECK_EQ(target->numel(), value.numel());
+  for (int64_t i = 0; i < value.numel(); ++i) {
+    target->data()[i] = value.data()[i];
+  }
+}
+
+}  // namespace
+
+LLM_TEST(Variants, GegluMatchesAHandWrittenReferenceAndDiffersFromSwiglu) {
+  // Эталон — независимая запись формулы в double: down(gelu_tanh(x Wg) * (x
+  // Wu)). GELU здесь — приближение через тангенс, как у Gemma
+  // (gelu_pytorch_tanh, modeling_gemma.py:93).
+  ModelConfig config = base_config();
+  config.ffn = FfnKind::kGeGlu;
+  config.validate();
+  const int64_t d = config.d_model;
+  const int64_t h = config.ffn_hidden;
+
+  llm::Rng rng(71);
+  llm::nn::Mlp mlp(config, &rng);
+  std::vector<llm::nn::NamedParameter> parameters;
+  mlp.collect("mlp", &parameters);
+  const llm::Tensor gate = scaled_random(llm::Shape({d, h}), 72, 0.6f);
+  const llm::Tensor up = scaled_random(llm::Shape({d, h}), 73, 0.6f);
+  const llm::Tensor down = scaled_random(llm::Shape({h, d}), 74, 0.6f);
+  assign_all(&parameters, "mlp.gate.weight", gate);
+  assign_all(&parameters, "mlp.up.weight", up);
+  assign_all(&parameters, "mlp.down.weight", down);
+
+  const llm::Tensor input = random_tensor(llm::Shape({1, 5, d}), 75);
+  const Var output = mlp.forward(Var::constant(input));
+
+  bool anything_nonzero = false;
+  double worst = 0.0;
+  for (int64_t row = 0; row < 5; ++row) {
+    std::vector<double> hidden(static_cast<std::size_t>(h), 0.0);
+    for (int64_t j = 0; j < h; ++j) {
+      double g = 0.0;
+      double u = 0.0;
+      for (int64_t k = 0; k < d; ++k) {
+        g += static_cast<double>(input(0, row, k)) * gate(k, j);
+        u += static_cast<double>(input(0, row, k)) * up(k, j);
+      }
+      const double inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+      hidden[static_cast<std::size_t>(j)] =
+          0.5 * g * (1.0 + std::tanh(inner)) * u;
+    }
+    for (int64_t c = 0; c < d; ++c) {
+      double expected = 0.0;
+      for (int64_t j = 0; j < h; ++j) {
+        expected += hidden[static_cast<std::size_t>(j)] * down(j, c);
+      }
+      worst = std::max(worst, std::fabs(expected - output.value()(0, row, c)));
+      anything_nonzero = anything_nonzero || std::fabs(expected) > 1e-2;
+    }
+  }
+  LLM_CHECK_MSG(anything_nonzero, "эталон нулевой — сравнивать нечего");
+  // Допуск: замеренное расхождение 2.4e-7, допуск в четыре раза выше.
+  LLM_CHECK_MSG(worst < 1e-6, "GeGLU разошёлся с эталоном на " << worst);
+
+  // И не SwiGLU: те же веса, другая активация вентиля, ответ обязан отличаться.
+  ModelConfig swiglu = config;
+  swiglu.ffn = FfnKind::kSwiGlu;
+  llm::Rng rng2(71);
+  llm::nn::Mlp other(swiglu, &rng2);
+  std::vector<llm::nn::NamedParameter> other_parameters;
+  other.collect("mlp", &other_parameters);
+  assign_all(&other_parameters, "mlp.gate.weight", gate);
+  assign_all(&other_parameters, "mlp.up.weight", up);
+  assign_all(&other_parameters, "mlp.down.weight", down);
+  const Var other_output = other.forward(Var::constant(input));
+  double difference = 0.0;
+  for (int64_t i = 0; i < output.value().numel(); ++i) {
+    difference = std::max(
+        difference,
+        static_cast<double>(std::fabs(output.value().data()[i] -
+                                      other_output.value().data()[i])));
+  }
+  LLM_CHECK_MSG(difference > 1e-2,
+                "GeGLU и SwiGLU дали один ответ: вентиль не различается");
+}
+
+LLM_TEST(Variants, GeluRunsOnOwnTanhWithinMeasuredError) {
+  // GELU больше не зовёт libm: тангенс свой (tanh_array), как у мягких
+  // пределов. Ошибка относительно double-эталона замерена на 200001 точке от
+  // -10 до 10: 5.2e-7 на значение и 2.0e-6 на производную (при значениях
+  // до десяти это порядок ошибки округления float). Допуски вдвое выше замера.
+  const int64_t n = 20001;
+  llm::Tensor x = llm::Tensor::uninitialized(llm::Shape({n}));
+  for (int64_t i = 0; i < n; ++i) {
+    x.data()[i] = -10.0f + 20.0f * static_cast<float>(i) / (n - 1);
+  }
+  const llm::Tensor y = llm::ops::gelu(x);
+  const llm::Tensor ones = llm::Tensor::full(llm::Shape({n}), 1.0f);
+  const llm::Tensor dy = llm::ops::gelu_backward(ones, x);
+  double worst_value = 0.0;
+  double worst_derivative = 0.0;
+  for (int64_t i = 0; i < n; ++i) {
+    const double v = x.data()[i];
+    const double inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+    const double t = std::tanh(inner);
+    const double value = 0.5 * v * (1.0 + t);
+    const double derivative =
+        0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * 0.7978845608028654 *
+                              (1.0 + 3.0 * 0.044715 * v * v);
+    worst_value = std::max(worst_value, std::fabs(value - y.data()[i]));
+    worst_derivative =
+        std::max(worst_derivative, std::fabs(derivative - dy.data()[i]));
+  }
+  LLM_CHECK_MSG(worst_value < 1.1e-6, "значение GELU: " << worst_value);
+  LLM_CHECK_MSG(worst_derivative < 4e-6,
+                "производная GELU: " << worst_derivative);
+  // Сторож: функция не вырожденная (в нуле нуль, на плюс десяти около десяти).
+  LLM_CHECK(std::fabs(y.data()[n - 1] - 10.0f) < 1e-3f);
+  LLM_CHECK(std::fabs(y.data()[0]) < 1e-3f);
+}
+
+LLM_TEST(Variants, EmbeddingMultiplierIsAppliedOnInputOnlyNotOnTheTiedOutput) {
+  // Множитель sqrt(d_model) стоит на выборке из таблицы и НЕ стоит на выходной
+  // проекции при связанных эмбеддингах: у Gemma lm_head — обычный линейный слой
+  // на той же таблице. d_model = 20: корень не степень двойки, то есть
+  // множитель нельзя угадать точной арифметикой.
+  ModelConfig config = base_config();
+  config.d_model = 20;
+  config.n_heads = 2;
+  config.n_kv_heads = 1;
+  config.scale_embeddings = true;
+  config.validate();
+  Model model(config, 91);
+  std::vector<llm::nn::NamedParameter> parameters = model.parameters();
+  llm::Tensor* table = find_weight(&parameters, "token_embedding");
+  const llm::Tensor values = random_tensor(table->shape(), 92);
+  for (int64_t i = 0; i < values.numel(); ++i) {
+    table->data()[i] = values.data()[i];
+  }
+
+  const std::vector<int32_t> ids = {3, 17, 0, 9};
+  const Var embedded = model.embed(ids, 1, 4);
+  const float multiplier = static_cast<float>(std::sqrt(20.0));
+  LLM_CHECK(multiplier > 4.47f && multiplier < 4.48f);
+  for (int64_t position = 0; position < 4; ++position) {
+    for (int64_t k = 0; k < 20; ++k) {
+      LLM_CHECK_MSG(
+          embedded.value()(0, position, k) ==
+              (*table)(ids[static_cast<std::size_t>(position)], k) * multiplier,
+          "позиция " << position << ", канал " << k);
+    }
+  }
+
+  // Выходная проекция: логит токена v — скалярное произведение скрытого
+  // вектора со СТРОКОЙ таблицы v, без множителя.
+  const llm::Tensor hidden_values = random_tensor(llm::Shape({1, 2, 20}), 93);
+  const Var logits = model.project_logits(Var::constant(hidden_values));
+  double worst = 0.0;
+  for (int64_t position = 0; position < 2; ++position) {
+    for (int64_t v = 0; v < config.vocab_size; ++v) {
+      double expected = 0.0;
+      for (int64_t k = 0; k < 20; ++k) {
+        expected +=
+            static_cast<double>(hidden_values(0, position, k)) * (*table)(v, k);
+      }
+      worst =
+          std::max(worst, std::fabs(expected - logits.value()(0, position, v)));
+    }
+  }
+  // Замеренное расхождение 3.9e-7 (округление float на сумме из двадцати
+  // слагаемых порядка единицы); допуск вчетверо выше.
+  LLM_CHECK_MSG(worst < 1.6e-6,
+                "логиты разошлись с эталоном без множителя на " << worst);
+}
+
+LLM_TEST(Variants, EmbeddingMultiplierAlsoAppliesToAQuantisedTable) {
+  // Квантованная таблица (режим kInt8WithTable) восстанавливает строку своим
+  // путём, и множитель обязан стоять и там: иначе Gemma в этом режиме
+  // получала бы эмбеддинги в sqrt(d_model) раз меньше.
+  ModelConfig config = base_config();
+  config.d_model = 20;
+  config.n_heads = 2;
+  config.n_kv_heads = 1;
+  config.scale_embeddings = true;
+  config.validate();
+  Model model(config, 94, llm::nn::WeightStorage::kInt8WithTable);
+  const llm::Tensor table =
+      random_tensor(llm::Shape({config.vocab_size, config.d_model}), 95);
+  const std::vector<llm::nn::NamedParameter> slots = model.weight_slots();
+  bool found = false;
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].name == "token_embedding") {
+      llm::nn::assign_weight(slots[i], table, "таблица");
+      found = true;
+    }
+  }
+  LLM_CHECK(found);
+
+  const llm::Int8Weights quantised = llm::quantize_rows_int8(table);
+  const std::vector<int32_t> ids = {5, 11};
+  const llm::autograd::NoGradGuard no_grad;
+  const Var embedded = model.embed(ids, 1, 2);
+  const float multiplier = static_cast<float>(std::sqrt(20.0));
+  const int64_t blocks = llm::quant_blocks(20);
+  for (int64_t position = 0; position < 2; ++position) {
+    std::vector<float> row(20, 0.0f);
+    const int64_t id = ids[static_cast<std::size_t>(position)];
+    llm::dequantize_row_int8(quantised.values.data() + id * 20,
+                             quantised.scales.data() + id * blocks, 20,
+                             row.data());
+    for (int64_t k = 0; k < 20; ++k) {
+      LLM_CHECK_MSG(embedded.value()(0, position, k) ==
+                        row[static_cast<std::size_t>(k)] * multiplier,
+                    "позиция " << position << ", канал " << k);
+    }
+  }
+}
+
+LLM_TEST(Variants, ScoreScalarReplacesTheHeadDimInTheAttentionScale) {
+  // Эталон без знания о нашем коде: оценка q·k делится на sqrt(s). Если у
+  // обычного внимания (знаменатель head_dim) умножить веса запросов на
+  // sqrt(head_dim / s), оценки выйдут ровно те же. Позиция и нормировки
+  // отключены, чтобы ничто, кроме масштаба, не делало два пути разными.
+  ModelConfig plain = base_config();
+  plain.position = PositionKind::kNone;
+  plain.validate();
+  ModelConfig scalar = plain;
+  scalar.query_pre_attn_scalar = 7.0f;
+  scalar.validate();
+  LLM_CHECK_EQ(plain.head_dim(), static_cast<int64_t>(4));
+
+  llm::Rng rng_a(81);
+  llm::nn::Attention with_scalar(scalar, &rng_a);
+  llm::Rng rng_b(81);
+  llm::nn::Attention baseline(plain, &rng_b);
+  std::vector<llm::nn::NamedParameter> a_params;
+  std::vector<llm::nn::NamedParameter> b_params;
+  with_scalar.collect("attention", &a_params);
+  baseline.collect("attention", &b_params);
+
+  const int64_t d = plain.d_model;
+  const llm::Tensor query =
+      scaled_random(llm::Shape({d, plain.query_width()}), 82, 0.5f);
+  const llm::Tensor key =
+      scaled_random(llm::Shape({d, plain.kv_dim()}), 83, 0.5f);
+  const llm::Tensor value =
+      scaled_random(llm::Shape({d, plain.kv_dim()}), 84, 0.5f);
+  const llm::Tensor out =
+      scaled_random(llm::Shape({plain.attention_dim(), d}), 85, 0.5f);
+  // Растянутые веса запросов — НОВЫЙ тензор: копия Tensor делит память с
+  // исходным, и умножение «на месте» растянуло бы и оригинал.
+  const float stretch = std::sqrt(4.0f / 7.0f);
+  const llm::Tensor query_stretched =
+      scaled_random(llm::Shape({d, plain.query_width()}), 82, 0.5f * stretch);
+  assign_all(&a_params, "attention.query.weight", query);
+  assign_all(&a_params, "attention.key.weight", key);
+  assign_all(&a_params, "attention.value.weight", value);
+  assign_all(&a_params, "attention.output.weight", out);
+  assign_all(&b_params, "attention.query.weight", query_stretched);
+  assign_all(&b_params, "attention.key.weight", key);
+  assign_all(&b_params, "attention.value.weight", value);
+  assign_all(&b_params, "attention.output.weight", out);
+
+  const llm::Tensor input = random_tensor(llm::Shape({1, 6, d}), 86);
+  const Var a = with_scalar.forward(Var::constant(input), 0);
+  const Var b = baseline.forward(Var::constant(input), 0);
+  // Сторож: без подмены весов (то есть с масштабом по head_dim) ответ другой.
+  llm::Rng rng_c(81);
+  llm::nn::Attention untouched(plain, &rng_c);
+  std::vector<llm::nn::NamedParameter> c_params;
+  untouched.collect("attention", &c_params);
+  assign_all(&c_params, "attention.query.weight", query);
+  assign_all(&c_params, "attention.key.weight", key);
+  assign_all(&c_params, "attention.value.weight", value);
+  assign_all(&c_params, "attention.output.weight", out);
+  const Var c = untouched.forward(Var::constant(input), 0);
+
+  double worst = 0.0;
+  double against_plain = 0.0;
+  for (int64_t i = 0; i < a.value().numel(); ++i) {
+    worst = std::max(worst, static_cast<double>(std::fabs(
+                                a.value().data()[i] - b.value().data()[i])));
+    against_plain = std::max(
+        against_plain, static_cast<double>(std::fabs(a.value().data()[i] -
+                                                     c.value().data()[i])));
+  }
+  // Замеренное расхождение 2.4e-7; допуск вчетверо выше.
+  LLM_CHECK_MSG(worst < 1e-6,
+                "масштаб внимания разошёлся с эталоном на " << worst);
+  LLM_CHECK_MSG(against_plain > 1e-3,
+                "ответ не отличается от масштаба по head_dim — проверка пуста");
+}
+
+LLM_TEST(Variants, LocalRopeThetaAppliesToWindowedLayersOnlyAndWithoutStretch) {
+  // Слой 0 при периоде окна 2 — со скользящим окном, слой 1 — полный. Локальное
+  // основание обязано действовать на слой 0 и не действовать на слой 1, а
+  // растяжение — наоборот: только на слой 1.
+  ModelConfig base = base_config();
+  base.sliding_window = 3;
+  base.sliding_window_period = 2;
+  base.validate();
+  LLM_CHECK(base.layer_window(0) != 0 && base.layer_window(1) == 0);
+
+  const auto make = [&](float theta, float local, bool stretched) {
+    ModelConfig config = base;
+    config.rope_theta = theta;
+    config.rope_local_theta = local;
+    if (stretched) {
+      config.rope_scaling = llm::ops::RopeScaling::kLinear;
+      config.rope_scaling_factor = 4.0f;
+    }
+    config.validate();
+    return config;
+  };
+  const auto run = [&](const ModelConfig& config, int64_t layer) {
+    llm::Rng rng(87);
+    llm::nn::Attention attention(config, &rng);
+    std::vector<llm::nn::NamedParameter> parameters;
+    attention.collect("attention", &parameters);
+    // Веса заметной величины: при начальном разбросе 0.02 оценки почти
+    // одинаковы, и поворот на них не виден.
+    assign_all(&parameters, "attention.query.weight",
+               scaled_random(llm::Shape({config.d_model, config.query_width()}),
+                             88, 1.0f));
+    assign_all(
+        &parameters, "attention.key.weight",
+        scaled_random(llm::Shape({config.d_model, config.kv_dim()}), 89, 1.0f));
+    const llm::Tensor input =
+        random_tensor(llm::Shape({1, 8, config.d_model}), 90);
+    return attention.forward(Var::constant(input), 0, nullptr, layer).value();
+  };
+  const auto same = [](const llm::Tensor& a, const llm::Tensor& b) {
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      if (a.data()[i] != b.data()[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Окно: основание 50 из локального поля == основание 50 как общее.
+  LLM_CHECK(same(run(make(10000.0f, 50.0f, false), 0),
+                 run(make(50.0f, 0.0f, false), 0)));
+  // Сторож: основание вообще что-то меняет.
+  LLM_CHECK(!same(run(make(10000.0f, 0.0f, false), 0),
+                  run(make(50.0f, 0.0f, false), 0)));
+  // Полный слой локального основания не видит.
+  LLM_CHECK(same(run(make(10000.0f, 50.0f, false), 1),
+                 run(make(10000.0f, 0.0f, false), 1)));
+  // Растяжение: слой с окном его не получает, полный получает.
+  LLM_CHECK(same(run(make(10000.0f, 50.0f, true), 0),
+                 run(make(50.0f, 0.0f, false), 0)));
+  LLM_CHECK(same(run(make(10000.0f, 50.0f, true), 1),
+                 run(make(10000.0f, 0.0f, true), 1)));
+  // Сторож растяжения: на полном слое оно что-то меняет.
+  LLM_CHECK(!same(run(make(10000.0f, 0.0f, true), 1),
+                  run(make(10000.0f, 0.0f, false), 1)));
+}
+
+LLM_TEST(Variants, GemmaFieldsArePartOfConfigIdentityAndAreValidated) {
+  // Поля попадают в сравнение конфигураций: иначе чекпоинт не от этой модели
+  // принимался бы молча. sizeof их не поймает — часть легла в отступ.
+  const ModelConfig plain = base_config();
+  ModelConfig a = plain;
+  a.scale_embeddings = true;
+  ModelConfig b = plain;
+  b.query_pre_attn_scalar = 7.0f;
+  ModelConfig c = plain;
+  c.sliding_window = 3;
+  ModelConfig c_local = c;
+  c_local.rope_local_theta = 50.0f;
+  ModelConfig d = plain;
+  d.ffn = FfnKind::kGeGlu;
+  LLM_CHECK(a != plain && b != plain && c_local != c && d != plain);
+  LLM_CHECK(d != [&] {
+    ModelConfig swiglu = plain;
+    swiglu.ffn = FfnKind::kSwiGlu;
+    return swiglu;
+  }());
+
+  ModelConfig negative = plain;
+  negative.query_pre_attn_scalar = -1.0f;
+  LLM_EXPECT_THROWS(negative.validate());
+  ModelConfig infinite = plain;
+  infinite.query_pre_attn_scalar = std::numeric_limits<float>::infinity();
+  LLM_EXPECT_THROWS(infinite.validate());
+  ModelConfig negative_theta = c;
+  negative_theta.rope_local_theta = -5.0f;
+  LLM_EXPECT_THROWS(negative_theta.validate());
+  // Локальное основание без окна применять не к чему.
+  ModelConfig orphan = plain;
+  orphan.rope_local_theta = 50.0f;
+  LLM_EXPECT_THROWS(orphan.validate());
+}
+
+LLM_TEST(Variants, GemmaFieldsSurviveACheckpointRoundTrip) {
+  ModelConfig config = base_config();
+  config.ffn = FfnKind::kGeGlu;
+  config.scale_embeddings = true;
+  config.query_pre_attn_scalar = 7.0f;
+  config.sliding_window = 3;
+  config.sliding_window_period = 2;
+  config.rope_local_theta = 50.0f;
+  config.validate();
+  const std::string path = "/tmp/llm_gemma_fields.llmw";
+  Model model(config, 96);
+  llm::serialize::save_checkpoint(path, &model, 3);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  std::remove(path.c_str());
 }

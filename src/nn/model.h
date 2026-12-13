@@ -462,8 +462,11 @@ class Mlp {
   int64_t pack_int8();
 
  private:
+  // Есть ли вентиль: у SwiGLU и GeGLU да.
+  bool gated() const { return kind_ != FfnKind::kGeluMlp; }
+
   FfnKind kind_ = FfnKind::kSwiGlu;
-  Linear gate_;  // существует только у SwiGLU
+  Linear gate_;  // существует только у вентильных видов
   Linear up_;
   Linear down_;
 };

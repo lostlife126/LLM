@@ -24,7 +24,13 @@ namespace {
 // Qwen3.5-MoE — Qwen3.5 с ним же. Заведи их отдельными семействами, и каждую
 // развилку пришлось бы перечислять дважды, причём забытое перечисление молча
 // дало бы модель с чужими нормировками.
-enum class Family { kLlama, kQwen2, kQwen3, kQwen35 };
+//
+// Gemma — три семейства, а не одно, потому что их развилки реально разные:
+// у первой нормировок две и внимание обычное, у второй их четыре (сэндвич),
+// мягкие пределы логитов и окно через слой, у третьей к этому добавлены
+// нормировка запросов с ключами, окно «пять из шести» и своё основание поворота
+// у слоёв с окном, а пределов по умолчанию нет.
+enum class Family { kLlama, kQwen2, kQwen3, kQwen35, kGemma, kGemma2, kGemma3 };
 
 // Поля, которые ничего не меняют в вычислении: сведения о том, чем модель
 // выложена, что с ней делать дальше и как её обучали. Список явный, потому что
@@ -148,6 +154,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 "\"qwen3_5_moe_text\"; рядом с ней зрительная башня, которой "
                 "у нас нет вовсе");
 
+  LLM_CHECK_MSG(
+      model_type != "gemma3",
+      origin << ": это описание многомодальной Gemma 3. Текстовая часть лежит "
+                "в поле text_config, а рядом с ней зрительная башня "
+                "(SigLIP), которой у нас нет; у текстового выпуска (например, "
+                "1B) model_type=\"gemma3_text\"");
+
   Family family = Family::kLlama;
   // Разреженный ли FFN. Признак отдельный; разбор у объявления Family.
   bool moe = false;
@@ -170,16 +183,23 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   } else if (model_type == "qwen3_5_moe_text") {
     family = Family::kQwen35;
     moe = true;
+  } else if (model_type == "gemma") {
+    family = Family::kGemma;
+  } else if (model_type == "gemma2") {
+    family = Family::kGemma2;
+  } else if (model_type == "gemma3_text") {
+    family = Family::kGemma3;
   } else {
     LLM_CHECK_MSG(false, origin
                              << ": model_type=\"" << model_type
                              << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
                                 "(это же и Qwen2.5), \"qwen3\", "
                                 "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
-                                "\"qwen3_moe\", \"qwen3_5_moe_text\". Другие "
-                                "семейства отличаются не только именами весов: "
-                                "например, у Gemma нормировка умножает на "
-                                "(1 + вес)");
+                                "\"qwen3_moe\", \"qwen3_5_moe_text\", а также "
+                                "\"gemma\", \"gemma2\" и \"gemma3_text\". "
+                                "Другие семейства отличаются не только именами "
+                                "весов, и принять их по имени значило бы "
+                                "собрать не ту модель");
   }
 
   const JsonValue architectures = take("architectures");
@@ -208,7 +228,14 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   model.norm_eps = static_cast<float>(require("rms_norm_eps").number());
 
   const JsonValue tied = take("tie_word_embeddings");
-  result.tie_embeddings = truthy(tied);
+  // У Gemma связанные эмбеддинги — значение по умолчанию их класса
+  // (configuration_gemma.py, tie_word_embeddings: bool = True), и в файле поле
+  // часто опущено; у Llama и Qwen по умолчанию нет. Отсутствие поля поэтому
+  // значит разное, и «нет — значит ложь» для Gemma дало бы голову, которой в
+  // файле весов нет.
+  const bool gemma = family == Family::kGemma || family == Family::kGemma2 ||
+                     family == Family::kGemma3;
+  result.tie_embeddings = given(tied) ? truthy(tied) : gemma;
   model.tie_embeddings = result.tie_embeddings;
 
   const JsonValue bos = take("bos_token_id");
@@ -250,8 +277,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   //
   // Вентиль на выходе внимания — тоже только у Qwen3.5 (894): у Qwen3
   // проекция запросов обычной ширины.
-  model.qk_norm = family == Family::kQwen3 || family == Family::kQwen35;
-  model.zero_centered_norm = family == Family::kQwen35;
+  model.qk_norm = family == Family::kQwen3 || family == Family::kQwen35 ||
+                  family == Family::kGemma3;
+  // Нулевой центр веса — и у Qwen3.5, и у всех трёх Gemma: множитель (1 + вес)
+  // при весе от нуля (modeling_gemma.py:64-79).
+  model.zero_centered_norm = family == Family::kQwen35 || gemma;
   model.attention_output_gate = family == Family::kQwen35;
 
   // Свободные члены у проекций запроса, ключа и значения. У Qwen2 они зашиты
@@ -269,7 +299,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     model.attention_qkv_bias = given(qkv) ? truthy(qkv) : true;
   }
 
-  if (family != Family::kLlama) {
+  const bool qwen_like = !gemma && family != Family::kLlama;
+  if (qwen_like) {
     // Скользящее окно внимания. Включается флагом, и тогда слои начиная с
     // max_window_layers становятся скользящими
     // (configuration_qwen3.py:86-96; у Qwen2 ровно то же, 87-93).
@@ -339,7 +370,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     }
   }
 
-  if (family != Family::kLlama) {
+  if (qwen_like) {
     // Схема слоёв. В файле она списком по слоям, у нас периодом, и перевод
     // здесь не из удобства: период обязан описывать ровно тот же набор слоёв,
     // иначе линейные и полные слои поменяются местами, веса встанут на чужие
@@ -457,6 +488,138 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       model.linear_value_head_dim =
           given(v_head_dim) ? v_head_dim.integer() : 128;
       model.linear_conv_kernel = given(conv_kernel) ? conv_kernel.integer() : 4;
+    }
+  }
+
+  // --- Gemma ---
+
+  // Масштаб оценок внимания; приводится к нашему виду после чтения размерности
+  // головы (там же, где проверяется ширина), поэтому здесь только читается.
+  double query_scalar = 0.0;
+  // Окно скользящих слоёв и схема «какие слои полные», выводимая из списка.
+  if (gemma) {
+    model.ffn = nn::FfnKind::kGeGlu;
+    model.scale_embeddings = true;
+    model.sandwich_norm = family != Family::kGemma;
+
+    // Бидирекциональное внимание — режим энкодера (EmbeddingGemma): у нас
+    // маска каузальная, и молча принять файл значило бы считать не то.
+    const JsonValue bidirectional = take("use_bidirectional_attention");
+    LLM_CHECK_MSG(!truthy(bidirectional),
+                  origin << ": use_bidirectional_attention=true — модель "
+                            "смотрит и вперёд, а у нас каузальная маска");
+
+    if (family != Family::kGemma) {
+      // Значения по умолчанию — их класса (configuration_gemma2.py:86-93,
+      // configuration_gemma3.py:92-98). Различать «поля нет» и «поле null»
+      // обязательно: первое даёт значение по умолчанию, второе — «выключено».
+      const JsonValue scalar = take("query_pre_attn_scalar");
+      query_scalar = given(scalar) ? scalar.number() : 256.0;
+      LLM_CHECK_MSG(query_scalar > 0.0,
+                    origin << ": query_pre_attn_scalar=" << query_scalar
+                           << " не положительно");
+
+      const JsonValue attn_cap = take("attn_logit_softcapping");
+      const JsonValue final_cap = take("final_logit_softcapping");
+      const bool is_gemma2 = family == Family::kGemma2;
+      // У Gemma 2 пределы по умолчанию 50 и 30, у Gemma 3 — нет вовсе.
+      const double attn_default = is_gemma2 ? 50.0 : 0.0;
+      const double final_default = is_gemma2 ? 30.0 : 0.0;
+      const double attn_value =
+          attn_cap.defined() ? (given(attn_cap) ? attn_cap.number() : 0.0)
+                             : attn_default;
+      const double final_value =
+          final_cap.defined() ? (given(final_cap) ? final_cap.number() : 0.0)
+                              : final_default;
+      LLM_CHECK_MSG(attn_value >= 0.0 && final_value >= 0.0,
+                    origin << ": предел логитов отрицателен");
+      model.attn_logit_softcap = static_cast<float>(attn_value);
+      model.final_logit_softcap = static_cast<float>(final_value);
+
+      // Окно. Число по умолчанию 4096; null — окна нет.
+      const JsonValue window = take("sliding_window");
+      const int64_t window_size =
+          window.defined() ? (given(window) ? window.integer() : 0) : 4096;
+      LLM_CHECK_MSG(window_size >= 0,
+                    origin << ": окно " << window_size << " отрицательно");
+      const JsonValue layer_types = take("layer_types");
+      // Старые конфигурации Gemma 3 задают схему целым числом: каждый
+      // pattern-й слой полный (configuration_gemma3.py:~110-116).
+      const JsonValue pattern = take("sliding_window_pattern");
+
+      // Какие слои скользящие, по их правилам. Список главнее; без него —
+      // схема по умолчанию класса.
+      std::vector<bool> sliding(static_cast<std::size_t>(model.n_layers));
+      if (given(layer_types)) {
+        LLM_CHECK_MSG(
+            layer_types.is_array() &&
+                static_cast<int64_t>(layer_types.size()) == model.n_layers,
+            origin << ": layer_types не массив из " << model.n_layers
+                   << " элементов");
+        for (std::size_t i = 0; i < layer_types.size(); ++i) {
+          const std::string kind = layer_types.at(i).text();
+          LLM_CHECK_MSG(kind == "sliding_attention" || kind == "full_attention",
+                        origin << ": слой " << i << " объявлен как \"" << kind
+                               << "\", а у Gemma бывают только "
+                                  "sliding_attention и full_attention");
+          sliding[i] = kind == "sliding_attention";
+        }
+      } else {
+        const int64_t every =
+            is_gemma2 ? 2 : (given(pattern) ? pattern.integer() : 6);
+        LLM_CHECK_MSG(every >= 1, origin << ": sliding_window_pattern " << every
+                                         << " не положительно");
+        for (int64_t i = 0; i < model.n_layers; ++i) {
+          sliding[static_cast<std::size_t>(i)] = ((i + 1) % every) != 0;
+        }
+      }
+
+      int64_t sliding_count = 0;
+      for (std::size_t i = 0; i < sliding.size(); ++i) {
+        sliding_count += sliding[i] ? 1 : 0;
+      }
+      if (window_size == 0 || sliding_count == 0) {
+        // Окна нет ни в одном слое. Список, объявляющий скользящие слои при
+        // отсутствующем окне, противоречив: окна у них нет. Как их маска
+        // поступает с таким файлом, не читалось, и гадать мы не станем —
+        // молчаливо принять «без окна» значило бы, возможно, принять не то,
+        // что задумал автор.
+        LLM_CHECK_MSG(sliding_count == 0 || window_size > 0,
+                      origin << ": есть скользящие слои, а окно не задано");
+        model.sliding_window = 0;
+      } else {
+        // Наша схема — «каждый period-й слой полный»: период равен номеру
+        // первого полного слоя плюс один, и весь список обязан совпасть с ним.
+        int64_t period = 0;
+        for (std::size_t i = 0; i < sliding.size() && period == 0; ++i) {
+          if (!sliding[i]) {
+            period = static_cast<int64_t>(i) + 1;
+          }
+        }
+        LLM_CHECK_MSG(period >= 2,
+                      origin << ": в списке слоёв нет ни одного полного слоя, "
+                                "либо полный первый. Наша схема окна — «каждый "
+                                "period-й слой полный» с period от двух до "
+                                "числа слоёв, и такой список ею не "
+                                "выражается: полным у нас всегда оказывается "
+                                "последний слой группы");
+        for (int64_t layer = 0; layer < model.n_layers; ++layer) {
+          const bool full_here = (layer + 1) % period == 0;
+          LLM_CHECK_MSG(full_here == !sliding[static_cast<std::size_t>(layer)],
+                        origin
+                            << ": схема слоёв не описывается периодом. При "
+                               "периоде "
+                            << period << " слой " << layer << " должен был "
+                            << (full_here ? "быть полным" : "быть скользящим")
+                            << ", и подогнать список молча нельзя");
+        }
+        model.sliding_window = window_size;
+        model.sliding_window_period = period;
+      }
+    } else {
+      // Gemma 1: у её класса нет ни окна, ни пределов, ни масштаба внимания.
+      // Полей этих в файле быть не должно, и общая проверка в конце отвергнет
+      // их как неизвестные.
     }
   }
 
@@ -603,7 +766,32 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 origin << ": заданы и rope_parameters, и rope_scaling. У них "
                           "это одно и то же поле под двумя именами, и какое "
                           "из двух описаний настоящее — не нам решать");
-  const JsonValue rope_object = given(parameters) ? parameters : scaling_object;
+  const JsonValue rope_raw = given(parameters) ? parameters : scaling_object;
+
+  // У Gemma 3 описание поворота бывает вложенным по ТИПУ СЛОЯ: полное внимание
+  // и скользящее вращаются по-разному (configuration_gemma3.py:~130-165). Тогда
+  // растяжение и основание глобальных слоёв лежат в full_attention, а основание
+  // локальных — в sliding_attention. Плоский вид (rope_theta и
+  // rope_local_base_freq сверху) — прежний, и читаются оба.
+  const bool nested_rope = family == Family::kGemma3 && given(rope_raw) &&
+                           rope_raw.is_object() &&
+                           (given(rope_raw.find("full_attention")) ||
+                            given(rope_raw.find("sliding_attention")));
+  const JsonValue rope_object =
+      nested_rope ? rope_raw.find("full_attention") : rope_raw;
+  const JsonValue local_object =
+      nested_rope ? rope_raw.find("sliding_attention") : JsonValue();
+  if (nested_rope) {
+    for (std::size_t i = 0; i < rope_raw.size(); ++i) {
+      const std::string name = rope_raw.key_at(i);
+      LLM_CHECK_MSG(name == "full_attention" || name == "sliding_attention",
+                    origin << ": в rope_parameters рядом с типами слоёв поле \""
+                           << name << "\"");
+    }
+  }
+  if (family == Family::kGemma3) {
+    consumed.push_back("rope_local_base_freq");
+  }
   consumed.push_back("rope_theta");
   consumed.push_back("partial_rotary_factor");
 
@@ -672,8 +860,48 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   const JsonValue theta = rope_parameter(rope_object, root, "rope_theta");
-  model.rope_theta =
-      given(theta) ? static_cast<float>(theta.number()) : 10000.0f;
+  // Значение по умолчанию у Gemma 3 — миллион для глобальных слоёв
+  // (configuration_gemma3.py, default_theta), у остальных семейств — десять
+  // тысяч.
+  model.rope_theta = given(theta)
+                         ? static_cast<float>(theta.number())
+                         : (family == Family::kGemma3 ? 1000000.0f : 10000.0f);
+
+  // Основание слоёв со скользящим окном (Gemma 3). Значение по умолчанию —
+  // десять тысяч (rope_local_base_freq, configuration_gemma3.py:154). Если окна
+  // нет, применять его не к чему, и поле остаётся нулевым. Совпавшее с общим
+  // основанием записывается нулём: у «то же самое» должно быть одно написание.
+  if (family == Family::kGemma3 && model.sliding_window > 0) {
+    JsonValue local_theta = root.find("rope_local_base_freq");
+    if (nested_rope && given(local_object)) {
+      LLM_CHECK_MSG(local_object.is_object(),
+                    origin << ": sliding_attention не объект");
+      for (std::size_t i = 0; i < local_object.size(); ++i) {
+        const std::string name = local_object.key_at(i);
+        LLM_CHECK_MSG(name == "rope_theta" || name == "rope_type",
+                      origin << ": у скользящих слоёв поле \"" << name
+                             << "\" поворота, которого мы не разбираем");
+      }
+      const JsonValue local_kind = local_object.find("rope_type");
+      LLM_CHECK_MSG(!given(local_kind) || local_kind.text() == "default",
+                    origin << ": у скользящих слоёв rope_type=\""
+                           << local_kind.text()
+                           << "\", а растяжения у локальных слоёв мы не "
+                              "выражаем");
+      const JsonValue nested_theta = local_object.find("rope_theta");
+      if (given(nested_theta)) {
+        local_theta = nested_theta;
+      }
+    }
+    const float local = given(local_theta)
+                            ? static_cast<float>(local_theta.number())
+                            : 10000.0f;
+    // Нулём записывается только то, что действительно «как у всех». Если
+    // есть растяжение, оно у локальных слоёв отсутствует, и совпавшее число
+    // основания само по себе ничего не говорит: основание остаётся заданным.
+    // Решается после чтения растяжения, ниже.
+    model.rope_local_theta = local;
+  }
 
   // Частичный поворот: позицию несёт лишь часть координат головы. Знаменатель
   // лестницы частот у нас — число ПОВОРАЧИВАЕМЫХ координат, а не размерность
@@ -798,14 +1026,38 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     }
   }
 
+  if (model.rope_local_theta == model.rope_theta &&
+      model.rope_scaling == ops::RopeScaling::kNone) {
+    model.rope_local_theta = 0.0f;
+  }
+
   // --- то, чего мы не умеем: отказ с указанием поля ---
 
   const JsonValue activation_field = take("hidden_act");
-  const std::string activation =
-      given(activation_field) ? activation_field.text() : std::string("silu");
-  LLM_CHECK_MSG(
-      activation == "silu" || activation == "swish",
-      origin << ": hidden_act=\"" << activation << "\", а у нас SwiGLU с silu");
+  const JsonValue gemma_activation_field = take("hidden_activation");
+  if (gemma) {
+    // У Gemma вентиль — GELU через тангенс. Поле зовётся hidden_act у первой и
+    // hidden_activation у остальных; исторически в файлах первой стоит просто
+    // "gelu", и их же код читает это как тот же тангенс
+    // (configuration_gemma.py, __post_init__: «legacy value»). Точный GELU
+    // через erf у нас не реализован, и принять его под видом приближения
+    // значило бы считать не то.
+    std::string name = "gelu_pytorch_tanh";
+    if (given(gemma_activation_field)) {
+      name = gemma_activation_field.text();
+    } else if (given(activation_field)) {
+      name = activation_field.text();
+    }
+    LLM_CHECK_MSG(name == "gelu_pytorch_tanh" || name == "gelu",
+                  origin << ": активация \"" << name
+                         << "\", а у нас GeGLU с GELU через тангенс");
+  } else {
+    const std::string activation =
+        given(activation_field) ? activation_field.text() : std::string("silu");
+    LLM_CHECK_MSG(activation == "silu" || activation == "swish",
+                  origin << ": hidden_act=\"" << activation
+                         << "\", а у нас SwiGLU с silu");
+  }
 
   const JsonValue attention_bias = take("attention_bias");
   LLM_CHECK_MSG(
@@ -839,8 +1091,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                                           << model.n_heads
                                           << " должно быть положительным");
   const JsonValue head_dim = take("head_dim");
-  if (head_dim.defined() && head_dim.is_number()) {
-    const int64_t declared = head_dim.integer();
+  if (gemma || (head_dim.defined() && head_dim.is_number())) {
+    // У Gemma размерность головы — поле класса со значением по умолчанию 256
+    // (configuration_gemma.py), а не результат деления, и без поля берётся оно.
+    const int64_t declared =
+        head_dim.defined() && head_dim.is_number() ? head_dim.integer() : 256;
     LLM_CHECK_MSG(declared > 0, origin << ": head_dim=" << declared);
     // Если объявленное совпадает с делением, поле остаётся нулевым: у него
     // одно сигнальное значение для «вывести делением», и два написания одного
@@ -861,6 +1116,20 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   LLM_CHECK_MSG(model.head_dim() % 2 == 0,
                 origin << ": размерность головы " << model.head_dim()
                        << " нечётна, RoPE так не работает");
+
+  // Масштаб оценок внимания. Совпавший с размерностью головы записывается
+  // нулём: у «как обычно» одно написание, и поле из файла Gemma, где оно
+  // всегда есть, иначе расходилось бы с нашим при каждом сравнении.
+  if (query_scalar > 0.0) {
+    model.query_pre_attn_scalar =
+        query_scalar == static_cast<double>(model.head_dim())
+            ? 0.0f
+            : static_cast<float>(query_scalar);
+  }
+  // Частичного поворота у Gemma нет: ни поля в их классе, ни кода под него.
+  LLM_CHECK_MSG(!gemma || factor == 1.0,
+                origin << ": partial_rotary_factor=" << factor
+                       << ", а у Gemma поворот всегда полный");
 
   // Доля считается от размерности головы, поэтому проверяется после неё.
   const double rotated = factor * static_cast<double>(model.head_dim());
