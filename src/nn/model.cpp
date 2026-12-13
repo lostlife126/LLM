@@ -1923,6 +1923,25 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
     lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng,
                       false, storage);
   }
+
+  // Модули MTP заводятся ПОСЛЕ всего остального: случайные числа тратятся в
+  // конце, и модель без них получает те же веса, что и всегда. Блок модуля —
+  // обычное внимание с FFN по правилу слоёв, номер слоя продолжает счёт
+  // основных (у DeepSeek-V3 модуль идёт слоем с номером n_layers).
+  for (int64_t depth = 0; depth < config.mtp_depth; ++depth) {
+    MtpModule module;
+    module.embed_norm = Norm(config, &rng);
+    module.hidden_norm = Norm(config, &rng);
+    module.from_embedding = Linear(config.d_model, config.d_model,
+                                   config.init_std, &rng, false, storage);
+    module.from_hidden = Linear(config.d_model, config.d_model, config.init_std,
+                                &rng, false, storage);
+    module.block =
+        Block(config, LayerKind::kAttention,
+              config.layer_is_sparse(config.n_layers + depth), &rng, storage);
+    module.out_norm = Norm(config, &rng);
+    mtp_.push_back(module);
+  }
 }
 
 Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
@@ -1970,6 +1989,13 @@ Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache, ForwardStats* stats,
                    RouterTrace* trace) const {
+  return output_logits(
+      hidden_states(ids, batch, seq, position_offset, cache, stats, trace));
+}
+
+Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
+                         int64_t seq, int64_t position_offset, KvCache* cache,
+                         ForwardStats* stats, RouterTrace* trace) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -2008,8 +2034,10 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   if (cache != nullptr) {
     cache->advance(seq);
   }
-  hidden = final_norm_.forward(hidden);
+  return final_norm_.forward(hidden);
+}
 
+Var Model::output_logits(const Var& hidden) const {
   const Var logits = project_logits(hidden);
   if (config_.final_logit_softcap > 0.0f) {
     // Предел выходных логитов стоит ПОСЛЕ проекции и до всего остального: и
@@ -2019,6 +2047,34 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
     return autograd::softcap(logits, 1.0f, config_.final_logit_softcap);
   }
   return logits;
+}
+
+Var Model::mtp_hidden(int64_t depth, const Var& previous,
+                      const std::vector<int32_t>& ids, int64_t batch,
+                      int64_t seq) const {
+  LLM_CHECK_MSG(depth >= 1 && depth <= static_cast<int64_t>(mtp_.size()),
+                "модуль MTP " << depth << " вне 1.." << mtp_.size());
+  LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
+                "передано " << ids.size() << " токенов при батче " << batch
+                            << " и длине " << seq);
+  LLM_CHECK_MSG(previous.shape() == Shape({batch, seq, config_.d_model}),
+                "предыдущее состояние формы "
+                    << previous.shape() << ", а " << "ждали (" << batch << ", "
+                    << seq << ", " << config_.d_model << ")");
+  const MtpModule& module = mtp_[static_cast<std::size_t>(depth - 1)];
+  // Эмбеддинг токена и предыдущее состояние нормируются каждый своей
+  // нормировкой, проецируются и складываются. Это та же матрица d x 2d на
+  // склейке, только без самой склейки.
+  const Var from_token = module.from_embedding.forward(
+      module.embed_norm.forward(embed(ids, batch, seq)));
+  const Var from_state =
+      module.from_hidden.forward(module.hidden_norm.forward(previous));
+  // Блок продолжает нумерацию слоёв: от номера зависят окно и основание
+  // поворота, а не только имена параметров.
+  const Var mixed =
+      module.block.forward(autograd::add(from_token, from_state), 0, nullptr,
+                           config_.n_layers + depth - 1, nullptr, nullptr);
+  return module.out_norm.forward(mixed);
 }
 
 Var Model::project_logits(const Var& hidden) const {
@@ -2099,8 +2155,9 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   const bool want_trace =
       config_.moe_experts != 0 &&
       (config_.moe_balance_coef > 0.0f || stats != nullptr || track_loads);
-  const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
-                             want_trace ? &trace : nullptr);
+  const Var hidden = hidden_states(ids, batch, seq, 0, nullptr, stats,
+                                   want_trace ? &trace : nullptr);
+  const Var logits = output_logits(hidden);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
   const Var flat = autograd::reshape(
@@ -2153,6 +2210,52 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
     // сравнивать прогоны надо по одной и той же величине.
     total = autograd::add(total, autograd::mul_scalar(autograd::z_loss(flat),
                                                       config_.z_loss_coef));
+  }
+
+  // Модули MTP: потеря глубины k — перекрёстная энтропия предсказания токена
+  // i + k + 1 по состоянию позиции i, где в модуль подмешан настоящий токен
+  // i + k. В окне из seq токенов основная модель берёт позиции 0..seq-2, а
+  // глубина k — только 0..seq-2-k: цель i + k + 1 обязана лежать в окне. Длина
+  // каждой следующей глубины на один короче, и предыдущее состояние
+  // обрезается до неё.
+  if (!mtp_.empty()) {
+    LLM_CHECK_MSG(seq >= config_.mtp_depth + 2,
+                  "окно " << seq << " короче глубины MTP " << config_.mtp_depth
+                          << " + 2: у самого дальнего модуля не осталось бы "
+                             "ни одной цели");
+    Var previous = hidden;
+    Var mtp_total;
+    for (int64_t depth = 1; depth <= config_.mtp_depth; ++depth) {
+      const int64_t length = seq - 1 - depth;
+      std::vector<int32_t> shifted;
+      std::vector<int32_t> aims;
+      shifted.reserve(static_cast<std::size_t>(batch * length));
+      aims.reserve(static_cast<std::size_t>(batch * length));
+      for (int64_t item = 0; item < batch; ++item) {
+        for (int64_t position = 0; position < length; ++position) {
+          shifted.push_back(
+              ids[static_cast<std::size_t>(item * seq + position + depth)]);
+          aims.push_back(
+              ids[static_cast<std::size_t>(item * seq + position + depth + 1)]);
+        }
+      }
+      const Var cut = autograd::slice(previous, 1, 0, length);
+      previous = mtp_hidden(depth, cut, shifted, batch, length);
+      const Var depth_logits = output_logits(previous);
+      const Var depth_loss = autograd::cross_entropy(
+          autograd::reshape(depth_logits,
+                            Shape({batch * length, config_.vocab_size})),
+          aims);
+      mtp_total =
+          depth == 1 ? depth_loss : autograd::add(mtp_total, depth_loss);
+    }
+    const float mean_scale = 1.0f / static_cast<float>(config_.mtp_depth);
+    if (stats != nullptr) {
+      stats->mtp_cross_entropy = *mtp_total.value().data() * mean_scale;
+    }
+    total = autograd::add(
+        total,
+        autograd::mul_scalar(mtp_total, config_.mtp_loss_coef * mean_scale));
   }
 
   if (track_loads && !trace.empty()) {
@@ -2343,6 +2446,16 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
   if (!config_.tie_embeddings) {
     lm_head_.collect("lm_head", &result, prepared);
   }
+  for (std::size_t depth = 0; depth < mtp_.size(); ++depth) {
+    const std::string prefix = "mtp" + std::to_string(depth + 1);
+    mtp_[depth].embed_norm.collect(prefix + ".embed_norm", &result);
+    mtp_[depth].hidden_norm.collect(prefix + ".hidden_norm", &result);
+    mtp_[depth].from_embedding.collect(prefix + ".from_embedding", &result,
+                                       prepared);
+    mtp_[depth].from_hidden.collect(prefix + ".from_hidden", &result, prepared);
+    mtp_[depth].block.collect(prefix + ".block", &result, prepared);
+    mtp_[depth].out_norm.collect(prefix + ".out_norm", &result);
+  }
   return result;
 }
 
@@ -2350,6 +2463,9 @@ void Model::enable_lora(const LoraConfig& config) {
   LLM_CHECK_MSG(!weights_quantized_only(),
                 "у модели нет float-весов (режим kInt8Only/kInt8WithTable): "
                 "адаптеры LoRA вплавлять не во что");
+  LLM_CHECK_MSG(mtp_.empty(),
+                "дообучение адаптерами для модели с модулями MTP не описано: "
+                "модули остались бы обучаемыми вне адаптеров");
   Rng rng(config.seed);
 
   // Сначала замораживается всё, потом навешиваются адаптеры. Порядок важен:

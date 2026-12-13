@@ -44,6 +44,29 @@ void ModelConfig::validate() const {
                   "размерность головы " << head_dim() << " должна быть чётной");
   }
 
+  // MTP: глубина без веса потери и вес без глубины — два способа написать «MTP
+  // включён» так, что он ничего не делает или ничего не учит.
+  LLM_CHECK_MSG(mtp_depth >= 0, "глубина MTP " << mtp_depth << " отрицательна");
+  LLM_CHECK_MSG(
+      std::isfinite(mtp_loss_coef) && mtp_loss_coef >= 0.0f,
+      "вес потери MTP " << mtp_loss_coef << " отрицателен или не конечен");
+  if (mtp_depth == 0) {
+    LLM_CHECK_MSG(mtp_loss_coef == 0.0f,
+                  "задан вес потери MTP " << mtp_loss_coef
+                                          << ", а модулей нет (mtp_depth = 0)");
+  } else {
+    LLM_CHECK_MSG(mtp_loss_coef > 0.0f,
+                  "модулей MTP " << mtp_depth
+                                 << ", а вес их потери нулевой: они ничему "
+                                    "не учились бы");
+    // Модуль k смотрит на k токенов вперёд, а целью берёт токен i + k + 1 из
+    // окна: для самой короткой потери нужна хотя бы одна позиция.
+    LLM_CHECK_MSG(max_seq_len >= mtp_depth + 2,
+                  "окно " << max_seq_len << " слишком мало для глубины MTP "
+                          << mtp_depth << ": нужно не меньше "
+                          << mtp_depth + 2);
+  }
+
   // Внимание со скрытым представлением. Проверяется в обе стороны, как и
   // разреженный FFN: поля без включения ни на что не влияют, а включение без
   // размерностей не посчитается.
@@ -543,6 +566,19 @@ int64_t ModelConfig::parameter_count() const {
     }
   }
   total += norm_parameter_count();  // финальная нормировка
+
+  // Модули MTP: две нормировки, две матрицы d x d (вклад эмбеддинга и
+  // предыдущего состояния — вместе матрица d x 2d), полный блок обычного
+  // внимания с FFN по тому же правилу слоёв, что у основных (номер слоя
+  // продолжает счёт), и нормировка перед общей головой.
+  for (int64_t depth = 0; depth < mtp_depth; ++depth) {
+    const int64_t layer = n_layers + depth;
+    total += 2 * norm_parameter_count() + 2 * d_model * d_model;
+    total += block_norms;
+    total += layer_is_sparse(layer) ? sparse_ffn_weights : ffn_weights;
+    total += attention + qk_norm_parameter_count() + sink_parameter_count();
+    total += norm_parameter_count();
+  }
   return total;
 }
 
@@ -650,6 +686,9 @@ std::string ModelConfig::to_string() const {
   }
   if (scale_embeddings) {
     oss << " embed_scale";
+  }
+  if (mtp_depth != 0) {
+    oss << " mtp=" << mtp_depth << "x" << mtp_loss_coef;
   }
   if (mla()) {
     oss << " mla=" << mla_kv_rank << "/" << mla_q_rank
@@ -815,6 +854,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.moe_routed_scale == rhs.moe_routed_scale &&
          lhs.moe_bias_rate == rhs.moe_bias_rate &&
          lhs.moe_shared_gate == rhs.moe_shared_gate &&
+         lhs.mtp_depth == rhs.mtp_depth &&
+         lhs.mtp_loss_coef == rhs.mtp_loss_coef &&
          lhs.mla_kv_rank == rhs.mla_kv_rank &&
          lhs.mla_q_rank == rhs.mla_q_rank &&
          lhs.mla_nope_dim == rhs.mla_nope_dim &&

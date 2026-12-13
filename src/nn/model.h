@@ -718,6 +718,19 @@ class Block {
   bool sparse_ = false;
 };
 
+// Модуль предсказания нескольких токенов. Состав и порядок — у mtp_depth в
+// ModelConfig. Вклад эмбеддинга и вклад предыдущего состояния — две матрицы
+// d x d: сумма их результатов равна одной матрице d x 2d на склейке (у vLLM это
+// eh_proj, эмбеддинг первым), а склейки как операции у нас нет.
+struct MtpModule {
+  Norm embed_norm;
+  Norm hidden_norm;
+  Linear from_embedding;
+  Linear from_hidden;
+  Block block;
+  Norm out_norm;
+};
+
 class Model {
  public:
   Model(const ModelConfig& config, uint64_t seed,
@@ -747,6 +760,29 @@ class Model {
   autograd::Var project_logits(const autograd::Var& hidden) const;
 
   const ModelConfig& config() const { return config_; }
+
+  // Скрытое состояние основной модели ПОСЛЕ последней нормировки, до выходной
+  // проекции: (batch, seq, d_model). Это и есть «предыдущее состояние» для
+  // первого модуля MTP.
+  autograd::Var hidden_states(const std::vector<int32_t>& ids, int64_t batch,
+                              int64_t seq, int64_t position_offset = 0,
+                              KvCache* cache = nullptr,
+                              ForwardStats* stats = nullptr,
+                              RouterTrace* trace = nullptr) const;
+
+  // Выходная проекция с мягким пределом логитов, если он задан: то, что стоит
+  // между скрытым состоянием и логитами и у основной модели, и у модулей MTP.
+  autograd::Var output_logits(const autograd::Var& hidden) const;
+
+  // Модуль MTP номер depth (с единицы). previous — скрытое состояние
+  // предыдущей глубины, ids — токены, чьи эмбеддинги подмешиваются: в позиции
+  // i это токен, стоящий в тексте на depth позиций правее позиции, о которой
+  // говорит previous. Обе величины одной длины seq; результат — скрытое
+  // состояние этой глубины после нормировки, (batch, seq, d_model).
+  // Вызывающий отвечает за выравнивание: именно оно — главное место ошибки.
+  autograd::Var mtp_hidden(int64_t depth, const autograd::Var& previous,
+                           const std::vector<int32_t>& ids, int64_t batch,
+                           int64_t seq) const;
 
   // ids — batch * seq идентификаторов в порядке (батч, позиция).
   // Возвращает логиты формы (batch, seq, vocab).
@@ -889,6 +925,8 @@ class Model {
   autograd::Var token_embedding_;
   autograd::Var position_embedding_;  // только при обучаемых позициях
   std::vector<Block> blocks_;
+  // Модули MTP; пусто при mtp_depth = 0.
+  std::vector<MtpModule> mtp_;
   // Числа назначений экспертам по разреженным слоям (по порядку слоёв),
   // накопленные обучающими проходами. Изменяемое, потому что loss() — const, а
   // накапливать надо в нём: так тренеру не нужно знать про след роутера.

@@ -192,6 +192,20 @@ std::vector<ModelConfig> all_variants() {
   mla_direct.mla_score_multiplier = 1.3f;
   variants.push_back(mla_direct);
 
+  // Предсказание нескольких токенов: один и два модуля. Окно базовой
+  // конфигурации (12) покрывает глубину + 2, а обучающие тесты берут окна 6
+  // и 8.
+  ModelConfig mtp_one = base_config();
+  mtp_one.mtp_depth = 1;
+  mtp_one.mtp_loss_coef = 0.3f;
+  variants.push_back(mtp_one);
+
+  ModelConfig mtp_two = base_config();
+  mtp_two.mtp_depth = 2;
+  mtp_two.mtp_loss_coef = 0.5f;
+  mtp_two.tie_embeddings = false;
+  variants.push_back(mtp_two);
+
   // Растяжение позиций — три приёма. Весов оно не добавляет вовсе, зато меняет
   // ответы, поэтому через подсчёт параметров и чекпоинт все три обязаны
   // проходить.
@@ -375,8 +389,11 @@ LLM_TEST(Variants, EveryVariantStartsNearUniform) {
     Model model(variants[v], 17);
     const Var loss =
         model.loss(random_ids(4 * 8, variants[v].vocab_size, 5), 4, 8);
+    // У MTP к потере основной модели прибавляется вес * средняя потеря
+    // модулей, и на старте та тоже около log(vocab): всего (1 + вес) * log.
     const double expected =
-        std::log(static_cast<double>(variants[v].vocab_size));
+        std::log(static_cast<double>(variants[v].vocab_size)) *
+        (1.0 + (variants[v].mtp_depth > 0 ? variants[v].mtp_loss_coef : 0.0));
     LLM_CHECK_MSG(std::fabs(*loss.value().data() - expected) < 0.2,
                   variants[v].to_string()
                       << ": начальные потери " << *loss.value().data()

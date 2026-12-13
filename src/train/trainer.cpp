@@ -199,6 +199,11 @@ void print_diagnostics(const nn::ForwardStats& stats,
   if (stats.moe_balance != 0.0f) {
     std::printf("  неравномерность роутера %.3f\n", stats.moe_balance);
   }
+  // Потеря модулей MTP — без веса; ноль означает, что модулей нет. Основная
+  // перекрёстная энтропия выше от них не зависит.
+  if (stats.mtp_cross_entropy != 0.0f) {
+    std::printf("  потеря модулей MTP %.4f\n", stats.mtp_cross_entropy);
+  }
   std::printf("\n");
 }
 
@@ -244,6 +249,7 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
   double entropy_total = 0.0;
   double log_z_total = 0.0;
   double balance_total = 0.0;
+  double mtp_total = 0.0;
   std::vector<double> quarter_totals(4, 0.0);
   nn::ForwardStats last_batch_stats;
 
@@ -263,6 +269,7 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
       entropy_total += batch_stats.prediction_entropy;
       log_z_total += batch_stats.log_z;
       balance_total += batch_stats.moe_balance;
+      mtp_total += batch_stats.mtp_cross_entropy;
       for (std::size_t i = 0; i < batch_stats.loss_by_quarter.size() && i < 4;
            ++i) {
         quarter_totals[i] += batch_stats.loss_by_quarter[i];
@@ -283,6 +290,7 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
     // она зависит от текста — на одном батче эксперты могут разложиться ровнее,
     // чем на другом, — и по одному батчу о схлопывании судить нельзя.
     stats->moe_balance = static_cast<float>(balance_total / denominator);
+    stats->mtp_cross_entropy = static_cast<float>(mtp_total / denominator);
     stats->loss_by_quarter.clear();
     for (std::size_t i = 0; i < 4; ++i) {
       stats->loss_by_quarter.push_back(
