@@ -1,6 +1,16 @@
 // Перенос модели HuggingFace в наш формат.
 //
-// Запуск: import_hf <каталог модели> <выход.llmw> [окно]
+// Запуск: import_hf <каталог модели> <выход.llmw | выход.llmq> [окно]
+//
+// Расширение выхода выбирает формат:
+//   .llmw — float-чекпоинт (4 байта на вес). Модель собирается в памяти целиком
+//           во float, то есть нужно столько оперативной памяти, сколько весит
+//           модель в float.
+//   .llmq — квантованный чекпоинт (1.125 байта на вес). Модель собирается БЕЗ
+//           float-матриц: каждая матрица квантуется на лету, пока читается из
+//           файла HuggingFace. Пик памяти — порядка размера самого результата,
+//           и это единственный способ превратить модель, которая не помещается
+//           в память во float, во что-то запускаемое.
 //
 // Каталог — тот, что лежит в репозитории модели: config.json рядом с
 // model.safetensors. Окно по умолчанию 512; брать объявленное моделью
@@ -27,6 +37,11 @@
 #include "serialize/safetensors.h"
 
 namespace {
+
+bool ends_with(const std::string& text, const std::string& suffix) {
+  return text.size() >= suffix.size() &&
+         text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 
 bool exists(const std::string& path) {
   std::ifstream file(path.c_str(), std::ios::binary);
@@ -70,7 +85,7 @@ int main(int argc, char** argv) {
 namespace {
 
 int run(int argc, char** argv) {
-  const char* const usage = "<каталог модели> <выход.llmw> [окно]";
+  const char* const usage = "<каталог модели> <выход.llmw|выход.llmq> [окно]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
@@ -129,7 +144,10 @@ int run(int argc, char** argv) {
 
   // Зерно не важно: все веса будут перезаписаны. Важно, что модель создаётся
   // по прочитанной конфигурации, а не по какой-нибудь похожей.
-  llm::nn::Model model(config.model, 1);
+  const bool quantized_output = ends_with(output, ".llmq");
+  llm::nn::Model model(config.model, 1,
+                       quantized_output ? llm::nn::WeightStorage::kInt8Only
+                                        : llm::nn::WeightStorage::kFloat);
   const llm::serialize::HfImportReport report =
       llm::serialize::import_hf_weights(file, config, &model);
 
@@ -152,7 +170,15 @@ int run(int argc, char** argv) {
     }
   }
 
-  llm::serialize::save_checkpoint(output, &model, 0);
+  if (quantized_output) {
+    const llm::nn::Model::WeightBytes bytes = model.weight_bytes();
+    std::printf("веса в памяти: float %.1f МБ + квантованные %.1f МБ\n",
+                static_cast<double>(bytes.float_bytes) / 1048576.0,
+                static_cast<double>(bytes.quantized_bytes) / 1048576.0);
+    llm::serialize::save_quantized_checkpoint(output, &model, 0);
+  } else {
+    llm::serialize::save_checkpoint(output, &model, 0);
+  }
   std::printf("записано: %s\n", output.c_str());
 
   if (config.eos_token_id >= 0) {

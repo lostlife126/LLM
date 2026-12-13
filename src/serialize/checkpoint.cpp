@@ -5,12 +5,18 @@
 #include <vector>
 
 #include "core/check.h"
+#include "core/int8.h"
 
 namespace llm {
 namespace serialize {
 namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
+// Квантованный чекпоинт: тот же заголовок и та же конфигурация, но матрицы
+// хранятся квантованными, а не float. Отдельная метка, чтобы загрузка не
+// принимала один формат за другой: float-загрузчик, встретив квантованную
+// запись, прочитал бы байты значений как числа с плавающей точкой.
+const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
 const uint32_t kVersion = 18;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
@@ -271,9 +277,12 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
 
 // Возвращает версию формата: она нужна дальше, чтобы решить, есть ли в файле
 // поля архитектурных развилок.
-uint32_t read_header(std::ifstream* file, const std::string& path) {
-  LLM_CHECK_MSG(read_pod<uint32_t>(file, path) == kMagic,
+uint32_t read_header(std::ifstream* file, const std::string& path,
+                     bool* quantized) {
+  const uint32_t magic = read_pod<uint32_t>(file, path);
+  LLM_CHECK_MSG(magic == kMagic || magic == kQuantizedMagic,
                 "файл " << path << " не является чекпоинтом");
+  *quantized = magic == kQuantizedMagic;
   const uint32_t version = read_pod<uint32_t>(file, path);
   LLM_CHECK_MSG(version >= 1 && version <= kVersion,
                 "версия чекпоинта "
@@ -321,16 +330,93 @@ void save_checkpoint(const std::string& path, nn::Model* model, int64_t step) {
 nn::ModelConfig read_config(const std::string& path) {
   std::ifstream file(path.c_str(), std::ios::binary);
   LLM_CHECK_MSG(file.good(), "не удалось открыть: " << path);
-  const uint32_t version = read_header(&file, path);
+  bool quantized = false;
+  const uint32_t version = read_header(&file, path, &quantized);
   return read_config_body(&file, path, version);
 }
+
+namespace {
+
+// Читает запись float-тензора в слот. Слот либо float (читается прямо в его
+// тензор), либо квантованная матрица (читается во временный float-тензор,
+// квантуется и освобождается: float-копия живёт ровно столько, сколько
+// занимает одна эта матрица, а не вся модель).
+void read_float_entry(std::ifstream* file, const std::string& path,
+                      const nn::NamedParameter& slot, const std::string& name) {
+  const bool quantized = slot.quantized != nullptr;
+  const uint32_t expected_rank =
+      quantized ? 2u : static_cast<uint32_t>(slot.value->value().rank());
+  const uint32_t rank = read_pod<uint32_t>(file, path);
+  LLM_CHECK_MSG(rank == expected_rank,
+                "у параметра " << name << " в файле ранг " << rank);
+  std::vector<int64_t> sizes(rank, 0);
+  for (uint32_t axis = 0; axis < rank; ++axis) {
+    sizes[axis] = read_pod<int64_t>(file, path);
+    const int64_t expected =
+        quantized ? (axis == 0 ? slot.depth : slot.width)
+                  : slot.value->value().dim(static_cast<int>(axis));
+    LLM_CHECK_MSG(sizes[axis] == expected,
+                  "у параметра " << name << " разошлась ось " << axis);
+  }
+
+  if (quantized) {
+    Tensor matrix = Tensor::uninitialized(Shape({sizes[0], sizes[1]}));
+    file->read(reinterpret_cast<char*>(matrix.data()),
+               static_cast<std::streamsize>(matrix.numel() * sizeof(float)));
+    LLM_CHECK_MSG(file->good(),
+                  "файл " << path << " оборвался на параметре " << name);
+    nn::assign_weight(slot, matrix, name);
+    return;
+  }
+
+  // Та же проверка, что и при записи. Читается сплошной кусок длиной в numel,
+  // и для разреженного вида это означало бы запись мимо: часть значений легла
+  // бы в чужие ячейки, а часть весов осталась бы прежней. Молча — формы-то
+  // совпали.
+  Tensor& value = slot.value->value();
+  LLM_CHECK_MSG(value.is_contiguous(),
+                "параметр " << name << " лежит не сплошным куском");
+  file->read(reinterpret_cast<char*>(value.data()),
+             static_cast<std::streamsize>(value.numel() * sizeof(float)));
+  LLM_CHECK_MSG(file->good(),
+                "файл " << path << " оборвался на параметре " << name);
+}
+
+// Читает запись уже квантованной матрицы прямо в хранилище слота, без
+// промежуточного float: значения и масштабы ложатся туда, где будут жить.
+void read_quantized_entry(std::ifstream* file, const std::string& path,
+                          const nn::NamedParameter& slot,
+                          const std::string& name) {
+  const int64_t depth = read_pod<int64_t>(file, path);
+  const int64_t width = read_pod<int64_t>(file, path);
+  LLM_CHECK_MSG(depth == slot.depth && width == slot.width,
+                "у параметра " << name << " в файле матрица " << depth << " x "
+                               << width << ", а слоту нужна " << slot.depth
+                               << " x " << slot.width);
+  Int8Weights& target = *slot.quantized;
+  target.depth = depth;
+  target.width = width;
+  target.values.assign(static_cast<std::size_t>(depth * width), 0);
+  target.scales.assign(static_cast<std::size_t>(width * quant_blocks(depth)),
+                       0.0f);
+  file->read(reinterpret_cast<char*>(target.values.data()),
+             static_cast<std::streamsize>(target.values.size()));
+  file->read(
+      reinterpret_cast<char*>(target.scales.data()),
+      static_cast<std::streamsize>(target.scales.size() * sizeof(float)));
+  LLM_CHECK_MSG(file->good(),
+                "файл " << path << " оборвался на параметре " << name);
+}
+
+}  // namespace
 
 int64_t load_checkpoint(const std::string& path, nn::Model* model) {
   LLM_CHECK(model != nullptr);
   std::ifstream file(path.c_str(), std::ios::binary);
   LLM_CHECK_MSG(file.good(), "не удалось открыть: " << path);
 
-  const uint32_t version = read_header(&file, path);
+  bool quantized = false;
+  const uint32_t version = read_header(&file, path, &quantized);
   const nn::ModelConfig stored = read_config_body(&file, path, version);
   const nn::ModelConfig& current = model->config();
   // Сравнение по всем полям, а не по to_string(): та показывает только форму
@@ -341,7 +427,26 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
                     << stored.to_string()
                     << "\n  в памяти: " << current.to_string());
 
+  // Квантованный файл читается ТОЛЬКО в модель без float-весов. В обычную он
+  // не загрузится не потому, что нельзя — а потому, что результат был бы
+  // обманом: float-вес, восстановленный из восьми разрядов, выглядел бы
+  // исходным, и по нему можно было бы начать обучение, не заметив потери.
+  LLM_CHECK_MSG(!quantized || model->weights_quantized_only(),
+                "файл " << path
+                        << " — квантованный чекпоинт, а модель в памяти "
+                           "обычная: float-весов из него не получить. "
+                           "Создайте модель с WeightStorage::kInt8Only");
+
   const int64_t step = read_pod<int64_t>(&file, path);
+  if (quantized) {
+    // Размер блока — часть формата: масштаб относится к блоку из стольких
+    // весов, и файл, записанный с другим размером, при чтении по нашему дал бы
+    // связные числа и неверные ответы.
+    const int32_t block = read_pod<int32_t>(&file, path);
+    LLM_CHECK_MSG(block == static_cast<int32_t>(kQuantBlock),
+                  "файл " << path << " записан с блоком квантования " << block
+                          << ", а эта сборка читает " << kQuantBlock);
+  }
   const uint32_t count = read_pod<uint32_t>(&file, path);
 
   // Слоты, а не parameters(): у модели kInt8Only float-весов нет, и часть
@@ -357,51 +462,103 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
     LLM_CHECK_MSG(name == parameters[i].name,
                   "порядок параметров разошёлся: в файле '"
                       << name << "', ожидался '" << parameters[i].name << "'");
-
     const nn::NamedParameter& slot = parameters[i];
-    const bool quantized = slot.quantized != nullptr;
-    const uint32_t expected_rank =
-        quantized ? 2u : static_cast<uint32_t>(slot.value->value().rank());
-    const uint32_t rank = read_pod<uint32_t>(&file, path);
-    LLM_CHECK_MSG(rank == expected_rank,
-                  "у параметра " << name << " в файле ранг " << rank);
-    std::vector<int64_t> sizes(rank, 0);
-    for (uint32_t axis = 0; axis < rank; ++axis) {
-      sizes[axis] = read_pod<int64_t>(&file, path);
-      const int64_t expected =
-          quantized ? (axis == 0 ? slot.depth : slot.width)
-                    : slot.value->value().dim(static_cast<int>(axis));
-      LLM_CHECK_MSG(sizes[axis] == expected,
-                    "у параметра " << name << " разошлась ось " << axis);
-    }
 
-    if (quantized) {
-      // Матрица читается во временный float-тензор, квантуется и
-      // освобождается: float-копия живёт ровно столько, сколько занимает
-      // одна эта матрица, а не вся модель.
-      Tensor matrix = Tensor::uninitialized(Shape({sizes[0], sizes[1]}));
-      file.read(reinterpret_cast<char*>(matrix.data()),
-                static_cast<std::streamsize>(matrix.numel() * sizeof(float)));
-      LLM_CHECK_MSG(file.good(),
-                    "файл " << path << " оборвался на параметре " << name);
-      nn::assign_weight(slot, matrix, name);
+    if (!quantized) {
+      read_float_entry(&file, path, slot, name);
       continue;
     }
-
-    // Та же проверка, что и при записи. Читается сплошной кусок длиной в
-    // numel, и для разреженного вида это означало бы запись мимо: часть
-    // значений легла бы в чужие ячейки, а часть весов осталась бы прежней.
-    // Молча — формы-то совпали.
-    Tensor& value = slot.value->value();
-    LLM_CHECK_MSG(value.is_contiguous(),
-                  "параметр " << name << " лежит не сплошным куском");
-    file.read(reinterpret_cast<char*>(value.data()),
-              static_cast<std::streamsize>(value.numel() * sizeof(float)));
-    LLM_CHECK_MSG(file.good(),
-                  "файл " << path << " оборвался на параметре " << name);
+    // Квантованный файл: перед каждой записью байт вида, и он обязан совпасть
+    // с видом слота. Расхождение — другая модель или другой список квантуемых
+    // матриц, и молча читать нельзя: байты значений пошли бы как float.
+    const uint8_t kind = read_pod<uint8_t>(&file, path);
+    const bool slot_is_quantized = slot.quantized != nullptr;
+    LLM_CHECK_MSG(kind <= 1, "у параметра " << name
+                                            << " неизвестный вид записи "
+                                            << static_cast<int>(kind));
+    LLM_CHECK_MSG((kind == 1) == slot_is_quantized,
+                  "у параметра "
+                      << name << " в файле "
+                      << (kind == 1 ? "квантованная" : "float")
+                      << " запись, а слот "
+                      << (slot_is_quantized ? "квантованный" : "float"));
+    if (kind == 1) {
+      read_quantized_entry(&file, path, slot, name);
+    } else {
+      read_float_entry(&file, path, slot, name);
+    }
   }
   model->finish_loading();
   return step;
+}
+
+void save_quantized_checkpoint(const std::string& path, nn::Model* model,
+                               int64_t step) {
+  LLM_CHECK(model != nullptr);
+  LLM_CHECK_MSG(model->weights_quantized_only(),
+                "квантованный чекпоинт пишется из модели без float-весов "
+                "(WeightStorage::kInt8Only): у обычной модели нет единого "
+                "списка квантуемых матриц, а угадывать его здесь значило бы "
+                "записать то, чего модель не считает. Загрузите float-файл в "
+                "модель kInt8Only и сохраните её");
+  std::ofstream file(path.c_str(), std::ios::binary);
+  LLM_CHECK_MSG(file.good(), "не удалось открыть для записи: " << path);
+
+  write_pod<uint32_t>(&file, kQuantizedMagic);
+  write_pod<uint32_t>(&file, kVersion);
+  write_pod<uint32_t>(&file, kEndianMarker);
+  write_pod<float>(&file, kFloatMarker);
+  write_config(&file, model->config());
+  write_pod<int64_t>(&file, step);
+  write_pod<int32_t>(&file, static_cast<int32_t>(kQuantBlock));
+
+  const std::vector<nn::NamedParameter> slots = model->weight_slots();
+  write_pod<uint32_t>(&file, static_cast<uint32_t>(slots.size()));
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    const nn::NamedParameter& slot = slots[i];
+    write_string(&file, slot.name);
+    if (slot.quantized != nullptr) {
+      const Int8Weights& weights = *slot.quantized;
+      LLM_CHECK_MSG(
+          weights.depth == slot.depth && weights.width == slot.width &&
+              static_cast<int64_t>(weights.values.size()) ==
+                  slot.depth * slot.width,
+          "матрица " << slot.name << " не загружена: сохранять нечего");
+      write_pod<uint8_t>(&file, 1);
+      write_pod<int64_t>(&file, weights.depth);
+      write_pod<int64_t>(&file, weights.width);
+      file.write(reinterpret_cast<const char*>(weights.values.data()),
+                 static_cast<std::streamsize>(weights.values.size()));
+      file.write(
+          reinterpret_cast<const char*>(weights.scales.data()),
+          static_cast<std::streamsize>(weights.scales.size() * sizeof(float)));
+    } else {
+      const Tensor& value = slot.value->value();
+      LLM_CHECK(value.is_contiguous());
+      write_pod<uint8_t>(&file, 0);
+      write_pod<uint32_t>(&file, static_cast<uint32_t>(value.rank()));
+      for (int axis = 0; axis < value.rank(); ++axis) {
+        write_pod<int64_t>(&file, value.dim(axis));
+      }
+      file.write(reinterpret_cast<const char*>(value.data()),
+                 static_cast<std::streamsize>(value.numel() * sizeof(float)));
+    }
+  }
+  LLM_CHECK_MSG(file.good(), "ошибка записи в " << path);
+
+  // weight_slots() объявил подготовленные копии недействительными — в том
+  // числе квантованную выходную проекцию, построенную из таблицы. Без этой
+  // строки модель, которую только что сохранили, продолжила бы работать с
+  // потерянной проекцией.
+  model->finish_loading();
+}
+
+bool checkpoint_is_quantized(const std::string& path) {
+  std::ifstream file(path.c_str(), std::ios::binary);
+  LLM_CHECK_MSG(file.good(), "не удалось открыть: " << path);
+  bool quantized = false;
+  read_header(&file, path, &quantized);
+  return quantized;
 }
 
 }  // namespace serialize

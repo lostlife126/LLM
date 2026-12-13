@@ -1,7 +1,16 @@
 // Генерация текста обученной моделью.
 //
 // Запуск:
-//   generate <чекпоинт.llmw> <словарь> ["затравка"] [токенов] [температура]
+//   generate <чекпоинт.llmw|.llmq> <словарь> ["затравка"] [токенов]
+//   [температура]
+//            [int8]
+//
+// Чекпоинт бывает float (.llmw) и квантованный (.llmq); вид определяется по
+// метке в файле, а не по имени. Квантованный читается в модель без float-весов.
+// Последний необязательный аргумент int8 загружает и float-файл так же — сразу
+// в квантованный вид: это даёт ту же экономию памяти при загрузке, а файл
+// остаётся прежним. В таком режиме сравнения скоростей (без кэша, половинная
+// разрядность) не делаются: float-весов, с которыми сравнивать, нет.
 //
 // Словарь бывает двух видов: наш .bpe и чужой tokenizer.json от модели
 // HuggingFace, перенесённой через import_hf. Вид определяется по имени файла.
@@ -37,12 +46,13 @@ bool ends_with(const std::string& text, const std::string& suffix) {
 
 int main(int argc, char** argv) {
   const char* const usage =
-      "<чекпоинт.llmw> <словарь.bpe> [\"затравка\"] [токенов] [температура]";
+      "<чекпоинт.llmw|.llmq> <словарь.bpe> [\"затравка\"] [токенов] "
+      "[температура] [int8]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
   }
-  bench::expect_at_most(argc, 5, usage);
+  bench::expect_at_most(argc, 6, usage);
   const std::string checkpoint_path = argv[1];
   const std::string vocab_path = argv[2];
   const std::string prompt_text = argc > 3 ? argv[3] : "The ";
@@ -51,6 +61,15 @@ int main(int argc, char** argv) {
   const float temperature =
       argc > 5 ? static_cast<float>(bench::parse_double(argv[5], "температура"))
                : 0.8f;
+  // Шестой аргумент — единственное допустимое слово int8; всё прочее отказ, а
+  // не молчаливое «обычный режим».
+  bool force_quantized = false;
+  if (argc > 6) {
+    LLM_CHECK_MSG(
+        std::string(argv[6]) == "int8",
+        "шестой аргумент '" << argv[6] << "' неизвестен: ожидалось " << "int8");
+    force_quantized = true;
+  }
 
   const bool foreign = ends_with(vocab_path, ".json");
 
@@ -87,7 +106,14 @@ int main(int argc, char** argv) {
 
   const llm::nn::ModelConfig config =
       llm::serialize::read_config(checkpoint_path);
-  llm::nn::Model model(config, 0);
+  // Квантованный файл читается только в модель без float-весов; float-файл —
+  // в любую, и в квантованный вид его грузит аргумент int8.
+  const bool quantized_model =
+      force_quantized ||
+      llm::serialize::checkpoint_is_quantized(checkpoint_path);
+  llm::nn::Model model(config, 0,
+                       quantized_model ? llm::nn::WeightStorage::kInt8Only
+                                       : llm::nn::WeightStorage::kFloat);
   const int64_t step = llm::serialize::load_checkpoint(checkpoint_path, &model);
 
   std::printf("модель: %s\n", config.to_string().c_str());
@@ -153,6 +179,20 @@ int main(int argc, char** argv) {
   std::printf("с кэшем:  %.1f токенов/с (%zu токенов за %.2f с)\n",
               static_cast<double>(result.tokens.size()) / result.seconds,
               result.tokens.size(), result.seconds);
+
+  // У модели без float-весов нечего сравнивать: ни прогона без кэша на обычных
+  // весах, ни половинной копии, ни квантованной копии рядом — она сама и есть
+  // квантованная. Сравнения скоростей ниже мерили бы либо отказ, либо то же
+  // самое с самим собой.
+  if (model.weights_quantized_only()) {
+    const llm::nn::Model::WeightBytes bytes = model.weight_bytes();
+    std::printf(
+        "веса в памяти: float %.1f МБ + квантованные %.1f МБ (модель без "
+        "float-весов)\n",
+        static_cast<double>(bytes.float_bytes) / 1048576.0,
+        static_cast<double>(bytes.quantized_bytes) / 1048576.0);
+    return 0;
+  }
 
   // Тот же прогон без кэша — чтобы разница была видна, а не заявлена. На
   // большой модели он занял бы вдвое больше самой генерации и показал бы ровно

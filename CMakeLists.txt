@@ -149,6 +149,8 @@ add_executable(quant_quality apps/quant_quality.cpp)
 target_link_libraries(quant_quality PRIVATE llm_core)
 add_executable(load_peak apps/load_peak.cpp)
 target_link_libraries(load_peak PRIVATE llm_core)
+add_executable(quantize_checkpoint apps/quantize_checkpoint.cpp)
+target_link_libraries(quantize_checkpoint PRIVATE llm_core)
 
 add_executable(bench_qk apps/bench_qk.cpp)
 target_link_libraries(bench_qk PRIVATE llm_core)

@@ -18,6 +18,7 @@
 #include "nn/kv_cache.h"
 #include "nn/model.h"
 #include "ops/rope.h"
+#include "serialize/checkpoint.h"
 #include "serialize/hf_config.h"
 #include "serialize/hf_import.h"
 #include "serialize/safetensors.h"
@@ -2714,6 +2715,32 @@ LLM_TEST(Hf, WeightsImportStraightIntoAModelWithoutFloatMatrices) {
       }
     }
     LLM_CHECK_MSG(anything_nonzero, "логиты нулевые — сверять нечего");
+
+    // И замыкание круга: импортированное записывается квантованным файлом и
+    // читается обратно в такую же модель. Это тот самый конвейер import_hf ->
+    // generate, пройденный целиком, а не по частям.
+    const std::string saved = std::string(paths[c]) + ".llmq";
+    llm::serialize::save_quantized_checkpoint(saved, &only, 0);
+    llm::nn::Model reloaded(read.model, 1, llm::nn::WeightStorage::kInt8Only);
+    llm::serialize::load_checkpoint(saved, &reloaded);
+    llm::nn::KvCache cache_again(read.model, 1);
+    llm::nn::KvCache cache_saved(read.model, 1);
+    for (int step = 0; step < 4; ++step) {
+      const std::vector<int32_t> id(
+          1, static_cast<int32_t>((step * 3 + 1) % read.model.vocab_size));
+      const llm::Tensor a =
+          only.forward_last(id, 1, 1, cache_again.length(), &cache_again)
+              .value();
+      const llm::Tensor b =
+          reloaded.forward_last(id, 1, 1, cache_saved.length(), &cache_saved)
+              .value();
+      for (int64_t i = 0; i < a.numel(); ++i) {
+        LLM_CHECK_MSG(a.data()[i] == b.data()[i],
+                      "конфигурация " << c << ": после записи на диск и "
+                                      << "чтения логит " << i << " разошёлся");
+      }
+    }
+    std::remove(saved.c_str());
     std::remove(paths[c]);
   }
 }

@@ -14,10 +14,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "autograd/node.h"
+#include "core/check.h"
 #include "core/int8.h"
 #include "core/random.h"
 #include "gradcheck.h"
@@ -488,4 +491,238 @@ LLM_TEST(Int8Only, WeightBytesAreTheFloatRestPlusTheQuantisedMatrices) {
                     "у обычной модели prepare_inference копии не сделал");
     }
   }
+}
+
+// --- Квантованный чекпоинт на диске ------------------------------------------
+
+namespace {
+
+std::vector<char> read_bytes(const std::string& path) {
+  std::ifstream file(path.c_str(), std::ios::binary);
+  return std::vector<char>((std::istreambuf_iterator<char>(file)),
+                           std::istreambuf_iterator<char>());
+}
+
+void write_bytes(const std::string& path, const std::vector<char>& bytes) {
+  std::ofstream file(path.c_str(), std::ios::binary);
+  file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// Позиция первого вхождения образца в байтах файла; минус единица, если нет.
+long find_pattern(const std::vector<char>& bytes, const std::string& pattern) {
+  for (std::size_t i = 0; i + pattern.size() <= bytes.size(); ++i) {
+    if (std::equal(pattern.begin(), pattern.end(), bytes.begin() + i)) {
+      return static_cast<long>(i);
+    }
+  }
+  return -1;
+}
+
+}  // namespace
+
+LLM_TEST(Int8Only, QuantisedCheckpointRoundTripsBitForBit) {
+  // float-файл -> модель без float-весов -> квантованный файл -> такая же
+  // модель. Хранилище обязано совпасть побайтово, а логиты — до бита; причём
+  // исходная модель после записи ОБЯЗАНА остаться рабочей: обход слотов при
+  // записи сбрасывает квантованную выходную проекцию, и без достройки модель,
+  // которую только что сохранили, считала бы уже иначе.
+  ModelConfig untied = dense_config();
+  untied.tie_embeddings = false;
+  untied.validate();
+  ModelConfig shared = ModelConfig::moe_nano();
+  shared.moe_shared_hidden = 64;
+  shared.validate();
+  ModelConfig biased = dense_config();
+  biased.qk_norm = true;
+  biased.attention_qkv_bias = true;
+  biased.validate();
+
+  const ModelConfig configs[] = {dense_config(), untied, shared,
+                                 ModelConfig::qwen(), biased};
+  const char* const names[] = {"плотная", "без связанных эмбеддингов",
+                               "разреженная с общим экспертом", "гибридная",
+                               "со свободными членами"};
+  for (int c = 0; c < 5; ++c) {
+    const std::string float_path = write_checkpoint(configs[c], "q_source");
+    const std::string quantised_path = float_path + ".llmq";
+
+    Model first(configs[c], 0, WeightStorage::kInt8Only);
+    llm::serialize::load_checkpoint(float_path, &first);
+    llm::serialize::save_quantized_checkpoint(quantised_path, &first, 7);
+
+    Model second(configs[c], 0, WeightStorage::kInt8Only);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(quantised_path, &second),
+                 static_cast<int64_t>(7));
+
+    // Хранилище: каждый слот совпадает. Слоты берутся ПОСЛЕ записи: обход
+    // сбрасывает копию выходной проекции, и finish_loading ниже её достраивает.
+    std::vector<llm::nn::NamedParameter> a = first.weight_slots();
+    std::vector<llm::nn::NamedParameter> b = second.weight_slots();
+    LLM_CHECK(a.size() == b.size());
+    int quantised_slots = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (a[i].quantized != nullptr) {
+        ++quantised_slots;
+        LLM_CHECK_MSG(a[i].quantized->values == b[i].quantized->values &&
+                          a[i].quantized->scales == b[i].quantized->scales,
+                      names[c] << ": матрица " << a[i].name
+                               << " разошлась после записи и чтения");
+      } else {
+        LLM_CHECK_MSG(bitwise_equal(a[i].value->value(), b[i].value->value()),
+                      names[c] << ": параметр " << a[i].name << " разошёлся");
+      }
+    }
+    LLM_CHECK_MSG(quantised_slots > 0,
+                  "квантованных слотов нет — сверять нечего");
+    first.finish_loading();
+    second.finish_loading();
+
+    const std::vector<float> expected = decode(first, configs[c], 8);
+    const std::vector<float> actual = decode(second, configs[c], 8);
+    LLM_CHECK(expected.size() == actual.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      LLM_CHECK_MSG(expected[i] == actual[i],
+                    names[c] << ", логит " << i << " разошёлся");
+    }
+    std::remove(float_path.c_str());
+    std::remove(quantised_path.c_str());
+  }
+}
+
+LLM_TEST(Int8Only, ModelStaysUsableAfterItWasSaved) {
+  // Отдельно от круговой проверки, и не зря: там исходная модель после записи
+  // сверяется со второй, а вторая могла бы ошибаться так же. Здесь модель до
+  // записи и после обязана считать одно и то же до бита.
+  const ModelConfig config = dense_config();
+  const std::string float_path = write_checkpoint(config, "q_after");
+  const std::string quantised_path = float_path + ".llmq";
+
+  Model model(config, 0, WeightStorage::kInt8Only);
+  llm::serialize::load_checkpoint(float_path, &model);
+  const std::vector<float> before = decode(model, config, 6);
+  llm::serialize::save_quantized_checkpoint(quantised_path, &model, 0);
+  const std::vector<float> after = decode(model, config, 6);
+  LLM_CHECK(before.size() == after.size());
+  for (std::size_t i = 0; i < before.size(); ++i) {
+    LLM_CHECK_MSG(before[i] == after[i],
+                  "логит " << i << " изменился после сохранения модели");
+  }
+  std::remove(float_path.c_str());
+  std::remove(quantised_path.c_str());
+}
+
+LLM_TEST(Int8Only, QuantisedCheckpointIsSmallAndKnownByItsMark) {
+  const ModelConfig config = dense_config();
+  const std::string float_path = write_checkpoint(config, "q_size");
+  const std::string quantised_path = float_path + ".llmq";
+  Model model(config, 0, WeightStorage::kInt8Only);
+  llm::serialize::load_checkpoint(float_path, &model);
+  llm::serialize::save_quantized_checkpoint(quantised_path, &model, 0);
+
+  LLM_CHECK(!llm::serialize::checkpoint_is_quantized(float_path));
+  LLM_CHECK(llm::serialize::checkpoint_is_quantized(quantised_path));
+  // Конфигурация читается из квантованного файла так же, как из float.
+  LLM_CHECK(llm::serialize::read_config(quantised_path) == config);
+
+  const std::size_t float_size = read_bytes(float_path).size();
+  const std::size_t quantised_size = read_bytes(quantised_path).size();
+  // Порог по построению: матрицы дают в этой конфигурации около 3/4 всех
+  // значений и сжимаются в 3.56 раза, а таблица эмбеддингов остаётся float.
+  LLM_CHECK_MSG(quantised_size * 10 < float_size * 5,
+                "квантованный файл " << quantised_size << " байт не меньше "
+                                     << "половины float-файла " << float_size);
+  // Сторож: файл не пустой и не усечён до заголовка.
+  LLM_CHECK_MSG(quantised_size > float_size / 10,
+                "квантованный файл подозрительно мал");
+
+  // Обычную модель из него не заполнить, и записать квантованный файл из
+  // обычной модели нельзя.
+  Model plain(config, 0);
+  // Отказ проверяется ПО ПРИЧИНЕ, а не по самому факту: без этого явная
+  // проверка «квантованный файл — не в обычную модель» была бы избыточной
+  // защитой в глубину — загрузка упала бы позже на несовпадении вида записи, —
+  // и порча, убирающая её, проходила бы незамеченной. Так оно и вышло.
+  bool refused_for_the_right_reason = false;
+  try {
+    llm::serialize::load_checkpoint(quantised_path, &plain);
+  } catch (const llm::CheckFailure& error) {
+    refused_for_the_right_reason =
+        std::string(error.what())
+            .find(
+                "квантованный чекпоинт, а модель в "
+                "памяти обычная") != std::string::npos;
+  }
+  LLM_CHECK_MSG(refused_for_the_right_reason,
+                "загрузка в обычную модель отказала не по той причине");
+  LLM_EXPECT_THROWS(llm::serialize::save_quantized_checkpoint(
+      quantised_path + "2", &plain, 0));
+  std::remove((quantised_path + "2").c_str());
+  std::remove(float_path.c_str());
+  std::remove(quantised_path.c_str());
+}
+
+LLM_TEST(Int8Only, QuantisedCheckpointRefusesWhatItCannotTrust) {
+  const ModelConfig config = dense_config();
+  const std::string float_path = write_checkpoint(config, "q_bad");
+  const std::string good_path = float_path + ".llmq";
+  Model source(config, 0, WeightStorage::kInt8Only);
+  llm::serialize::load_checkpoint(float_path, &source);
+  llm::serialize::save_quantized_checkpoint(good_path, &source, 7);
+  const std::vector<char> good = read_bytes(good_path);
+  const std::string bad_path = float_path + ".bad.llmq";
+  const auto loads = [&](const std::vector<char>& bytes) {
+    write_bytes(bad_path, bytes);
+    Model target(config, 0, WeightStorage::kInt8Only);
+    llm::serialize::load_checkpoint(bad_path, &target);
+  };
+  // Сторож: целый файл читается — иначе все отказы ниже могли бы быть
+  // следствием одной поломки в самой проверке.
+  loads(good);
+
+  // Размер блока записан сразу за шагом (int64 7, затем int32 32). Файл,
+  // записанный с другим блоком, прочитался бы по нашему и дал связные числа.
+  std::string step_and_block(8, '\0');
+  step_and_block[0] = 7;
+  step_and_block += std::string("\x20\0\0\0", 4);
+  const long block_at = find_pattern(good, step_and_block);
+  LLM_CHECK_MSG(block_at >= 0, "блок квантования в файле не найден");
+  std::vector<char> other_block = good;
+  other_block[static_cast<std::size_t>(block_at) + 8] = 64;
+  LLM_EXPECT_THROWS(loads(other_block));
+
+  // Усечённый файл.
+  std::vector<char> truncated(good.begin(), good.begin() + good.size() / 2);
+  LLM_EXPECT_THROWS(loads(truncated));
+
+  // Вид записи: после имени первой записи (token_embedding — float) стоит байт
+  // вида. Перевёрнутый в «квантованный», он обязан отвергаться, а не читаться.
+  const std::string name = "token_embedding";
+  const long name_at = find_pattern(good, name);
+  LLM_CHECK_MSG(name_at >= 0, "имя первой записи не найдено");
+  std::vector<char> wrong_kind = good;
+  wrong_kind[static_cast<std::size_t>(name_at) + name.size()] = 1;
+  // Причина проверяется по тексту: перевёрнутый байт вида отвергся бы и позже,
+  // на несовпадении размеров, — защита в глубину, из-за которой порча «вид не
+  // сверяется со слотом» проходила незамеченной.
+  std::string kind_message;
+  try {
+    loads(wrong_kind);
+  } catch (const llm::CheckFailure& error) {
+    kind_message = error.what();
+  }
+  LLM_CHECK_MSG(kind_message.find("запись, а слот") != std::string::npos,
+                "неверный вид записи отвергнут не по той причине: '"
+                    << kind_message << "'");
+
+  // Метка файла: float-метка на квантованном содержимом — float-загрузчик
+  // прочитал бы байты значений как числа.
+  std::vector<char> relabelled = good;
+  // Метка лежит как L L M Q; последний байт Q заменяется на W, то есть на
+  // метку float-чекпоинта: заголовок остаётся допустимым, а содержимое — нет.
+  relabelled[3] = 'W';
+  LLM_EXPECT_THROWS(loads(relabelled));
+
+  std::remove(bad_path.c_str());
+  std::remove(good_path.c_str());
+  std::remove(float_path.c_str());
 }
