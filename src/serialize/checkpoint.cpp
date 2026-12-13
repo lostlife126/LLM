@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 20;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 21;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -35,7 +35,8 @@ const uint32_t kVersion = 20;  // 2 — развилки, 3 — QK-норма и
                                // 18 — стоки внимания,
                                // 19 — GeGLU, множитель эмбеддингов,
                                // масштаб внимания, локальное основание RoPE,
-                               // 20 — роутер на сигмоидах, плотные первые слои
+                               // 20 — роутер на сигмоидах, плотные первые слои,
+                               // 21 — внимание со скрытым представлением
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -149,6 +150,12 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<float>(file, config.moe_routed_scale);
   write_pod<float>(file, config.moe_bias_rate);
   write_pod<uint8_t>(file, config.moe_shared_gate ? 1 : 0);
+  write_pod<int64_t>(file, config.mla_kv_rank);
+  write_pod<int64_t>(file, config.mla_q_rank);
+  write_pod<int64_t>(file, config.mla_nope_dim);
+  write_pod<int64_t>(file, config.mla_rope_dim);
+  write_pod<int64_t>(file, config.mla_value_dim);
+  write_pod<float>(file, config.mla_score_multiplier);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -305,6 +312,17 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.moe_routed_scale = read_pod<float>(file, path);
     config.moe_bias_rate = read_pod<float>(file, path);
     config.moe_shared_gate = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 21) {
+    // Нули и единица множителя — обычное внимание. MLA меняет ВЕСА слоя
+    // внимания целиком, и чекпоинт без него с моделью, где оно включено,
+    // несовместим; поймает это сравнение конфигураций.
+    config.mla_kv_rank = read_pod<int64_t>(file, path);
+    config.mla_q_rank = read_pod<int64_t>(file, path);
+    config.mla_nope_dim = read_pod<int64_t>(file, path);
+    config.mla_rope_dim = read_pod<int64_t>(file, path);
+    config.mla_value_dim = read_pod<int64_t>(file, path);
+    config.mla_score_multiplier = read_pod<float>(file, path);
   }
   config.validate();
   return config;

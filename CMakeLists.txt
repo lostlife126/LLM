@@ -220,6 +220,7 @@ add_executable(llm_tests
   tests/test_quantize.cpp
   tests/test_safetensors.cpp
   tests/test_matmul.cpp
+  tests/test_mla.cpp
   tests/test_measure.cpp
   tests/test_model.cpp
   tests/test_moe.cpp

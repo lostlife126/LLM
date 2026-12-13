@@ -421,6 +421,16 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
   struct Variant {
     const char* name;
     ModelConfig config;
+    // Допуск на логит. Ноль — побитовое равенство, как у всех обычных
+    // вариантов. У MLA шаг по кэшу считается без раскрытия скрытого
+    // представления (оно впитано в запрос и выход), то есть равен пересчёту
+    // математически, но не побитово: порядок сложений другой. Замер на двух
+    // MLA-вариантах ниже: наибольшее расхождение логита 2.2e-8 и 4.5e-8,
+    // допуск вчетверо выше. Начальные веса малы, и такое сравнение слабо
+    // ловит ошибки самого пути; жёсткая проверка с крупными весами — в
+    // test_mla.cpp.
+    double tolerance = 0.0;
+    float worst = 0.0f;
   };
 
   std::vector<Variant> variants;
@@ -562,6 +572,37 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
     variants.push_back(Variant{"разреженный FFN через слой", c});
   }
 
+  {
+    // MLA на кэше: в кэше лежит не ключ и значение каждой головы, а скрытое
+    // представление и общий ключ с позицией, и ключи с значениями получаются из
+    // него раскрытием на каждом шаге. Поворот у части с позицией считается от
+    // смещения, а ключ с позицией ОДИН на все головы — ошибка в оси голов
+    // задела бы только кэш. Сжатие запроса включено: у него своя нормировка.
+    ModelConfig c = test_config();
+    c.n_kv_heads = c.n_heads;
+    c.mla_kv_rank = 6;
+    c.mla_q_rank = 8;
+    c.mla_nope_dim = 4;
+    c.mla_rope_dim = 2;
+    c.mla_value_dim = 5;
+    c.validate();
+    variants.push_back(Variant{"MLA со сжатым запросом", c, 2e-7, 0.0f});
+  }
+  {
+    ModelConfig c = test_config();
+    c.n_kv_heads = c.n_heads;
+    c.mla_kv_rank = 6;
+    c.mla_nope_dim = 4;
+    c.mla_rope_dim = 4;
+    c.mla_value_dim = 3;
+    c.mla_score_multiplier = 1.3f;
+    c.rope_scaling = llm::ops::RopeScaling::kLinear;
+    c.rope_scaling_factor = 2.0f;
+    c.validate();
+    variants.push_back(
+        Variant{"MLA с обычным запросом и растяжением", c, 2e-7, 0.0f});
+  }
+
   // Сколько значений реально сверено. Без этого счётчика проверка пуста при
   // нулевом числе шагов: размеры сойдутся (оба нуля), внутренний цикл не
   // выполнится, списки токенов совпадут как пустые — и единственный тест,
@@ -595,7 +636,10 @@ LLM_TEST(Infer, CacheMatchesFullRecomputeForEveryVariant) {
       const std::vector<float>& b = without_cache.step_logits[step];
       LLM_CHECK_EQ(a.size(), b.size());
       for (std::size_t token = 0; token < a.size(); ++token) {
-        LLM_CHECK_MSG(a[token] == b[token],
+        variants[i].worst =
+            std::max(variants[i].worst, std::fabs(a[token] - b[token]));
+        LLM_CHECK_MSG(std::fabs(a[token] - b[token]) <=
+                          static_cast<float>(variants[i].tolerance),
                       variants[i].name << ": шаг " << step << ", токен "
                                        << token << ": с кэшем " << a[token]
                                        << ", без кэша " << b[token]);

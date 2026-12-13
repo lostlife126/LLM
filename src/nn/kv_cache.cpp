@@ -9,11 +9,13 @@ namespace nn {
 KvCache::KvCache(const ModelConfig& config, int64_t batch)
     : batch_(batch),
       capacity_(config.max_seq_len),
-      kv_heads_(config.n_kv_heads),
-      head_dim_(config.head_dim()),
+      kv_heads_(config.mla() ? 1 : config.n_kv_heads),
+      key_dim_(config.mla() ? config.mla_kv_rank : config.head_dim()),
+      value_dim_(config.mla() ? config.mla_rope_dim : config.head_dim()),
       length_(0) {
   LLM_CHECK_GT(batch, static_cast<int64_t>(0));
-  const Shape shape({batch_, kv_heads_, capacity_, head_dim_});
+  const Shape key_shape({batch_, kv_heads_, capacity_, key_dim_});
+  const Shape value_shape({batch_, kv_heads_, capacity_, value_dim_});
   const Shape recurrent_shape({batch_, config.linear_v_heads(),
                                config.linear_k_head_dim(),
                                config.linear_v_head_dim()});
@@ -34,8 +36,8 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       state.window = Tensor::zeros(window_shape);
       linear_.push_back(state);
     } else {
-      keys_.push_back(Tensor::zeros(shape));
-      values_.push_back(Tensor::zeros(shape));
+      keys_.push_back(Tensor::zeros(key_shape));
+      values_.push_back(Tensor::zeros(value_shape));
       linear_.push_back(LinearState());
     }
   }
@@ -84,12 +86,16 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
       "слой " << layer
               << " линейного внимания: ключей и значений он не "
                  "дописывает, у него состояние");
-  LLM_CHECK_MSG(keys.shape() == values.shape(),
-                "ключи и значения разной формы: " << keys.shape() << " и "
-                                                  << values.shape());
+  // Две половины делят всё, кроме последней оси: у MLA она разная.
+  LLM_CHECK_MSG(
+      keys.rank() == 4 && values.rank() == 4 && keys.dim(0) == values.dim(0) &&
+          keys.dim(1) == values.dim(1) && keys.dim(2) == values.dim(2),
+      "ключи и значения не согласованы по батчу, головам и длине: "
+          << keys.shape() << " и " << values.shape());
   LLM_CHECK_EQ(keys.shape().dim(0), batch_);
   LLM_CHECK_EQ(keys.shape().dim(1), kv_heads_);
-  LLM_CHECK_EQ(keys.shape().dim(3), head_dim_);
+  LLM_CHECK_EQ(keys.shape().dim(3), key_dim_);
+  LLM_CHECK_EQ(values.shape().dim(3), value_dim_);
 
   const int64_t incoming = keys.shape().dim(2);
   const int64_t total = length_ + incoming;

@@ -37,9 +37,58 @@ void ModelConfig::validate() const {
                                   << " должно быть кратно числу голов ключей "
                                   << n_kv_heads);
   // RoPE поворачивает пары координат, поэтому размерность головы обязана быть
-  // чётной.
-  LLM_CHECK_MSG(head_dim() % 2 == 0,
-                "размерность головы " << head_dim() << " должна быть чётной");
+  // чётной. У MLA поворачивается не вся голова, а отдельная часть mla_rope_dim:
+  // чётность требуется от неё, а сумма с частью без позиции может быть любой.
+  if (!mla()) {
+    LLM_CHECK_MSG(head_dim() % 2 == 0,
+                  "размерность головы " << head_dim() << " должна быть чётной");
+  }
+
+  // Внимание со скрытым представлением. Проверяется в обе стороны, как и
+  // разреженный FFN: поля без включения ни на что не влияют, а включение без
+  // размерностей не посчитается.
+  LLM_CHECK_MSG(mla_kv_rank >= 0 && mla_q_rank >= 0 && mla_nope_dim >= 0 &&
+                    mla_rope_dim >= 0 && mla_value_dim >= 0,
+                "размерность MLA отрицательна");
+  if (!mla()) {
+    LLM_CHECK_MSG(mla_q_rank == 0 && mla_nope_dim == 0 && mla_rope_dim == 0 &&
+                      mla_value_dim == 0 && mla_score_multiplier == 1.0f,
+                  "заданы размерности MLA, но скрытого представления нет "
+                  "(mla_kv_rank = 0) — они ни на что не влияют");
+  } else {
+    LLM_CHECK_MSG(mla_nope_dim > 0 && mla_rope_dim > 0 && mla_value_dim > 0,
+                  "у MLA части запроса "
+                      << mla_nope_dim << " + " << mla_rope_dim << " и значения "
+                      << mla_value_dim << " должны быть положительны");
+    LLM_CHECK_MSG(mla_rope_dim % 2 == 0,
+                  "часть с позицией " << mla_rope_dim
+                                      << " должна быть чётной: поворот идёт "
+                                         "парами");
+    LLM_CHECK_MSG(
+        mla_score_multiplier > 0.0f && std::isfinite(mla_score_multiplier),
+        "множитель масштаба MLA " << mla_score_multiplier
+                                  << " не положителен или не конечен");
+    LLM_CHECK_MSG(position == PositionKind::kRope,
+                  "MLA несёт позицию отдельной частью с поворотом, а способ "
+                  "кодирования позиции другой");
+    LLM_CHECK_MSG(n_kv_heads == n_heads,
+                  "у MLA ключи и значения у каждой головы свои (из общего "
+                  "скрытого представления), и меньшего числа голов ключей не "
+                  "бывает: "
+                      << n_kv_heads << " при " << n_heads);
+    LLM_CHECK_MSG(attention_head_dim == 0,
+                  "размерность головы у MLA задаётся частями, а не полем "
+                  "attention_head_dim");
+    LLM_CHECK_MSG(!qk_norm && !attention_output_gate && !attention_qkv_bias &&
+                      !attention_sinks && sliding_window == 0 &&
+                      full_attention_period == 0 && rope_rotary_dim == 0 &&
+                      attn_logit_softcap == 0.0f && rope_local_theta == 0.0f,
+                  "MLA не сочетается с нормировкой запросов и ключей, "
+                  "вентилем на выходе, свободными членами, стоками, окном, "
+                  "линейными слоями, частичным поворотом, мягким пределом "
+                  "внимания и локальным основанием: у DeepSeek их нет, и "
+                  "молча считать их у нас значило бы выдумывать");
+  }
 
   // Вещественные величины проверяются по той же причине, что и целые: ошибка в
   // них не падает, а даёт NaN где-то в середине прямого прохода, и искать его
@@ -403,7 +452,10 @@ float ModelConfig::attention_scale() const {
   const float denominator = query_pre_attn_scalar > 0.0f
                                 ? query_pre_attn_scalar
                                 : static_cast<float>(head_dim());
-  return 1.0f / std::sqrt(denominator);
+  const float scale = 1.0f / std::sqrt(denominator);
+  // Поправка YaRN у MLA. Единица умножением не меняет ничего, и всё же
+  // условие стоит: прежние модели обязаны считать ровно то, что считали.
+  return mla_score_multiplier != 1.0f ? scale * mla_score_multiplier : scale;
 }
 
 float ModelConfig::embedding_multiplier() const {
@@ -440,13 +492,28 @@ int64_t ModelConfig::parameter_count() const {
     total += max_seq_len * d_model;  // таблица позиций
   }
 
+  const int64_t latent_attention =
+      mla() ? (mla_q_rank > 0
+                   // q_a_proj, вес q_a_layernorm и q_b_proj
+                   ? d_model * mla_q_rank + mla_q_rank +
+                         mla_q_rank * n_heads * head_dim()
+                   : d_model * n_heads *
+                         head_dim())  // q_proj
+                                      // kv_a_proj_with_mqa, вес kv_a_layernorm
+                                      // и kv_b_proj
+                  + d_model * (mla_kv_rank + mla_rope_dim) + mla_kv_rank +
+                  mla_kv_rank * n_heads * (mla_nope_dim + mla_value_dim) +
+                  mla_output_dim() * d_model  // o_proj
+            : 0;
   const int64_t attention =
-      d_model * query_width()      // Q, при вентиле двойная
-      + d_model * kv_dim()         // K
-      + d_model * kv_dim()         // V
-      + attention_dim() * d_model  // O
-      // Свободные члены — только у первых трёх, у выходной проекции их нет.
-      + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0);
+      mla() ? latent_attention
+            : d_model * query_width()  // Q, при вентиле двойная
+                  + d_model * kv_dim()         // K
+                  + d_model * kv_dim()         // V
+                  + attention_dim() * d_model  // O
+                  // Свободные члены — только у первых трёх, у выходной проекции
+                  // их нет.
+                  + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0);
   // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
   // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
   // этого обучаемых весов не бывает.
@@ -583,6 +650,14 @@ std::string ModelConfig::to_string() const {
   }
   if (scale_embeddings) {
     oss << " embed_scale";
+  }
+  if (mla()) {
+    oss << " mla=" << mla_kv_rank << "/" << mla_q_rank
+        << " nope=" << mla_nope_dim << " rope=" << mla_rope_dim
+        << " v=" << mla_value_dim;
+    if (mla_score_multiplier != 1.0f) {
+      oss << " mscale2=" << mla_score_multiplier;
+    }
   }
   if (query_pre_attn_scalar > 0.0f) {
     oss << " q_scalar=" << query_pre_attn_scalar;
@@ -740,6 +815,12 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.moe_routed_scale == rhs.moe_routed_scale &&
          lhs.moe_bias_rate == rhs.moe_bias_rate &&
          lhs.moe_shared_gate == rhs.moe_shared_gate &&
+         lhs.mla_kv_rank == rhs.mla_kv_rank &&
+         lhs.mla_q_rank == rhs.mla_q_rank &&
+         lhs.mla_nope_dim == rhs.mla_nope_dim &&
+         lhs.mla_rope_dim == rhs.mla_rope_dim &&
+         lhs.mla_value_dim == rhs.mla_value_dim &&
+         lhs.mla_score_multiplier == rhs.mla_score_multiplier &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&
          lhs.rope_scaling == rhs.rope_scaling &&
          lhs.rope_scaling_factor == rhs.rope_scaling_factor &&

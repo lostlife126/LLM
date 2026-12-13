@@ -257,6 +257,14 @@ class Linear {
 
   bool has_bias() const { return has_bias_; }
 
+  // Обычный float-вес (вход, выход) для тех, кому нужны его столбцы напрямую, а
+  // не произведение: так MLA «впитывает» раскрытие скрытого представления в
+  // запрос и выход. Пустой указатель, если веса в float нет (режим kInt8Only)
+  // или на нём висит адаптер LoRA: читать тогда нечего или читать нельзя.
+  const Tensor* dense_weight() const {
+    return quantized_only_ || has_lora_ ? nullptr : &weight_.value();
+  }
+
   // Хранится ли матрица только квантованной. См. WeightStorage.
   bool quantized_only() const { return quantized_only_; }
 
@@ -481,6 +489,72 @@ class Mlp {
 // от выхода до входа — чистое сложение, и градиент доходит до первого слоя без
 // искажений. Насколько это важно на четырёх слоях — вопрос к замеру, а не к
 // рассуждению.
+// Внимание со скрытым представлением (MLA). Разбор идеи — у mla_kv_rank в
+// ModelConfig.
+//
+// Прямой проход устроен так:
+//
+//   запрос:  q = q_up(norm(q_down(x)))  или  q = query(x)
+//            делится по головам на часть без позиции и часть с позицией;
+//   ключ:    (скрытое, с_позицией) = kv_down(x); скрытое проходит нормировку;
+//            ключ с позицией ОДИН на все головы, поворачивается как и запрос;
+//   кэш:     скрытое и ключ с позицией — это и есть содержимое кэша;
+//   раскрытие: kv_up(скрытое) даёт на каждую голову ключ без позиции и
+//   значение; оценка:  q_без_позиции · k_без_позиции + q_с_позицией ·
+//   k_с_позицией; выход:   softmax(оценка * масштаб) * значения, затем выходная
+//   проекция.
+//
+// Оценка записана двумя слагаемыми, а не склейкой каналов: результат тот же, а
+// копировать ключ с позицией по головам не нужно.
+//
+// Дообучения адаптерами здесь нет: LoraConfig описывает проекции обычного
+// внимания, и натягивать их имена на эти значило бы обещать то, чего не
+// проверяли.
+class LatentAttention {
+ public:
+  LatentAttention() {}
+  LatentAttention(const ModelConfig& config, Rng* rng,
+                  WeightStorage storage = WeightStorage::kFloat);
+
+  autograd::Var forward(const autograd::Var& input, int64_t position_offset,
+                        KvCache* cache = nullptr, int64_t layer = 0,
+                        ForwardStats* stats = nullptr) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+
+  void freeze();
+  void pack_half();
+  int64_t pack_int8();
+
+ private:
+  // Шаг генерации по кэшу БЕЗ раскрытия скрытого представления: матрица
+  // раскрытия впитывается в запрос и в выход, и вместо ключей и значений всех
+  // накопленных позиций (T * rank * heads * (nope + value) умножений на шаг)
+  // считается T * heads * rank. Подробности — в реализации.
+  autograd::Var attend_absorbed(const autograd::Var& q_nope,
+                                const autograd::Var& q_rot,
+                                const autograd::Var& latent_all,
+                                const autograd::Var& k_rot_all,
+                                int64_t position_offset,
+                                ForwardStats* stats) const;
+
+  ModelConfig config_;
+  // Запрос идёт либо одной проекцией (query_), либо через сжатие
+  // (q_down_, q_norm_, q_up_) — по mla_q_rank.
+  Linear query_;
+  Linear q_down_;
+  Linear q_up_;
+  autograd::Var q_norm_;
+  Linear kv_down_;
+  autograd::Var kv_norm_;
+  Linear kv_up_;
+  Linear output_;
+  // Частоты поворота части с позицией: у неё своя ширина (mla_rope_dim), и
+  // таблица считается для неё, а не для всей головы.
+  std::vector<double> rope_frequencies_;
+  float rope_magnitude_ = 1.0f;
+};
+
 // Линейное внимание с гейтовым дельта-правилом.
 //
 // Устройство: одна проекция отдаёт запрос, ключ и значение сразу, они вместе
@@ -635,6 +709,7 @@ class Block {
   // проекции остаются пустыми и в параметры не попадают. Так проще, чем
   // указатель с владением, а памяти пустой слой не занимает.
   Attention attention_;
+  LatentAttention latent_attention_;
   LinearAttention linear_attention_;
   // Как и у смешивания позиций: заведены оба, веса получает только тот, чей
   // вид выбран для этого слоя.

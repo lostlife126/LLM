@@ -173,6 +173,25 @@ std::vector<ModelConfig> all_variants() {
   moe_ungated.moe_shared_gate = false;
   variants.push_back(moe_ungated);
 
+  // MLA: два варианта запроса — через сжатие и обычной проекцией. Число
+  // параметров и набор весов у них разные, и через подсчёт и чекпоинт они
+  // проходят каждый по-своему. Размерности нарочно все разные (часть без
+  // позиции 4, с позицией 2, значение 5, скрытое 6, запрос 8): равные скрыли
+  // бы перепутанные оси.
+  ModelConfig mla = base_config();
+  mla.n_kv_heads = mla.n_heads;
+  mla.mla_kv_rank = 6;
+  mla.mla_q_rank = 8;
+  mla.mla_nope_dim = 4;
+  mla.mla_rope_dim = 2;
+  mla.mla_value_dim = 5;
+  variants.push_back(mla);
+
+  ModelConfig mla_direct = mla;
+  mla_direct.mla_q_rank = 0;
+  mla_direct.mla_score_multiplier = 1.3f;
+  variants.push_back(mla_direct);
+
   // Растяжение позиций — три приёма. Весов оно не добавляет вовсе, зато меняет
   // ответы, поэтому через подсчёт параметров и чекпоинт все три обязаны
   // проходить.

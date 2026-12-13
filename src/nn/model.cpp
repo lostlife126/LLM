@@ -8,6 +8,7 @@
 #include "autograd/nn.h"
 #include "autograd/ops.h"
 #include "core/check.h"
+#include "core/thread_pool.h"
 #include "nn/dropout.h"
 #include "ops/elementwise.h"
 #include "ops/loss.h"
@@ -692,6 +693,318 @@ void Attention::collect(const std::string& prefix,
   query_.collect(prefix + ".query", out, prepared);
   key_.collect(prefix + ".key", out, prepared);
   value_.collect(prefix + ".value", out, prepared);
+  output_.collect(prefix + ".output", out, prepared);
+}
+
+LatentAttention::LatentAttention(const ModelConfig& config, Rng* rng,
+                                 WeightStorage storage)
+    : config_(config) {
+  LLM_CHECK_MSG(config.mla(), "LatentAttention при выключенном MLA");
+  const int64_t d_model = config.d_model;
+  const int64_t heads = config.n_heads;
+  const int64_t qk = config.head_dim();  // часть без позиции + часть с позицией
+  // Нормировка скрытых представлений начинается с тождественного преобразования
+  // (разбор — у Norm::Norm): при обычном весе это единица, при нулевом центре —
+  // ноль.
+  const float norm_start = config.zero_centered_norm ? 0.0f : 1.0f;
+
+  if (config.mla_q_rank > 0) {
+    q_down_ = Linear(d_model, config.mla_q_rank, config.init_std, rng, false,
+                     storage);
+    q_norm_ = Var::leaf(Tensor::full(Shape({config.mla_q_rank}), norm_start),
+                        true, "q_norm");
+    q_up_ = Linear(config.mla_q_rank, heads * qk, config.init_std, rng, false,
+                   storage);
+  } else {
+    query_ = Linear(d_model, heads * qk, config.init_std, rng, false, storage);
+  }
+  // Один выход сразу и скрытое представление, и ключ с позицией: у них так же
+  // (kv_a_proj_with_mqa), и это одна матрица, а не две.
+  kv_down_ = Linear(d_model, config.mla_kv_rank + config.mla_rope_dim,
+                    config.init_std, rng, false, storage);
+  kv_norm_ = Var::leaf(Tensor::full(Shape({config.mla_kv_rank}), norm_start),
+                       true, "kv_norm");
+  kv_up_ = Linear(config.mla_kv_rank,
+                  heads * (config.mla_nope_dim + config.mla_value_dim),
+                  config.init_std, rng, false, storage);
+  output_ = Linear(config.mla_output_dim(), d_model, residual_init_std(config),
+                   rng, false, storage);
+
+  // Частоты считаются для ЧАСТИ С ПОЗИЦИЕЙ: поворачивается она одна, и
+  // знаменатель лестницы частот — её ширина, а не размерность головы.
+  if (config.rope_scaling != ops::RopeScaling::kNone) {
+    rope_frequencies_ = ops::rope_frequencies(
+        config.rope_theta, config.mla_rope_dim, config.rope_stretch());
+    rope_magnitude_ = ops::rope_magnitude(config.rope_stretch());
+  }
+}
+
+Var LatentAttention::forward(const Var& input, int64_t position_offset,
+                             KvCache* cache, int64_t layer,
+                             ForwardStats* stats) const {
+  LLM_CHECK_MSG(
+      input.shape().rank() == 3,
+      "внимание ждёт (батч, позиция, канал), получено " << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t heads = config_.n_heads;
+  const int64_t nope = config_.mla_nope_dim;
+  const int64_t rope_dim = config_.mla_rope_dim;
+  const int64_t value_dim = config_.mla_value_dim;
+  const int64_t rank = config_.mla_kv_rank;
+  const int64_t qk = config_.head_dim();
+
+  // --- запрос ---
+  Var q_flat;
+  if (config_.mla_q_rank > 0) {
+    q_flat = q_up_.forward(autograd::rms_norm(q_down_.forward(input), q_norm_,
+                                              config_.norm_eps,
+                                              config_.zero_centered_norm));
+  } else {
+    q_flat = query_.forward(input);
+  }
+  // (b, t, heads * qk) -> (b, heads, t, qk), и там делится на две части.
+  const Var q_all = autograd::permute(
+      autograd::reshape(q_flat, Shape({batch, seq, heads, qk})), {0, 2, 1, 3});
+  const Var q_nope = autograd::slice(q_all, 3, 0, nope);
+  Var q_rot = autograd::slice(q_all, 3, nope, rope_dim);
+
+  // --- ключ ---
+  const Var compressed = kv_down_.forward(input);
+  const Var latent_raw = autograd::slice(compressed, 2, 0, rank);
+  const Var k_rot_raw = autograd::slice(compressed, 2, rank, rope_dim);
+  const Var latent = autograd::rms_norm(latent_raw, kv_norm_, config_.norm_eps,
+                                        config_.zero_centered_norm);
+  // Ключ с позицией один на все головы: «голова» здесь единственная.
+  Var k_rot = autograd::reshape(k_rot_raw, Shape({batch, 1, seq, rope_dim}));
+
+  // Поворот — только части с позицией. Чередование каналов у DeepSeek (пары
+  // соседних) совпадает с нашим, поэтому поворот прямой.
+  const Span<const double> frequencies = make_span(rope_frequencies_);
+  q_rot = autograd::rope(q_rot, position_offset, config_.rope_theta, 0,
+                         frequencies, rope_magnitude_);
+  k_rot = autograd::rope(k_rot, position_offset, config_.rope_theta, 0,
+                         frequencies, rope_magnitude_);
+
+  // --- кэш ---
+  Var latent_all = autograd::reshape(latent, Shape({batch, 1, seq, rank}));
+  Var k_rot_all = k_rot;
+  int64_t key_length = seq;
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "KV-кэш несовместим с построением ленты: градиент через "
+                  "сохранённые ключи не идёт");
+    Tensor cached_latent;
+    Tensor cached_rot;
+    cache->append(layer, latent_all.value(), k_rot.value(), &cached_latent,
+                  &cached_rot);
+    latent_all = Var::constant(cached_latent);
+    k_rot_all = Var::constant(cached_rot);
+    key_length = cached_latent.shape().dim(2);
+  }
+
+  // Шаг генерации по кэшу: одна позиция запроса, ключи — все накопленные.
+  // Раскрывать скрытое представление всех T позиций ради одного запроса —
+  // именно то, чего MLA придумано избегать: матрицу раскрытия переносят на
+  // сторону запроса (см. attend_absorbed). Результат равен раскрытому до
+  // округления, но не побитово, поэтому путь включается только там, где
+  // раскрытие дороже: на одной позиции с кэшем и при float-весе.
+  if (cache != nullptr && seq == 1 && kv_up_.dense_weight() != nullptr) {
+    return attend_absorbed(q_nope, q_rot, latent_all, k_rot_all,
+                           position_offset, stats);
+  }
+
+  // --- раскрытие скрытого представления в ключи и значения голов ---
+  const Var expanded = kv_up_.forward(
+      autograd::reshape(latent_all, Shape({batch, key_length, rank})));
+  const Var per_head = autograd::permute(
+      autograd::reshape(expanded,
+                        Shape({batch, key_length, heads, nope + value_dim})),
+      {0, 2, 1, 3});
+  const Var k_nope = autograd::slice(per_head, 3, 0, nope);
+  const Var values = autograd::slice(per_head, 3, nope, value_dim);
+
+  // --- оценки: часть без позиции + часть с позицией ---
+  const Var scores_nope = autograd::matmul(
+      autograd::reshape(q_nope, Shape({batch * heads, seq, nope})),
+      autograd::transpose(
+          autograd::reshape(k_nope, Shape({batch * heads, key_length, nope})),
+          -2, -1));
+  // Ключ с позицией общий: запросы всех голов одного примера складываются в
+  // одну ось строк, и одно умножение даёт оценки всех голов сразу.
+  const Var scores_rot = autograd::reshape(
+      autograd::matmul(
+          autograd::reshape(q_rot, Shape({batch, heads * seq, rope_dim})),
+          autograd::transpose(
+              autograd::reshape(k_rot_all,
+                                Shape({batch, key_length, rope_dim})),
+              -2, -1)),
+      Shape({batch * heads, seq, key_length}));
+  const Var scores = autograd::add(scores_nope, scores_rot);
+
+  const Var weights = autograd::masked_softmax(
+      scores, config_.attention_scale(), position_offset, 0, Var());
+  if (stats != nullptr) {
+    stats->attention_entropy.push_back(
+        ops::attention_entropy(weights.value(), position_offset));
+  }
+  Var result = autograd::matmul(
+      weights,
+      autograd::reshape(values, Shape({batch * heads, key_length, value_dim})));
+  result = autograd::reshape(result, Shape({batch, heads, seq, value_dim}));
+  result = autograd::permute(result, {0, 2, 1, 3});
+  result = autograd::reshape(result, Shape({batch, seq, heads * value_dim}));
+  return output_.forward(result);
+}
+
+Var LatentAttention::attend_absorbed(const Var& q_nope, const Var& q_rot,
+                                     const Var& latent_all,
+                                     const Var& k_rot_all,
+                                     int64_t position_offset,
+                                     ForwardStats* stats) const {
+  const int64_t batch = q_nope.shape().dim(0);
+  const int64_t heads = config_.n_heads;
+  const int64_t nope = config_.mla_nope_dim;
+  const int64_t rope_dim = config_.mla_rope_dim;
+  const int64_t value_dim = config_.mla_value_dim;
+  const int64_t rank = config_.mla_kv_rank;
+  const int64_t key_length = latent_all.shape().dim(2);
+  const int64_t stride = nope + value_dim;  // ширина одной головы в kv_up
+
+  // Матрица раскрытия kv_up — (rank, heads * (nope + value)): для головы h её
+  // столбцы [h * stride, h * stride + nope) дают ключ без позиции, а следующие
+  // value_dim — значение. Оценка без позиции
+  //
+  //   q · (W_k^T c) = (W_k q) · c,
+  //
+  // то есть вместо ключа каждой головы для каждой позиции считается ОДИН вектор
+  // длины rank на голову запроса, а оценки — скалярные произведения со скрытым
+  // представлением, которое и так лежит в кэше. Так же значение: сумма
+  // p_t * (W_v c_t) равна W_v * (сумма p_t * c_t).
+  const Tensor weight = kv_up_.dense_weight()->contiguous();
+  const Tensor nope_query = q_nope.value().contiguous();  // (b, heads, 1, nope)
+
+  Tensor absorbed = Tensor::uninitialized(Shape({batch, heads, rank}));
+  parallel_range(batch * heads, 1, [&](int64_t first, int64_t last) {
+    for (int64_t pair = first; pair < last; ++pair) {
+      const int64_t head = pair % heads;
+      const float* query = nope_query.data() + pair * nope;
+      float* out = absorbed.data() + pair * rank;
+      for (int64_t c = 0; c < rank; ++c) {
+        const float* row = weight.data() + c * heads * stride + head * stride;
+        float sum = 0.0f;
+        for (int64_t j = 0; j < nope; ++j) {
+          sum += query[j] * row[j];
+        }
+        out[c] = sum;
+      }
+    }
+  });
+
+  const Var latents =
+      autograd::reshape(latent_all, Shape({batch, key_length, rank}));
+  const Var scores_nope = autograd::matmul(
+      Var::constant(std::move(absorbed)), autograd::transpose(latents, -2, -1));
+  const Var scores_rot = autograd::matmul(
+      autograd::reshape(q_rot, Shape({batch, heads, rope_dim})),
+      autograd::transpose(
+          autograd::reshape(k_rot_all, Shape({batch, key_length, rope_dim})),
+          -2, -1));
+  const Var scores = autograd::reshape(autograd::add(scores_nope, scores_rot),
+                                       Shape({batch * heads, 1, key_length}));
+  const Var weights = autograd::masked_softmax(
+      scores, config_.attention_scale(), position_offset, 0, Var());
+  if (stats != nullptr) {
+    stats->attention_entropy.push_back(
+        ops::attention_entropy(weights.value(), position_offset));
+  }
+
+  // Взвешенная сумма СКРЫТЫХ представлений, а не значений.
+  const Tensor mixed =
+      autograd::matmul(
+          autograd::reshape(weights, Shape({batch, heads, key_length})),
+          latents)
+          .value()
+          .contiguous();  // (b, heads, rank)
+
+  Tensor joined = Tensor::zeros(Shape({batch, 1, heads * value_dim}));
+  parallel_range(batch * heads, 1, [&](int64_t first, int64_t last) {
+    for (int64_t pair = first; pair < last; ++pair) {
+      const int64_t head = pair % heads;
+      const int64_t item = pair / heads;
+      const float* latent = mixed.data() + pair * rank;
+      float* out = joined.data() + item * heads * value_dim + head * value_dim;
+      // Строка за строкой: по строке матрицы читаются подряд значения
+      // головы, а накопление идёт в маленький вектор выхода.
+      for (int64_t c = 0; c < rank; ++c) {
+        const float* row =
+            weight.data() + c * heads * stride + head * stride + nope;
+        const float coefficient = latent[c];
+        for (int64_t i = 0; i < value_dim; ++i) {
+          out[i] += coefficient * row[i];
+        }
+      }
+    }
+  });
+  return output_.forward(Var::constant(std::move(joined)));
+}
+
+void LatentAttention::freeze() {
+  if (config_.mla_q_rank > 0) {
+    q_norm_ = Var::constant(q_norm_.value());
+    q_down_.freeze();
+    q_up_.freeze();
+  } else {
+    query_.freeze();
+  }
+  kv_norm_ = Var::constant(kv_norm_.value());
+  kv_down_.freeze();
+  kv_up_.freeze();
+  output_.freeze();
+}
+
+void LatentAttention::pack_half() {
+  if (config_.mla_q_rank > 0) {
+    q_down_.pack_half();
+    q_up_.pack_half();
+  } else {
+    query_.pack_half();
+  }
+  kv_down_.pack_half();
+  kv_up_.pack_half();
+  output_.pack_half();
+}
+
+int64_t LatentAttention::pack_int8() {
+  int64_t bytes =
+      kv_down_.pack_int8() + kv_up_.pack_int8() + output_.pack_int8();
+  if (config_.mla_q_rank > 0) {
+    bytes += q_down_.pack_int8() + q_up_.pack_int8();
+  } else {
+    bytes += query_.pack_int8();
+  }
+  return bytes;
+}
+
+void LatentAttention::collect(const std::string& prefix,
+                              std::vector<NamedParameter>* out,
+                              Prepared prepared) {
+  if (config_.mla_q_rank > 0) {
+    q_down_.collect(prefix + ".q_down", out, prepared);
+    NamedParameter q_norm;
+    q_norm.name = prefix + ".q_norm";
+    q_norm.value = &q_norm_;
+    out->push_back(q_norm);
+    q_up_.collect(prefix + ".q_up", out, prepared);
+  } else {
+    query_.collect(prefix + ".query", out, prepared);
+  }
+  kv_down_.collect(prefix + ".kv_down", out, prepared);
+  NamedParameter kv_norm;
+  kv_norm.name = prefix + ".kv_norm";
+  kv_norm.value = &kv_norm_;
+  out->push_back(kv_norm);
+  kv_up_.collect(prefix + ".kv_up", out, prepared);
   output_.collect(prefix + ".output", out, prepared);
 }
 
@@ -1381,6 +1694,8 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   // FFN, стоящего ПОСЛЕ.
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_ = LinearAttention(config, rng, storage);
+  } else if (config.mla()) {
+    latent_attention_ = LatentAttention(config, rng, storage);
   } else {
     attention_ = Attention(config, rng, storage);
   }
@@ -1421,6 +1736,10 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
         linear_attention_.forward(input, cache->linear_state(layer), &next);
     cache->store_linear_state(layer, next);
     return output;
+  }
+  if (config_.mla()) {
+    return latent_attention_.forward(input, position_offset, cache, layer,
+                                     stats);
   }
   return attention_.forward(input, position_offset, cache, layer, stats);
 }
@@ -1484,11 +1803,15 @@ void Block::enable_lora(const LoraConfig& config, Rng* rng) {
                 "описано");
   LLM_CHECK_MSG(!sparse_,
                 "дообучение адаптерами для разреженного FFN не описано");
+  LLM_CHECK_MSG(!config_.mla(),
+                "дообучение адаптерами для MLA не описано: LoraConfig "
+                "называет проекции обычного внимания");
   attention_.enable_lora(config, rng);
   mlp_.enable_lora(config, rng);
 }
 
 void Block::merge_lora() {
+  LLM_CHECK_MSG(!config_.mla(), "у MLA адаптеров нет, вплавлять нечего");
   attention_.merge_lora();
   mlp_.merge_lora();
 }
@@ -1502,6 +1825,8 @@ void Block::freeze() {
   }
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_.freeze();
+  } else if (config_.mla()) {
+    latent_attention_.freeze();
   } else {
     attention_.freeze();
   }
@@ -1521,6 +1846,8 @@ void Block::update_router_bias(const std::vector<float>& assignments,
 void Block::pack_half() {
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_.pack_half();
+  } else if (config_.mla()) {
+    latent_attention_.pack_half();
   } else {
     attention_.pack_half();
   }
@@ -1534,7 +1861,8 @@ void Block::pack_half() {
 int64_t Block::pack_int8() {
   int64_t bytes = kind_ == LayerKind::kLinearAttention
                       ? linear_attention_.pack_int8()
-                      : attention_.pack_int8();
+                      : (config_.mla() ? latent_attention_.pack_int8()
+                                       : attention_.pack_int8());
   bytes += sparse_ ? moe_mlp_.pack_int8() : mlp_.pack_int8();
   return bytes;
 }
@@ -1547,6 +1875,8 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   }
   if (kind_ == LayerKind::kLinearAttention) {
     linear_attention_.collect(prefix + ".linear_attention", out, prepared);
+  } else if (config_.mla()) {
+    latent_attention_.collect(prefix + ".attention", out, prepared);
   } else {
     attention_.collect(prefix + ".attention", out, prepared);
   }
