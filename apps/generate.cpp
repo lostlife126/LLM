@@ -202,5 +202,33 @@ int main(int argc, char** argv) {
   std::printf("совпало токенов подряд: %zu из %zu\n", common,
               result.tokens.size());
 
+  // Тот же прогон на весах в восьми разрядах с масштабом на блок. Модель
+  // освобождается от половинной копии (parameters() объявляет подготовленные
+  // копии недействительными) и готовится заново: иначе половинная копия
+  // подхватила бы все проходы со строками выше порога квантованного пути, и
+  // прогон мерил бы смесь двух форматов.
+  model.parameters();
+  model.prepare_inference();
+  const int64_t quantized_bytes = model.pack_int8();
+  const llm::infer::GenerateResult quantized =
+      llm::infer::generate(&model, prompt, generate_config);
+  std::printf(
+      "8 разрядов, блок 32: %.1f токенов/с (%.2fx), копия весов %.1f МБ\n",
+      static_cast<double>(quantized.tokens.size()) / quantized.seconds,
+      result.seconds / quantized.seconds,
+      static_cast<double>(quantized_bytes) / 1048576.0);
+  std::size_t quantized_common = 0;
+  while (quantized_common < quantized.tokens.size() &&
+         quantized_common < result.tokens.size() &&
+         quantized.tokens[quantized_common] ==
+             result.tokens[quantized_common]) {
+    ++quantized_common;
+  }
+  // Расхождение после какого-то токена нормально: округление весов сдвигает
+  // логиты, и там, где два кандидата стояли рядом, выбор переворачивается. А
+  // вот расхождение с первого токена означало бы поломку.
+  std::printf("совпало токенов подряд: %zu из %zu\n", quantized_common,
+              result.tokens.size());
+
   return 0;
 }

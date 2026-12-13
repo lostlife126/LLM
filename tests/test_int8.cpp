@@ -17,9 +17,12 @@
 #include <cstdint>
 #include <vector>
 
+#include "autograd/node.h"
 #include "core/int8.h"
 #include "core/random.h"
 #include "gradcheck.h"
+#include "nn/kv_cache.h"
+#include "nn/model.h"
 #include "ops/int8_dot.h"
 #include "ops/matmul.h"
 #include "testing.h"
@@ -725,4 +728,476 @@ LLM_TEST(Int8, BlockContributionIsScalesFirstThenProduct) {
   LLM_CHECK_MSG(groupings_differ > 5,
                 "группировки совпали на всех попытках — проверка не "
                 "различает их");
+}
+
+// --- Подключение к модели ----------------------------------------------------
+
+namespace {
+
+using llm::autograd::Var;
+using llm::nn::Linear;
+using llm::nn::Model;
+using llm::nn::ModelConfig;
+
+// Размах значений тензора: разность наибольшего и наименьшего.
+double spread_of(const llm::Tensor& tensor) {
+  float low = tensor.data()[0];
+  float high = tensor.data()[0];
+  for (int64_t i = 0; i < tensor.numel(); ++i) {
+    low = tensor.data()[i] < low ? tensor.data()[i] : low;
+    high = tensor.data()[i] > high ? tensor.data()[i] : high;
+  }
+  return static_cast<double>(high) - static_cast<double>(low);
+}
+
+double worst_difference(const llm::Tensor& a, const llm::Tensor& b) {
+  LLM_CHECK(a.numel() == b.numel());
+  double worst = 0.0;
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    const double d = std::fabs(static_cast<double>(a.data()[i]) -
+                               static_cast<double>(b.data()[i]));
+    worst = worst > d ? worst : d;
+  }
+  return worst;
+}
+
+bool bitwise_equal(const llm::Tensor& a, const llm::Tensor& b) {
+  if (a.numel() != b.numel()) {
+    return false;
+  }
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    if (a.data()[i] != b.data()[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Байты квантованной матрицы (depth, width): столбец за столбцом, масштаб на
+// блок вдоль глубины.
+int64_t matrix_bytes(int64_t depth, int64_t width) {
+  return width * depth + width * llm::quant_blocks(depth) * 4;
+}
+
+}  // namespace
+
+LLM_TEST(Int8Model, LinearUsesQuantizedPathOnlyForFewRows) {
+  // Порог kInt8MaxRows = 2 измерен: целые выигрывают у float при m = 1 и 2 и
+  // проигрывают с m = 4. Проверяется он с двух сторон. До порога результат
+  // ОБЯЗАН отличаться от float (иначе квантованный путь не включился) и
+  // лежать рядом с ним; выше порога — совпадать с float до бита (иначе
+  // квантованный путь включился там, где он вдвое-вчетверо медленнее).
+  //
+  // Порог здесь записан ЧИСЛОМ, а не прочитан из kInt8MaxRows, и это не
+  // небрежность. Первая версия теста читала константу и двигалась вместе с
+  // ней: порча «порог 3 вместо 2» не уронила ничего, потому что проверка
+  // сверяла код с самим собой. Число 2 — результат замера (m = 1 и 2
+  // выигрывают на всех формах, m = 3 уже по-разному), и менять его значит
+  // сначала перемерить, а потом менять и его, и эту строку.
+  const int64_t measured_threshold = 2;
+  LLM_CHECK_EQ(llm::nn::kInt8MaxRows, measured_threshold);
+
+  llm::Rng rng(9201);
+  Linear plain(70, 9, 0.5f, &rng);
+  Linear packed = plain;  // копия до упаковки: те же веса
+  const int64_t bytes = packed.pack_int8();
+  LLM_CHECK_EQ(bytes, matrix_bytes(70, 9));
+  LLM_CHECK(packed.uses_int8());
+  LLM_CHECK(!plain.uses_int8());
+
+  const llm::autograd::NoGradGuard no_grad;
+  for (int64_t rows = 1; rows <= 8; ++rows) {
+    const llm::Tensor input = random_tensor(llm::Shape({rows, 70}),
+                                            9202 + static_cast<uint64_t>(rows));
+    const llm::Tensor expected = plain.forward(Var::constant(input)).value();
+    const llm::Tensor actual = packed.forward(Var::constant(input)).value();
+    if (rows <= measured_threshold) {
+      // Порог ПОВЕДЕНИЯ — по измерению: поэлементно 0.27-0.35% размаха, берём
+      // 1%.
+      LLM_CHECK_MSG(!bitwise_equal(expected, actual),
+                    "при " << rows << " строках результат совпал с float до "
+                           << "бита — квантованный путь не включился");
+      LLM_CHECK_MSG(
+          worst_difference(expected, actual) < 0.01 * spread_of(expected),
+          "при " << rows << " строках отклонение слишком велико");
+    } else {
+      LLM_CHECK_MSG(bitwise_equal(expected, actual),
+                    "при " << rows << " строках квантованный путь включился, "
+                           << "хотя порог " << measured_threshold);
+    }
+  }
+}
+
+LLM_TEST(Int8Model, LinearStaysInFloatWhenTheTapeIsOn) {
+  // Квантованный путь — только без градиента. С лентой идёт обучение, и вес
+  // обязан читаться обычный: иначе градиент считался бы по одним числам, а
+  // прямой проход по другим.
+  llm::Rng rng(9203);
+  Linear plain(70, 9, 0.5f, &rng);
+  Linear packed = plain;
+  packed.pack_int8();
+  const llm::Tensor input = random_tensor(llm::Shape({1, 70}), 9204);
+  LLM_CHECK(llm::autograd::grad_enabled());
+  LLM_CHECK(bitwise_equal(plain.forward(Var::constant(input)).value(),
+                          packed.forward(Var::constant(input)).value()));
+}
+
+LLM_TEST(Int8Model, BiasIsAddedAfterTheQuantizedProduct) {
+  // Свободный член — float, и прибавляется он к квантованному произведению.
+  // Значение взято заметным нарочно: забыть его значило бы ошибиться на пять
+  // единиц, а допуск на сам квантованный путь — доли процента размаха.
+  llm::Rng rng(9205);
+  Linear plain(70, 9, 0.5f, &rng, /*with_bias=*/true);
+  std::vector<llm::nn::NamedParameter> parameters;
+  plain.collect("lin", &parameters);
+  llm::Tensor* bias = nullptr;
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    if (parameters[i].name == "lin.bias") {
+      bias = &parameters[i].value->value();
+    }
+  }
+  LLM_CHECK_MSG(bias != nullptr, "свободный член не найден");
+  for (int64_t i = 0; i < bias->numel(); ++i) {
+    bias->data()[i] = 5.0f;
+  }
+  Linear packed = plain;
+  packed.pack_int8();
+
+  const llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor input = random_tensor(llm::Shape({1, 70}), 9206);
+  const llm::Tensor expected = plain.forward(Var::constant(input)).value();
+  const llm::Tensor actual = packed.forward(Var::constant(input)).value();
+  LLM_CHECK_MSG(worst_difference(expected, actual) < 0.01 * spread_of(expected),
+                "результат со свободным членом ушёл от float");
+  LLM_CHECK_MSG(!bitwise_equal(expected, actual),
+                "результат совпал до бита — квантованный путь не включился");
+}
+
+LLM_TEST(Int8Model, QuantizedRowDoesNotDependOnItsNeighbours) {
+  // Внутри квантованного пути строка от соседей не зависит: каждая
+  // квантуется отдельно, со своими масштабами. Это не мелочь — иначе ответ для
+  // токена зависел бы от того, что считается рядом с ним.
+  llm::Rng rng(9207);
+  Linear packed(70, 9, 0.5f, &rng);
+  packed.pack_int8();
+  const llm::autograd::NoGradGuard no_grad;
+
+  const llm::Tensor pair = random_tensor(llm::Shape({2, 70}), 9208);
+  const llm::Tensor together = packed.forward(Var::constant(pair)).value();
+  for (int64_t row = 0; row < 2; ++row) {
+    llm::Tensor single = llm::Tensor::zeros(llm::Shape({1, 70}));
+    for (int64_t i = 0; i < 70; ++i) {
+      single(0, i) = pair(row, i);
+    }
+    const llm::Tensor alone = packed.forward(Var::constant(single)).value();
+    for (int64_t j = 0; j < 9; ++j) {
+      LLM_CHECK_MSG(alone(0, j) == together(row, j),
+                    "строка " << row << ", столбец " << j
+                              << ": результат зависит от соседа");
+    }
+  }
+}
+
+LLM_TEST(Int8Model, QuantizedCopyIsDroppedWhereTheWeightCanChange) {
+  // Копия расходится с весом молча, поэтому сбрасывается везде, где вес может
+  // измениться: при выдаче ссылок наружу (collect) и при вплавлении адаптера.
+  // Тот же порядок событий уже ловил половинную разрядность — упаковать,
+  // навесить адаптер, вплавить — и копия, снятая ДО вплавления, снова
+  // оказывалась действующей.
+  llm::Rng rng(9209);
+  Linear layer(70, 9, 0.5f, &rng);
+
+  layer.pack_int8();
+  LLM_CHECK(layer.uses_int8());
+  layer.enable_lora(4, 8.0f, &rng);
+  LLM_CHECK_MSG(!layer.uses_int8(), "адаптер не отключил квантованный путь");
+  layer.merge_lora();
+  LLM_CHECK_MSG(!layer.uses_int8(),
+                "после вплавления осталась копия, снятая до него");
+
+  layer.pack_int8();
+  LLM_CHECK(layer.uses_int8());
+  std::vector<llm::nn::NamedParameter> kept;
+  layer.collect("lin", &kept, llm::nn::Prepared::kKeep);
+  LLM_CHECK_MSG(layer.uses_int8(),
+                "чтение параметров без изменений сбросило "
+                "копию");
+  std::vector<llm::nn::NamedParameter> released;
+  layer.collect("lin", &released);
+  LLM_CHECK_MSG(!layer.uses_int8(),
+                "выдача изменяемых ссылок не сбросила копию");
+}
+
+LLM_TEST(Int8Model, PackQuantisesExactlyTheMatricesItDeclares) {
+  // Сколько байт заняла копия — это ТОЧНЫЙ список квантованных матриц. Проверка
+  // сделана не на «больше нуля»: именно число и фиксирует, что роутер MoE и
+  // вентиль общего эксперта, а в линейном внимании beta и decay остались в
+  // float. Квантуй кто-то их по ошибке, число разошлось бы.
+  const auto expected_for = [](const ModelConfig& config) {
+    const int64_t d = config.d_model;
+    // Выходная проекция — матрица (d_model, словарь) и при связанных
+    // эмбеддингах (квантованная таблица), и при отдельной голове (Linear).
+    int64_t total = matrix_bytes(d, config.vocab_size);
+    for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+      if (config.layer_kind(layer) == llm::nn::LayerKind::kAttention) {
+        total += matrix_bytes(d, config.query_width()) +
+                 2 * matrix_bytes(d, config.kv_dim()) +
+                 matrix_bytes(config.attention_dim(), d);
+      } else {
+        total += matrix_bytes(d, config.linear_conv_dim()) +
+                 matrix_bytes(d, config.linear_v_dim()) +
+                 matrix_bytes(config.linear_v_dim(), d);
+      }
+      if (config.layer_is_sparse(layer)) {
+        total += config.moe_experts * (2 * matrix_bytes(d, config.moe_hidden) +
+                                       matrix_bytes(config.moe_hidden, d));
+        if (config.moe_shared_hidden != 0) {
+          total += 2 * matrix_bytes(d, config.moe_shared_hidden) +
+                   matrix_bytes(config.moe_shared_hidden, d);
+        }
+      } else {
+        total += 2 * matrix_bytes(d, config.ffn_hidden) +
+                 matrix_bytes(config.ffn_hidden, d);
+      }
+    }
+    return total;
+  };
+
+  ModelConfig dense;
+  dense.vocab_size = 96;
+  dense.d_model = 64;
+  dense.n_layers = 2;
+  dense.n_heads = 4;
+  dense.n_kv_heads = 2;
+  dense.max_seq_len = 32;
+  dense.ffn_hidden = 128;
+  dense.validate();
+
+  ModelConfig untied = dense;
+  untied.tie_embeddings = false;
+  untied.validate();
+
+  const ModelConfig sparse = ModelConfig::moe_nano();
+  const ModelConfig hybrid = ModelConfig::qwen();
+  LLM_CHECK_MSG(hybrid.full_attention_period != 0, "пресет не гибридный");
+  LLM_CHECK_MSG(sparse.moe_experts != 0, "пресет не разреженный");
+
+  // С общим экспертом: у moe_nano его нет, и без этой конфигурации ветка
+  // общего эксперта не исполнялась бы вовсе — порча «общий эксперт не
+  // квантуется» прошла бы незамеченной. На этом и попались.
+  ModelConfig shared = sparse;
+  shared.moe_shared_hidden = 64;
+  shared.validate();
+
+  const ModelConfig configs[] = {dense, untied, sparse, hybrid, shared};
+  const char* const names[] = {"плотная", "без связанных эмбеддингов",
+                               "разреженная", "гибридная",
+                               "разреженная с общим экспертом"};
+  for (int i = 0; i < 5; ++i) {
+    Model model(configs[i], 77);
+    const int64_t bytes = model.pack_int8();
+    LLM_CHECK_MSG(bytes == expected_for(configs[i]),
+                  names[i] << ": квантовано " << bytes << " байт, ожидалось "
+                           << expected_for(configs[i]));
+  }
+}
+
+LLM_TEST(Int8Model, DecodingStaysCloseToFloat) {
+  // Декодирование по одному токену через кэш — тот путь, ради которого всё
+  // затеяно. Порог снят измерением на пяти моделях со случайными весами: худшее
+  // отклонение логита 0.47% размаха, берётся 1%. Модели со случайными весами
+  // вообще-то не показатель — осмысленное число даёт обученный чекпоинт
+  // (apps/quant_quality, README), — но тест на коррелированность с float
+  // они проводят.
+  //
+  // Три конфигурации: связанные эмбеддинги (квантованная таблица), отдельная
+  // голова (Linear) и свободные члены у проекций.
+  ModelConfig base;
+  base.vocab_size = 96;
+  base.d_model = 64;
+  base.n_layers = 2;
+  base.n_heads = 4;
+  base.n_kv_heads = 2;
+  base.max_seq_len = 32;
+  base.ffn_hidden = 128;
+  base.validate();
+  ModelConfig untied = base;
+  untied.tie_embeddings = false;
+  untied.validate();
+  ModelConfig biased = base;
+  biased.qk_norm = true;
+  biased.attention_qkv_bias = true;
+  biased.validate();
+
+  const ModelConfig configs[] = {base, untied, biased};
+  for (int c = 0; c < 3; ++c) {
+    Model plain(configs[c], 100);
+    Model packed(configs[c], 100);
+    packed.pack_int8();
+    const llm::autograd::NoGradGuard no_grad;
+    llm::nn::KvCache cache_plain(configs[c], 1);
+    llm::nn::KvCache cache_packed(configs[c], 1);
+    bool anything_differs = false;
+    for (int step = 0; step < 12; ++step) {
+      const std::vector<int32_t> id(1, static_cast<int32_t>((step * 7) % 96));
+      const llm::Tensor a =
+          plain.forward_last(id, 1, 1, cache_plain.length(), &cache_plain)
+              .value();
+      const llm::Tensor b =
+          packed.forward_last(id, 1, 1, cache_packed.length(), &cache_packed)
+              .value();
+      LLM_CHECK_MSG(
+          worst_difference(a, b) < 0.01 * spread_of(a),
+          "конфигурация " << c << ", шаг " << step << ": логиты ушли от float");
+      anything_differs = anything_differs || !bitwise_equal(a, b);
+    }
+    LLM_CHECK_MSG(anything_differs,
+                  "конфигурация " << c << ": логиты совпали с float до бита — "
+                                  << "квантованный путь не включился");
+  }
+}
+
+LLM_TEST(Int8Model, PromptPassStaysInFloat) {
+  // Разбор затравки идёт пачкой, то есть строк больше порога, и обязан идти по
+  // float: на квантованном он был бы в несколько раз медленнее. Проверяется
+  // побитовым совпадением с моделью без квантования.
+  ModelConfig config;
+  config.vocab_size = 96;
+  config.d_model = 64;
+  config.n_layers = 2;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 32;
+  config.ffn_hidden = 128;
+  config.validate();
+  Model plain(config, 100);
+  Model packed(config, 100);
+  packed.pack_int8();
+
+  const llm::autograd::NoGradGuard no_grad;
+  const std::vector<int32_t> prompt = {3, 14, 15, 9, 26, 5};
+  const llm::Tensor a = plain.forward_last(prompt, 1, 6, 0).value();
+  const llm::Tensor b = packed.forward_last(prompt, 1, 6, 0).value();
+  LLM_CHECK_MSG(bitwise_equal(a, b),
+                "разбор затравки пошёл по квантованным весам");
+}
+
+LLM_TEST(Int8Model, DecodingIsBitIdenticalWhateverTheKernelAndThreadCount) {
+  // Свойство, ради которого целые взяты: генерация на квантованных весах не
+  // зависит ни от набора инструкций, ни от числа потоков, ДО БИТА — по всей
+  // модели, а не на одном умножении. Проверяется на логитах всех шагов.
+  ModelConfig config;
+  config.vocab_size = 96;
+  config.d_model = 64;
+  config.n_layers = 2;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 32;
+  config.ffn_hidden = 128;
+  config.validate();
+  Model model(config, 100);
+  model.pack_int8();
+
+  const auto decode = [&](int width) {
+    const WidthGuard guard(width);
+    const llm::autograd::NoGradGuard no_grad;
+    llm::nn::KvCache cache(config, 1);
+    std::vector<float> all;
+    for (int step = 0; step < 10; ++step) {
+      const std::vector<int32_t> id(1, static_cast<int32_t>((step * 5) % 96));
+      const llm::Tensor logits =
+          model.forward_last(id, 1, 1, cache.length(), &cache).value();
+      all.insert(all.end(), logits.data(), logits.data() + logits.numel());
+    }
+    return all;
+  };
+
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  std::vector<float> reference;
+  {
+    const ForcedInt8Kernel forced(table[0].kernel);
+    reference = decode(1);
+  }
+  bool anything_nonzero = false;
+  for (std::size_t i = 0; i < reference.size(); ++i) {
+    anything_nonzero = anything_nonzero || reference[i] != 0.0f;
+  }
+  LLM_CHECK_MSG(anything_nonzero, "логиты нулевые — сравнивать нечего");
+
+  int checked = 0;
+  for (int i = 0; i < count; ++i) {
+    if (!table[i].available) {
+      continue;
+    }
+    for (int width = 1; width <= 4; width += 3) {
+      const ForcedInt8Kernel forced(table[i].kernel);
+      const std::vector<float> actual = decode(width);
+      LLM_CHECK(actual.size() == reference.size());
+      for (std::size_t j = 0; j < actual.size(); ++j) {
+        LLM_CHECK_MSG(actual[j] == reference[j], table[i].kernel.name
+                                                     << ", потоков " << width
+                                                     << ", элемент " << j
+                                                     << ": логит разошёлся");
+      }
+      ++checked;
+    }
+  }
+  LLM_CHECK_MSG(checked >= 2, "сверено меньше двух сочетаний");
+}
+
+LLM_TEST(Int8Model, QuantisedEmbeddingTableServesTheOutputProjection) {
+  // Квантованная таблица эмбеддингов обслуживает выходную проекцию при
+  // связанных эмбеддингах, и сквозные проверки выше этого не видят: слои
+  // квантованы тоже, и логиты отличаются от float и без таблицы.
+  //
+  // Поэтому слои здесь ОБНУЛЕНЫ: выходные проекции внимания и FFN нулевые, блок
+  // прибавляет к остатку точный нуль, и логиты равны выходной проекции
+  // нормированного эмбеддинга — и больше ничему. Тогда различие между float и
+  // квантованной моделью может прийти только из таблицы.
+  ModelConfig config;
+  config.vocab_size = 96;
+  config.d_model = 64;
+  config.n_layers = 1;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 32;
+  config.ffn_hidden = 128;
+  config.init_std = 0.3f;
+  config.validate();
+
+  Model plain(config, 100);
+  Model packed(config, 100);
+  const auto zero_blocks = [](Model* model) {
+    std::vector<llm::nn::NamedParameter> parameters = model->parameters();
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const std::string& name = parameters[i].name;
+      if (name.find("attention.output") != std::string::npos ||
+          name.find("mlp.down") != std::string::npos) {
+        llm::Tensor& value = parameters[i].value->value();
+        for (int64_t k = 0; k < value.numel(); ++k) {
+          value.data()[k] = 0.0f;
+        }
+      }
+    }
+  };
+  zero_blocks(&plain);
+  zero_blocks(&packed);
+  packed.pack_int8();
+
+  const llm::autograd::NoGradGuard no_grad;
+  const std::vector<int32_t> id(1, 7);
+  const llm::Tensor expected = plain.forward_last(id, 1, 1, 0).value();
+  const llm::Tensor actual = packed.forward_last(id, 1, 1, 0).value();
+  LLM_CHECK_MSG(!bitwise_equal(expected, actual),
+                "выход совпал с float до бита — таблица не квантована");
+  LLM_CHECK_MSG(worst_difference(expected, actual) < 0.01 * spread_of(expected),
+                "выход через квантованную таблицу ушёл от float");
+
+  // И обратно: выдача изменяемых ссылок объявляет таблицу недействительной,
+  // как и копии слоёв, — и модель снова считает по float до бита.
+  packed.parameters();
+  const llm::Tensor after = packed.forward_last(id, 1, 1, 0).value();
+  LLM_CHECK_MSG(bitwise_equal(expected, after),
+                "после parameters() таблица осталась квантованной");
 }

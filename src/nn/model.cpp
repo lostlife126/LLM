@@ -174,7 +174,34 @@ void Linear::pack_half() {
   floats_to_half(dense.data(), half_.data(), dense.numel());
 }
 
+int64_t Linear::pack_int8() {
+  int8_ = quantize_weights_int8(weight_.value());
+  return int8_.bytes();
+}
+
+void Linear::drop_int8() {
+  // Как и у drop_half: память отдаётся, а не только забывается.
+  int8_.values.clear();
+  int8_.scales.clear();
+  std::vector<int8_t>().swap(int8_.values);
+  std::vector<float>().swap(int8_.scales);
+}
+
 Var Linear::forward(const Var& input) const {
+  // Квантованный путь — только на прямом проходе без градиента и только при
+  // малом числе строк: на большом он медленнее обычного (kInt8MaxRows).
+  // Ранг больше трёх matmul_int8 не принимает, и такие входы идут по обычному
+  // пути, а не падают.
+  if (uses_int8() && !autograd::grad_enabled() && input.shape().rank() <= 3 &&
+      input.shape().rank() >= 2) {
+    const int64_t width = input.shape().dim(input.shape().rank() - 1);
+    const int64_t rows = width == 0 ? 0 : input.value().numel() / width;
+    if (rows <= kInt8MaxRows) {
+      const Var quantized =
+          Var::constant(ops::matmul_int8(input.value(), int8_.matrix()));
+      return has_bias_ ? autograd::add(quantized, bias_) : quantized;
+    }
+  }
   if (uses_half() && !autograd::grad_enabled()) {
     // Лента здесь не строится, и это не упрощение ради краткости: половинная
     // разрядность применяется там, где градиента нет вовсе. Если построение
@@ -250,6 +277,7 @@ void Linear::merge_lora() {
   lora_scale_ = 0.0f;
   has_lora_ = false;
   drop_half();
+  drop_int8();
 }
 
 void Linear::collect(const std::string& prefix,
@@ -270,6 +298,7 @@ void Linear::collect(const std::string& prefix,
   // рабочую копию значило бы замедлять модель фактом печати её размера.
   if (prepared == Prepared::kRelease) {
     drop_half();
+    drop_int8();
   }
 
   NamedParameter parameter;
@@ -558,6 +587,11 @@ void Attention::pack_half() {
   output_.pack_half();
 }
 
+int64_t Attention::pack_int8() {
+  return query_.pack_int8() + key_.pack_int8() + value_.pack_int8() +
+         output_.pack_int8();
+}
+
 void Attention::collect(const std::string& prefix,
                         std::vector<NamedParameter>* out, Prepared prepared) {
   if (config_.qk_norm) {
@@ -647,6 +681,14 @@ void Mlp::pack_half() {
   }
   up_.pack_half();
   down_.pack_half();
+}
+
+int64_t Mlp::pack_int8() {
+  int64_t bytes = 0;
+  if (kind_ == FfnKind::kSwiGlu) {
+    bytes += gate_.pack_int8();
+  }
+  return bytes + up_.pack_int8() + down_.pack_int8();
 }
 
 void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out,
@@ -860,6 +902,16 @@ void LinearAttention::pack_half() {
   output_.pack_half();
 }
 
+int64_t LinearAttention::pack_int8() {
+  // beta_ и decay_ НЕ квантуются, и причин две. По байтам это ничто: по одному
+  // столбцу на голову значений. А по смыслу они питают рекуррентное правило
+  // обновления — decay идёт под softplus и экспоненту в коэффициент забывания,
+  // beta задаёт силу записи, и шум в них копится по всей длине
+  // последовательности, а не по одному слою. ЧУВСТВИТЕЛЬНОСТЬ Я НЕ ИЗМЕРЯЛ: это
+  // осторожность, а не результат. Квантовать их, чтобы выяснить, — одна строка.
+  return qkv_.pack_int8() + gate_.pack_int8() + output_.pack_int8();
+}
+
 MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng) : config_(config) {
   LLM_CHECK_GT(config.moe_experts, static_cast<int64_t>(0));
 
@@ -1037,6 +1089,23 @@ void MoeMlp::pack_half() {
     shared_.pack_half();
     shared_gate_.pack_half();
   }
+}
+
+int64_t MoeMlp::pack_int8() {
+  // Роутер и вентиль общего эксперта НЕ квантуются. По байтам это
+  // (d_model x экспертов) и (d_model x 1) — пустяк. А по смыслу роутер выбирает
+  // экспертов ДИСКРЕТНО: шум в логитах, который в обычном слое сдвинул бы
+  // выход на долю процента, здесь способен перевернуть выбор top-k и отправить
+  // токен к другому эксперту целиком. ЧАСТОТУ ТАКИХ ПЕРЕВОРОТОВ Я НЕ ИЗМЕРЯЛ:
+  // это осторожность, а не результат.
+  int64_t bytes = 0;
+  for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
+    bytes += experts_[expert].pack_int8();
+  }
+  if (config_.moe_shared_hidden != 0) {
+    bytes += shared_.pack_int8();
+  }
+  return bytes;
 }
 
 void MoeMlp::collect(const std::string& prefix,
@@ -1221,6 +1290,14 @@ void Block::pack_half() {
   }
 }
 
+int64_t Block::pack_int8() {
+  int64_t bytes = kind_ == LayerKind::kLinearAttention
+                      ? linear_attention_.pack_int8()
+                      : attention_.pack_int8();
+  bytes += sparse_ ? moe_mlp_.pack_int8() : mlp_.pack_int8();
+  return bytes;
+}
+
 void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
                     Prepared prepared) {
   attention_norm_.collect(prefix + ".attention_norm", out);
@@ -1328,6 +1405,15 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 
 Var Model::project_logits(const Var& hidden) const {
   if (config_.tie_embeddings) {
+    // Квантованный путь — при малом числе строк, как у Linear::forward.
+    if (!int8_embedding_.values.empty() && !autograd::grad_enabled() &&
+        hidden.shape().rank() >= 2 && hidden.shape().rank() <= 3) {
+      const int64_t rows = hidden.value().numel() / config_.d_model;
+      if (rows <= kInt8MaxRows) {
+        return Var::constant(
+            ops::matmul_int8(hidden.value(), int8_embedding_.matrix()));
+      }
+    }
     if (!half_embedding_transposed_.empty() && !autograd::grad_enabled()) {
       ops::HalfMatrix matrix;
       matrix.values = half_embedding_transposed_.data();
@@ -1489,6 +1575,22 @@ void Model::pack_half() {
   }
 }
 
+int64_t Model::pack_int8() {
+  int64_t bytes = 0;
+  for (std::size_t i = 0; i < blocks_.size(); ++i) {
+    bytes += blocks_[i].pack_int8();
+  }
+  if (!config_.tie_embeddings) {
+    return bytes + lm_head_.pack_int8();
+  }
+  // Таблица (словарь, d_model) — это выходной вес (d_model, словарь),
+  // транспонированный. Транспонированный ВИД читается по индексам, и
+  // квантователь собирает из него столбцы без отдельной копии.
+  int8_embedding_ =
+      quantize_weights_int8(token_embedding_.value().transpose(0, 1));
+  return bytes + int8_embedding_.bytes();
+}
+
 std::vector<NamedParameter> Model::parameters() {
   // Те же соображения, что у Linear::collect: наружу уходят изменяемые ссылки,
   // значит подготовленные для инференса копии больше не обязаны совпадать с
@@ -1496,6 +1598,7 @@ std::vector<NamedParameter> Model::parameters() {
   // линейных слоёв — внутри их collect.
   embedding_transposed_ = autograd::Var();
   std::vector<Half>().swap(half_embedding_transposed_);
+  int8_embedding_ = Int8Weights();
   return collect_parameters(Prepared::kRelease);
 }
 

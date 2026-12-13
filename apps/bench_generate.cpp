@@ -98,15 +98,30 @@ int main(int argc, char** argv) {
   const double half = measure(&model, prompt, tokens);
   const llm::ops::GemmTraffic half_traffic = llm::ops::traffic();
 
+  // Восьмиразрядные веса меряются на МОДЕЛИ БЕЗ половинной копии: parameters()
+  // объявляет все подготовленные копии недействительными (так устроено
+  // намеренно, см. Linear::collect), и prepare_inference нужен заново — иначе
+  // при связанных эмбеддингах обычный путь снова перекладывал бы таблицу.
+  // Если оставить половинную копию, она подхватила бы все проходы со строками
+  // выше порога, и замер мерил бы смесь двух форматов.
+  model.parameters();
+  model.prepare_inference();
+  const int64_t quantized_bytes = model.pack_int8();
+  llm::ops::reset_traffic();
+  const double quantized = measure(&model, prompt, tokens);
+
   std::printf("\nобычная разрядность:   %7.1f токенов/с\n", plain);
   std::printf("половинная разрядность: %7.1f токенов/с\n", half);
+  std::printf("8 разрядов, блок 32:    %7.1f токенов/с (копия весов %.1f МБ)\n",
+              quantized, static_cast<double>(quantized_bytes) / 1048576.0);
   // Ни одного токена — делить не на что. При нулевом пределе на длину
   // отношение выводилось как «-nanx»: числа нет, а строка есть.
   if (plain <= 0.0 || half <= 0.0) {
     std::printf("отношение: не считалось, токенов не сгенерировано\n");
     return 0;
   }
-  std::printf("отношение: %.2fx\n", half / plain);
+  std::printf("отношение: половинная %.2fx, 8 разрядов %.2fx\n", half / plain,
+              quantized / plain);
 
   if (plain_traffic.enabled) {
     // Доля весов в чтении — это потолок для любого дальнейшего сжатия. Если
