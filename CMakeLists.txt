@@ -143,6 +143,8 @@ target_link_libraries(bench_fp8 PRIVATE llm_core)
 
 add_executable(bench_half apps/bench_half.cpp)
 target_link_libraries(bench_half PRIVATE llm_core)
+add_executable(bench_int8 apps/bench_int8.cpp)
+target_link_libraries(bench_int8 PRIVATE llm_core)
 
 add_executable(bench_qk apps/bench_qk.cpp)
 target_link_libraries(bench_qk PRIVATE llm_core)

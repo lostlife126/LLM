@@ -42,6 +42,21 @@ std::vector<float> round_trip(const std::vector<float>& source) {
   return restored;
 }
 
+// Возвращает автоматический выбор ядра при любом выходе из области видимости,
+// в том числе через исключение: иначе упавшая проверка внутри перебора
+// оставляла бы принудительный выбор включённым, и последующие тесты считались
+// бы чужим ядром. Та же защита стоит у ядер экспоненты и микроядер GEMM.
+class ForcedInt8Kernel {
+ public:
+  explicit ForcedInt8Kernel(const llm::ops::Int8Kernel& kernel) {
+    llm::ops::force_int8_kernel(&kernel);
+  }
+  ~ForcedInt8Kernel() { llm::ops::force_int8_kernel(nullptr); }
+
+  ForcedInt8Kernel(const ForcedInt8Kernel&) = delete;
+  ForcedInt8Kernel& operator=(const ForcedInt8Kernel&) = delete;
+};
+
 }  // namespace
 
 LLM_TEST(Int8, PeakOfEveryBlockLandsExactlyOnTheEdgeOfTheGrid) {
@@ -504,4 +519,210 @@ LLM_TEST(Int8, StorageIsSmallerThanFloatByTheFactorItPromises) {
   LLM_CHECK_MSG(std::fabs(float_bytes / static_cast<double>(packed.bytes()) -
                           3.5555) < 0.001,
                 "сжатие вышло не 3.56 раза");
+}
+
+LLM_TEST(Int8, EveryKernelAgreesBitForBitOnEveryLengthAndValue) {
+  // Главная проверка шага. Целая сумма точна, поэтому все ядра обязаны совпасть
+  // между собой не «близко», а до бита, — и считается это на ВСЕХ длинах строки
+  // от нуля до двух с лишним блоков, потому что ошибка живёт в хвостах: у AVX2
+  // и NEON основной цикл берёт шестнадцать значений, и хвост короче
+  // шестнадцати обрабатывается отдельным кодом, которого на кратных длинах
+  // нет вовсе.
+  //
+  // Значения берутся из ПОЛНОГО диапазона int8, включая -128, которого
+  // квантователь не выдаёт: точность ядра не должна зависеть от того, что
+  // сегодня подаёт ему квантователь.
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  LLM_CHECK_MSG(count >= 2, "нет ни одного векторного ядра — сверять не с чем");
+
+  llm::Rng rng(9101);
+  int checked = 0;
+  for (int depth = 0; depth <= 2 * static_cast<int>(llm::kQuantBlock) + 19;
+       ++depth) {
+    const int64_t blocks = llm::quant_blocks(depth);
+    std::vector<int8_t> a(static_cast<std::size_t>(depth) + 1, 0);
+    std::vector<int8_t> b(static_cast<std::size_t>(depth) + 1, 0);
+    std::vector<float> a_scales(static_cast<std::size_t>(blocks) + 1, 0.0f);
+    std::vector<float> b_scales(static_cast<std::size_t>(blocks) + 1, 0.0f);
+    for (int i = 0; i < depth; ++i) {
+      a[static_cast<std::size_t>(i)] =
+          static_cast<int8_t>(static_cast<int>(rng.uniform(-128.0f, 127.99f)));
+      b[static_cast<std::size_t>(i)] =
+          static_cast<int8_t>(static_cast<int>(rng.uniform(-128.0f, 127.99f)));
+    }
+    for (int64_t block = 0; block < blocks; ++block) {
+      a_scales[static_cast<std::size_t>(block)] = rng.uniform(1e-3f, 1.0f);
+      b_scales[static_cast<std::size_t>(block)] = rng.uniform(1e-3f, 1.0f);
+    }
+
+    const float reference = table[0].kernel.dot_row(
+        a.data(), a_scales.data(), b.data(), b_scales.data(), depth);
+    for (int i = 1; i < count; ++i) {
+      if (!table[i].available) {
+        continue;
+      }
+      const float actual = table[i].kernel.dot_row(
+          a.data(), a_scales.data(), b.data(), b_scales.data(), depth);
+      LLM_CHECK_MSG(actual == reference, table[i].kernel.name
+                                             << ", длина " << depth << ": "
+                                             << actual << " против эталонного "
+                                             << reference);
+      ++checked;
+    }
+  }
+  // Сторож: хотя бы одно векторное ядро реально участвовало в сверке, иначе
+  // цикл выше проходил бы вхолостую на машине без AVX2 и без NEON.
+  LLM_CHECK_MSG(checked > 0, "ни одно векторное ядро не было доступно");
+}
+
+LLM_TEST(Int8, EveryKernelHandlesTheLargestPossibleBlockSum) {
+  // Край: два наибольших по модулю блока подряд. Сумма блока 516 128 с обоими
+  // знаками — наибольшая по модулю, какая возможна при квантовании, и именно на
+  // ней ядро с насыщением или с шестнадцатиразрядным накопителем дало бы
+  // неверный ответ. Проверяется на равенство точному значению, посчитанному
+  // здесь же в int64, а не на согласие ядер друг с другом: все они могли бы
+  // одинаково ошибаться.
+  const int64_t depth = 2 * llm::kQuantBlock;
+  std::vector<int8_t> positive(static_cast<std::size_t>(depth), 127);
+  std::vector<int8_t> negative(static_cast<std::size_t>(depth), -127);
+  const float a_scales[2] = {1.0f, 1.0f};
+  const float b_scales[2] = {1.0f, 1.0f};
+
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  const float per_block =
+      127.0f * 127.0f * static_cast<float>(llm::kQuantBlock);
+  for (int i = 0; i < count; ++i) {
+    if (!table[i].available) {
+      continue;
+    }
+    const float same = table[i].kernel.dot_row(
+        positive.data(), a_scales, positive.data(), b_scales, depth);
+    const float opposite = table[i].kernel.dot_row(
+        positive.data(), a_scales, negative.data(), b_scales, depth);
+    LLM_CHECK_MSG(same == 2.0f * per_block, table[i].kernel.name
+                                                << ": " << same << " вместо "
+                                                << 2.0f * per_block);
+    LLM_CHECK_MSG(opposite == -2.0f * per_block,
+                  table[i].kernel.name << ": " << opposite << " вместо "
+                                       << -2.0f * per_block);
+  }
+}
+
+LLM_TEST(Int8, EveryKernelSumsBlocksInIndexOrder) {
+  // Порядок блоков — договор, и после переноса суммы внутрь ядер он живёт в
+  // КАЖДОМ из них отдельно. Проверка прежняя — три вклада вида 1, X, -X, у
+  // которых прямой порядок даёт нуль, а обратный единицу, — но теперь она
+  // гоняется по таблице ядер, а не по одной функции умножения.
+  const int64_t depth = 3 * llm::kQuantBlock;
+  std::vector<int8_t> a(static_cast<std::size_t>(depth), 0);
+  std::vector<int8_t> b(static_cast<std::size_t>(depth), 0);
+  a[0] = 1;
+  b[0] = 1;
+  a[static_cast<std::size_t>(llm::kQuantBlock)] = 1;
+  b[static_cast<std::size_t>(llm::kQuantBlock)] = 1;
+  a[static_cast<std::size_t>(2 * llm::kQuantBlock)] = 1;
+  b[static_cast<std::size_t>(2 * llm::kQuantBlock)] = -1;
+  // Масштабы задают вклады: 1, 1e8, -1e8 (произведение целых везде единица).
+  const float a_scales[3] = {1.0f, 1e8f, 1e8f};
+  const float b_scales[3] = {1.0f, 1.0f, 1.0f};
+
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  for (int i = 0; i < count; ++i) {
+    if (!table[i].available) {
+      continue;
+    }
+    const float result =
+        table[i].kernel.dot_row(a.data(), a_scales, b.data(), b_scales, depth);
+    LLM_CHECK_MSG(result == 0.0f, table[i].kernel.name
+                                      << ": сумма по блокам дала " << result
+                                      << " вместо нуля");
+  }
+  // Сторож: обратный порядок обязан давать НЕ нуль, иначе проверка не
+  // различает порядки. Считается здесь же, теми же числами.
+  const float reversed = (-1e8f + 1e8f) + 1.0f;
+  LLM_CHECK_MSG(reversed == 1.0f, "сторож порядка не различает перестановку");
+}
+
+LLM_TEST(Int8, MatmulIsBitIdenticalUnderEveryKernel) {
+  // Сквозная сверка на уровне умножения матриц: результат обязан не зависеть от
+  // выбранного ядра до бита. Это и есть то свойство, ради которого целые взяты.
+  const llm::Tensor a = random_tensor(llm::Shape({7, 83}), 9102);
+  const llm::Tensor weight = random_tensor(llm::Shape({83, 9}), 9103);
+  const llm::Int8Weights packed = llm::quantize_weights_int8(weight);
+
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  llm::Tensor reference;
+  {
+    const ForcedInt8Kernel forced(table[0].kernel);
+    reference = llm::ops::matmul_int8(a, packed.matrix());
+  }
+  int checked = 0;
+  for (int i = 1; i < count; ++i) {
+    if (!table[i].available) {
+      continue;
+    }
+    const ForcedInt8Kernel forced(table[i].kernel);
+    const llm::Tensor actual = llm::ops::matmul_int8(a, packed.matrix());
+    for (int64_t j = 0; j < reference.numel(); ++j) {
+      LLM_CHECK_MSG(actual.data()[j] == reference.data()[j],
+                    table[i].kernel.name << ", элемент " << j << ": "
+                                         << actual.data()[j] << " против "
+                                         << reference.data()[j]);
+    }
+    ++checked;
+  }
+  LLM_CHECK_MSG(checked > 0, "ни одно векторное ядро не было доступно");
+}
+
+LLM_TEST(Int8, BlockContributionIsScalesFirstThenProduct) {
+  // Выражение вклада блока — часть договора: (scale_a * scale_b) * product, а
+  // не scale_a * (scale_b * product). Для float это РАЗНЫЕ числа в последнем
+  // разряде, и вклад общий для всех ядер через одну функцию, поэтому согласие
+  // ядер между собой перегруппировку не увидит: ошибись она — ошиблись бы все
+  // одинаково. Видит её только сравнение с буквальной записью договора.
+  //
+  // Строка из одного блока: итог равен вкладу этого блока, прибавленному к
+  // нулю, то есть самому вкладу.
+  llm::Rng rng(9104);
+  int count = 0;
+  const llm::ops::Int8KernelChoice* table = llm::ops::all_int8_kernels(&count);
+  int groupings_differ = 0;
+  for (int attempt = 0; attempt < 300; ++attempt) {
+    std::vector<int8_t> a(static_cast<std::size_t>(llm::kQuantBlock), 0);
+    std::vector<int8_t> b(static_cast<std::size_t>(llm::kQuantBlock), 0);
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      a[i] =
+          static_cast<int8_t>(static_cast<int>(rng.uniform(-127.0f, 127.0f)));
+      b[i] =
+          static_cast<int8_t>(static_cast<int>(rng.uniform(-127.0f, 127.0f)));
+    }
+    const float scale_a = rng.uniform(1e-3f, 1.0f);
+    const float scale_b = rng.uniform(1e-3f, 1.0f);
+    const int32_t product =
+        llm::ops::dot_int8(a.data(), b.data(), llm::kQuantBlock);
+    const float expected = (scale_a * scale_b) * static_cast<float>(product);
+    const float other = scale_a * (scale_b * static_cast<float>(product));
+    if (expected != other) {
+      ++groupings_differ;
+    }
+    for (int i = 0; i < count; ++i) {
+      if (!table[i].available) {
+        continue;
+      }
+      const float actual = table[i].kernel.dot_row(a.data(), &scale_a, b.data(),
+                                                   &scale_b, llm::kQuantBlock);
+      LLM_CHECK_MSG(actual == expected,
+                    table[i].kernel.name << ", попытка " << attempt << ": "
+                                         << actual << " вместо " << expected);
+    }
+  }
+  // Сторож: другая группировка обязана была ДАВАТЬ другие числа хотя бы на
+  // части попыток, иначе проверка выше не отличила бы одну от другой.
+  LLM_CHECK_MSG(groupings_differ > 5,
+                "группировки совпали на всех попытках — проверка не "
+                "различает их");
 }

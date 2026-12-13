@@ -150,28 +150,32 @@ Tensor matmul_int8(const Tensor& a, const Int8Matrix& b) {
                       a_scales.data() + row * blocks);
   });
 
+  const Int8Kernel& kernel = best_int8_kernel();
+
+  // Делится по ЭЛЕМЕНТАМ результата, а не по строкам A, и это не вкус. При
+  // генерации строка одна (m = 1): деление по строкам оставило бы всю работу
+  // одному потоку, тогда как обычное умножение делит её по столбцам. Замер
+  // показал именно это: на одном потоке целые ядра быстрее float в 2.4-4.6
+  // раза, а при четырёх — вровень, потому что float занял четыре ядра, а целые
+  // одно.
+  //
+  // Каждый элемент считает ровно один поток и ни с кем не делится, поэтому ни
+  // порядок сложений, ни результат от числа потоков не зависят.
+  //
+  // Зерно — сколько элементов окупает вход в параллельную область (около двух
+  // микросекунд, см. core/thread_pool.h). Элемент стоит порядка k умножений
+  // с накоплением, поэтому зерно обратно пропорционально глубине.
+  const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(k, 1));
   float* destination = out.data();
-  for_rows(rows, n * k, [&](int64_t row) {
-    const int8_t* a_row = a_values.data() + row * k;
-    const float* a_row_scales = a_scales.data() + row * blocks;
-    float* out_row = destination + row * n;
-    for (int64_t column = 0; column < n; ++column) {
-      const int8_t* b_column = b.values + column * k;
-      const float* b_column_scales = b.scales + column * blocks;
-      // Сумма по блокам — с плавающей точкой и по возрастанию номера блока.
-      // Внутри блока сумма целая и точная, поэтому единственное место, где у
-      // этой функции вообще есть порядок сложений, — вот этот цикл.
-      float total = 0.0f;
-      for (int64_t block = 0; block < blocks; ++block) {
-        const int64_t begin = block * kQuantBlock;
-        const int64_t length =
-            begin + kQuantBlock < k ? kQuantBlock : k - begin;
-        const int32_t product =
-            dot_int8(a_row + begin, b_column + begin, length);
-        total += a_row_scales[block] * b_column_scales[block] *
-                 static_cast<float>(product);
-      }
-      out_row[column] = total;
+  parallel_range(rows * n, grain, [&](int64_t begin, int64_t end) {
+    for (int64_t index = begin; index < end; ++index) {
+      const int64_t row = index / n;
+      const int64_t column = index % n;
+      // Вся строка блоков — в ядре: сумма по блокам внутри него, по
+      // возрастанию номера, разбор в ops/int8_dot.h.
+      destination[index] = kernel.dot_row(
+          a_values.data() + row * k, a_scales.data() + row * blocks,
+          b.values + column * k, b.scales + column * blocks, k);
     }
   });
   return out;
