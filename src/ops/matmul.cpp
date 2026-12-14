@@ -6,6 +6,7 @@
 #include "core/check.h"
 #include "core/thread_pool.h"
 #include "ops/gemm.h"
+#include "ops/int4_dot.h"
 #include "ops/int8_dot.h"
 #include "ops/parallel.h"
 
@@ -176,6 +177,55 @@ Tensor matmul_int8(const Tensor& a, const Int8Matrix& b) {
       destination[index] = kernel.dot_row(
           a_values.data() + row * k, a_scales.data() + row * blocks,
           b.values + column * k, b.scales + column * blocks, k);
+    }
+  });
+  return out;
+}
+
+Tensor matmul_int4(const Tensor& a, const Int4Matrix& b) {
+  LLM_CHECK_MSG(a.rank() == 2 || a.rank() == 3,
+                "matmul_int4 ожидает ранг 2 или 3, получено " << a.shape());
+  LLM_CHECK_MSG(a.dim(-1) == b.depth,
+                "несовместимые формы: " << a.shape() << " и матрица " << b.depth
+                                        << " x " << b.width);
+
+  const int64_t k = b.depth;
+  const int64_t n = b.width;
+  const int64_t m = a.dim(-2);
+  const int64_t batch = a.rank() == 3 ? a.dim(0) : 1;
+  const int64_t rows = batch * m;
+
+  Tensor out =
+      Tensor::uninitialized(a.rank() == 2 ? Shape{m, n} : Shape{batch, m, n});
+  if (out.numel() == 0) {
+    return out;
+  }
+
+  const Tensor dense = a.is_contiguous() ? a : a.contiguous();
+  const float* source = dense.data();
+  const int64_t blocks = quant_blocks(k);
+  const int64_t row_bytes = int4_row_bytes(k);
+
+  // Активации квантуются один раз на строку, как у matmul_int8 (там же разбор
+  // того, почему не внутри цикла по столбцам и почему результат делится по
+  // элементам, а не по строкам).
+  std::vector<int8_t> a_values(static_cast<std::size_t>(rows * k), 0);
+  std::vector<float> a_scales(static_cast<std::size_t>(rows * blocks), 0.0f);
+  for_rows(rows, k, [&](int64_t row) {
+    quantize_row_int8(source + row * k, k, a_values.data() + row * k,
+                      a_scales.data() + row * blocks);
+  });
+
+  const Int4Kernel& kernel = best_int4_kernel();
+  const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(k, 1));
+  float* destination = out.data();
+  parallel_range(rows * n, grain, [&](int64_t begin, int64_t end) {
+    for (int64_t index = begin; index < end; ++index) {
+      const int64_t row = index / n;
+      const int64_t column = index % n;
+      destination[index] = kernel.dot_row(
+          a_values.data() + row * k, a_scales.data() + row * blocks,
+          b.values + column * row_bytes, b.scales + column * blocks, k);
     }
   });
   return out;

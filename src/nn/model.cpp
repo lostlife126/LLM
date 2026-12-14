@@ -195,8 +195,25 @@ int64_t Linear::pack_int8() {
   if (quantized_only_) {
     return int8_.bytes();
   }
+  drop_int4();
   int8_ = quantize_weights_int8(weight_.value());
   return int8_.bytes();
+}
+
+int64_t Linear::pack_int4() {
+  LLM_CHECK_MSG(!quantized_only_,
+                "у слоя нет float-веса (режим kInt8Only): в четыре разряда "
+                "квантовать нечего");
+  drop_int8();
+  int4_ = quantize_weights_int4(weight_.value());
+  return int4_.bytes();
+}
+
+void Linear::drop_int4() {
+  int4_.values.clear();
+  int4_.scales.clear();
+  std::vector<uint8_t>().swap(int4_.values);
+  std::vector<float>().swap(int4_.scales);
 }
 
 void Linear::drop_int8() {
@@ -247,6 +264,16 @@ Var Linear::forward(const Var& input) const {
   // малом числе строк: на большом он медленнее обычного (kInt8MaxRows).
   // Ранг больше трёх matmul_int8 не принимает, и такие входы идут по обычному
   // пути, а не падают.
+  if (uses_int4() && !autograd::grad_enabled() && input.shape().rank() <= 3 &&
+      input.shape().rank() >= 2) {
+    const int64_t width = input.shape().dim(input.shape().rank() - 1);
+    const int64_t rows = width == 0 ? 0 : input.value().numel() / width;
+    if (rows <= kInt4MaxRows) {
+      const Var quantized =
+          Var::constant(ops::matmul_int4(input.value(), int4_.matrix()));
+      return has_bias_ ? autograd::add(quantized, bias_) : quantized;
+    }
+  }
   if (uses_int8() && !autograd::grad_enabled() && input.shape().rank() <= 3 &&
       input.shape().rank() >= 2) {
     const int64_t width = input.shape().dim(input.shape().rank() - 1);
@@ -339,6 +366,7 @@ void Linear::merge_lora() {
   has_lora_ = false;
   drop_half();
   drop_int8();
+  drop_int4();
 }
 
 void Linear::collect(const std::string& prefix,
@@ -360,6 +388,7 @@ void Linear::collect(const std::string& prefix,
   if (prepared == Prepared::kRelease) {
     drop_half();
     drop_int8();
+    drop_int4();
   }
 
   NamedParameter parameter;
@@ -836,6 +865,13 @@ int64_t Attention::pack_int8() {
   return query_.pack_int8() +
          (shares_kv_ ? 0 : key_.pack_int8() + value_.pack_int8()) +
          output_.pack_int8();
+}
+
+int64_t Attention::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  return query_.pack_int4() +
+         (shares_kv_ ? 0 : key_.pack_int4() + value_.pack_int4()) +
+         output_.pack_int4();
 }
 
 void Attention::collect(const std::string& prefix,
@@ -1506,6 +1542,18 @@ int64_t LatentAttention::pack_int8() {
   return bytes;
 }
 
+int64_t LatentAttention::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  int64_t bytes =
+      kv_down_.pack_int4() + kv_up_.pack_int4() + output_.pack_int4();
+  if (config_.mla_q_rank > 0) {
+    bytes += q_down_.pack_int4() + q_up_.pack_int4();
+  } else {
+    bytes += query_.pack_int4();
+  }
+  return bytes;
+}
+
 void LatentAttention::collect(const std::string& prefix,
                               std::vector<NamedParameter>* out,
                               Prepared prepared) {
@@ -1687,6 +1735,15 @@ int64_t Mlp::pack_int8() {
     bytes += gate_.pack_int8();
   }
   return bytes + up_.pack_int8() + down_.pack_int8();
+}
+
+int64_t Mlp::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  int64_t bytes = 0;
+  if (gated()) {
+    bytes += gate_.pack_int4();
+  }
+  return bytes + up_.pack_int4() + down_.pack_int4();
 }
 
 void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out,
@@ -1915,6 +1972,11 @@ int64_t LinearAttention::pack_int8() {
   return qkv_.pack_int8() + gate_.pack_int8() + output_.pack_int8();
 }
 
+int64_t LinearAttention::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  return qkv_.pack_int4() + gate_.pack_int4() + output_.pack_int4();
+}
+
 namespace {
 
 // Начальное значение параметра скорости забывания RG-LRU. У чужой реализации
@@ -2081,6 +2143,12 @@ int64_t RgLru::pack_int8() {
   // Чувствительность не измерялась.
   return linear_y_.pack_int8() + linear_x_.pack_int8() +
          linear_out_.pack_int8();
+}
+
+int64_t RgLru::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  return linear_y_.pack_int4() + linear_x_.pack_int4() +
+         linear_out_.pack_int4();
 }
 
 namespace {
@@ -2404,6 +2472,18 @@ int64_t MoeMlp::pack_int8() {
   }
   if (config_.moe_shared_hidden != 0) {
     bytes += shared_.pack_int8();
+  }
+  return bytes;
+}
+
+int64_t MoeMlp::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  int64_t bytes = 0;
+  for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
+    bytes += experts_[expert].pack_int4();
+  }
+  if (config_.moe_shared_hidden != 0) {
+    bytes += shared_.pack_int4();
   }
   return bytes;
 }
@@ -2855,6 +2935,18 @@ int64_t Block::pack_int8() {
   return bytes;
 }
 
+int64_t Block::pack_int4() {
+  // Те же матрицы, что у pack_int8 (разбор — там).
+  int64_t bytes = kind_ == LayerKind::kLinearAttention
+                      ? (config_.linear_kind == LinearKind::kRgLru
+                             ? rg_lru_.pack_int4()
+                             : linear_attention_.pack_int4())
+                      : (config_.mla() ? latent_attention_.pack_int4()
+                                       : attention_.pack_int4());
+  bytes += sparse_ ? moe_mlp_.pack_int4() : mlp_.pack_int4();
+  return bytes;
+}
+
 void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
                     Prepared prepared) {
   attention_norm_.collect(prefix + ".attention_norm", out);
@@ -3196,6 +3288,14 @@ Var Model::project_logits(const Var& hidden) const {
   }
   if (config_.tie_embeddings) {
     // Квантованный путь — при малом числе строк, как у Linear::forward.
+    if (!int4_embedding_.values.empty() && !autograd::grad_enabled() &&
+        hidden.shape().rank() >= 2 && hidden.shape().rank() <= 3) {
+      const int64_t rows = hidden.value().numel() / config_.d_model;
+      if (rows <= kInt4MaxRows) {
+        return Var::constant(
+            ops::matmul_int4(hidden.value(), int4_embedding_.matrix()));
+      }
+    }
     if (!int8_embedding_.values.empty() && !autograd::grad_enabled() &&
         hidden.shape().rank() >= 2 && hidden.shape().rank() <= 3) {
       const int64_t rows = hidden.value().numel() / config_.d_model;
@@ -3482,9 +3582,29 @@ int64_t Model::pack_int8() {
   // Таблица (словарь, d_model) — это выходной вес (d_model, словарь),
   // транспонированный. Транспонированный ВИД читается по индексам, и
   // квантователь собирает из него столбцы без отдельной копии.
+  int4_embedding_ = Int4Weights();  // обе копии сразу не держатся
   int8_embedding_ =
       quantize_weights_int8(token_embedding_.value().transpose(0, 1));
   return bytes + int8_embedding_.bytes();
+}
+
+int64_t Model::pack_int4() {
+  LLM_CHECK_MSG(!weights_quantized_only(),
+                "у модели нет float-весов (режим kInt8Only): в четыре разряда "
+                "квантовать нечего");
+  int64_t bytes = 0;
+  for (std::size_t i = 0; i < blocks_.size(); ++i) {
+    bytes += blocks_[i].pack_int4();
+  }
+  if (!config_.tie_embeddings) {
+    return bytes + lm_head_.pack_int4();
+  }
+  // Выходная проекция при связанных эмбеддингах — транспонированная таблица;
+  // как и у pack_int8, квантуется транспонированный вид без перекладывания.
+  int8_embedding_ = Int8Weights();
+  int4_embedding_ =
+      quantize_weights_int4(token_embedding_.value().transpose(0, 1));
+  return bytes + int4_embedding_.bytes();
 }
 
 std::vector<NamedParameter> Model::weight_slots() {
@@ -3495,6 +3615,7 @@ std::vector<NamedParameter> Model::weight_slots() {
   embedding_transposed_ = autograd::Var();
   std::vector<Half>().swap(half_embedding_transposed_);
   int8_embedding_ = Int8Weights();
+  int4_embedding_ = Int4Weights();
   return collect_parameters(Prepared::kRelease);
 }
 

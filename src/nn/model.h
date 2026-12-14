@@ -20,6 +20,7 @@
 
 #include "autograd/node.h"
 #include "core/half.h"
+#include "core/int4.h"
 #include "core/int8.h"
 #include "core/random.h"
 #include "nn/config.h"
@@ -263,6 +264,13 @@ constexpr int64_t kInt8MaxRows = 2;
 // другой он сдвинется, и пересчитывать его надо там же, где решается вопрос.
 constexpr int64_t kInt8OnlyMaxRows = 16;
 
+// Порог по числу строк для четырёхразрядного прохода: ниже или равно —
+// целочисленный путь, выше — float. ПРОВИЗОРНОЕ значение: взято равным
+// kInt8MaxRows, потому что ядро устроено так же (по скалярному произведению на
+// элемент, без плиток). Измерено оно не было — замеры длятся дольше пары минут
+// и ждут отдельного согласования.
+constexpr int64_t kInt4MaxRows = kInt8MaxRows;
+
 class Linear {
  public:
   Linear() {}
@@ -356,12 +364,22 @@ class Linear {
   // в память, float-веса надо не держать вовсе, а для этого нужна загрузка
   // сразу в квантованный вид — отдельная работа.
   int64_t pack_int8();
+  int64_t pack_int4();
 
   // Пользуется ли прямой проход квантованным весом прямо сейчас. Адаптер LoRA
   // отключает его по той же причине, что и половинную разрядность: он живёт в
   // обычной разрядности, и складывать его с базой, посчитанной иначе, значило
   // бы получить третий результат, не равный ни одному из двух.
   bool uses_int8() const { return !int8_.values.empty() && !has_lora_; }
+
+  // Квантует вес в четыре разряда (core/int4.h) для инференса и возвращает,
+  // сколько байт заняла копия: 0.625 байта на вес. Копия рядом с float-весом, а
+  // не вместо него, как у pack_int8, и по тем же причинам: даёт скорость, а не
+  // вместимость. Заменяет восьмиразрядную копию, если она была: обе сразу
+  // слой не держит, чтобы не было вопроса, какая из них считает.
+  // В режиме kInt8Only float-веса нет, и квантовать в четыре разряда нечего.
+  bool uses_int4() const { return !int4_.values.empty() && !has_lora_; }
+  void drop_int4();
 
   // Объявляет квантованную копию недействительной. Зовётся всюду, где вес
   // может измениться.
@@ -389,6 +407,7 @@ class Linear {
   int64_t out_features_ = 0;
   std::vector<Half> half_;
   Int8Weights int8_;
+  Int4Weights int4_;
 };
 
 // Размножение голов ключей и значений для GQA.
@@ -456,6 +475,7 @@ class Attention {
 
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
  private:
   autograd::Var split_heads(const autograd::Var& input, int64_t batch,
@@ -523,6 +543,7 @@ class Mlp {
 
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
  private:
   // Есть ли вентиль: у SwiGLU и GeGLU да.
@@ -585,6 +606,7 @@ class LatentAttention {
   void freeze();
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
   // Плотное внимание вместо выбора индексатором (разогрев индексатора).
   void set_dense(bool dense) { dense_ = dense; }
@@ -676,6 +698,7 @@ class LinearAttention {
   void freeze();
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
  private:
   ModelConfig config_;
@@ -729,6 +752,7 @@ class RgLru {
   void freeze();
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
  private:
   ModelConfig config_;
@@ -783,6 +807,7 @@ class MoeMlp {
   void freeze();
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
   // Правило сдвига роутера по числам назначений за период (экспертов штук):
   // тот, кому токенов досталось меньше среднего, получает прибавку rate, тот,
@@ -894,6 +919,7 @@ class Block {
 
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
   // Правило сдвига роутера, см. MoeMlp::update_bias. Слой плотный — ничего не
   // делает, и ответ «разреженный ли он» вызывающему известен заранее.
@@ -1114,6 +1140,7 @@ class Model {
   // проще переложить, чем учить.
   void pack_half();
   int64_t pack_int8();
+  int64_t pack_int4();
 
   // Подготовка к инференсу в обычной разрядности.
   //
@@ -1200,6 +1227,7 @@ class Model {
   // лежит квантованный вес. Пуста, пока pack_int8 не вызван или эмбеддинги не
   // связаны.
   Int8Weights int8_embedding_;
+  Int4Weights int4_embedding_;
 
   // Таблица эмбеддингов в режиме kInt8WithTable: строка таблицы — столбец
   // хранилища (глубина d_model, ширина — словарь). Она же выходная проекция при
