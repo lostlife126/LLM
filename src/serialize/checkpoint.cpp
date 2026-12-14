@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 26;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 27;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -41,7 +41,8 @@ const uint32_t kVersion = 26;  // 2 — развилки, 3 — QK-норма и
                                // 23 — оценка группы экспертов по максимуму,
                                // 24 — разреженное внимание DSA,
                                // 25 — двойное чанковое внимание DCA,
-                               // 26 — многомерный поворот M-RoPE
+                               // 26 — многомерный поворот M-RoPE,
+                               // 27 — вес потери индексатора DSA
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -173,6 +174,7 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.mrope_height);
   write_pod<int64_t>(file, config.mrope_width);
   write_pod<uint8_t>(file, config.mrope_interleaved ? 1 : 0);
+  write_pod<float>(file, config.dsa_loss_coef);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -376,6 +378,11 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.mrope_height = read_pod<int64_t>(file, path);
     config.mrope_width = read_pod<int64_t>(file, path);
     config.mrope_interleaved = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 27) {
+    // Ноль — индексатор не учится. Коэффициент меняет веса, которые считаются
+    // обучаемыми, и вместе с ним сравнивается конфигурация.
+    config.dsa_loss_coef = read_pod<float>(file, path);
   }
   config.validate();
   return config;

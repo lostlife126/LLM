@@ -139,6 +139,24 @@ struct RouterRecord {
 
 using RouterTrace = std::vector<RouterRecord>;
 
+// След индексатора DSA за один проход: потеря каждого слоя с индексатором.
+// Подробности (оценки, допустимые позиции, целевое распределение, вход
+// индексатора) собираются только при detailed — они нужны проверкам, а при
+// обучении занимали бы память впустую.
+struct IndexRecord {
+  autograd::Var loss;  // скаляр: KL, усреднённый по строкам
+  Tensor scores;  // (batch, seq, key) оценки индексатора с множителем
+  Tensor allowed;  // (batch, seq, key): 1 у позиций, на которых сравнение
+  Tensor target;  // (batch, seq, key) целевое p, нули вне допустимых
+  Tensor q_resid;  // (batch, seq, q_rank) вход индексатора (значение)
+  Tensor attention;  // (batch * heads, seq, key) вероятности основного внимания
+};
+
+struct IndexTrace {
+  bool detailed = false;
+  std::vector<IndexRecord> records;
+};
+
 // Штраф балансировки экспертов из Switch Transformer: E * sum_e f_e * P_e,
 // усреднённый по разреженным слоям. Разбор — в теле; коротко: f_e — доля
 // назначений, доставшихся эксперту e, P_e — средняя вероятность, которую ему
@@ -522,9 +540,12 @@ class LatentAttention {
   LatentAttention(const ModelConfig& config, Rng* rng,
                   WeightStorage storage = WeightStorage::kFloat);
 
+  // index_trace: если задан, а вес потери индексатора положителен и кэша нет,
+  // слой добавляет в него потерю своего индексатора.
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        IndexTrace* index_trace = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -532,7 +553,18 @@ class LatentAttention {
   void pack_half();
   int64_t pack_int8();
 
+  // Плотное внимание вместо выбора индексатором (разогрев индексатора).
+  void set_dense(bool dense) { dense_ = dense; }
+
  private:
+  // Потеря индексатора по основному вниманию. attention — вероятности
+  // основного внимания (batch * heads, seq, key); selection — добавка
+  // выбора (нуль/большое отрицательное) либо nullptr при плотном внимании.
+  IndexRecord index_loss(const autograd::Var& input,
+                         const autograd::Var& q_resid, const Tensor& attention,
+                         const Tensor* selection, int64_t position_offset,
+                         bool detailed) const;
+
   // Шаг генерации по кэшу БЕЗ раскрытия скрытого представления: матрица
   // раскрытия впитывается в запрос и в выход, и вместо ключей и значений всех
   // накопленных позиций (T * rank * heads * (nope + value) умножений на шаг)
@@ -564,13 +596,16 @@ class LatentAttention {
   autograd::Var kv_norm_;
   Linear kv_up_;
   Linear output_;
-  // Индексатор DSA (пусты без dsa_topk). Постоянные узлы, а не обучаемые веса:
-  // выбор позиций дискретен, и потеря, которой их учат, у нас не написана.
+  // Индексатор DSA (пусты без dsa_topk). Постоянные узлы, пока вес потери
+  // индексатора нулевой; при положительном — обучаемые (см. dsa_loss_coef).
+  // Сам выбор дискретен и градиента не пропускает: индексатор учит только
+  // потеря KL.
   Linear index_q_;
   Linear index_k_;
   Linear index_weights_;
   autograd::Var index_norm_weight_;
   autograd::Var index_norm_bias_;
+  bool dense_ = false;
   // Частоты поворота части с позицией: у неё своя ширина (mla_rope_dim), и
   // таблица считается для неё, а не для всей головы.
   std::vector<double> rope_frequencies_;
@@ -694,9 +729,13 @@ class Block {
                         KvCache* cache = nullptr, int64_t layer = 0,
                         ForwardStats* stats = nullptr,
                         RouterTrace* trace = nullptr,
-                        const MropePositions* mrope = nullptr) const;
+                        const MropePositions* mrope = nullptr,
+                        IndexTrace* index_trace = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
+
+  // Плотное внимание у слоя с индексатором: разогрев индексатора.
+  void set_dsa_dense(bool dense) { latent_attention_.set_dense(dense); }
 
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
@@ -714,7 +753,7 @@ class Block {
   // Смешивание позиций: обычное внимание или линейное, по виду слоя.
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
                     KvCache* cache, int64_t layer, ForwardStats* stats,
-                    const MropePositions* mrope) const;
+                    const MropePositions* mrope, IndexTrace* index_trace) const;
 
   // FFN слоя: плотный или разреженный.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
@@ -793,7 +832,20 @@ class Model {
                               KvCache* cache = nullptr,
                               ForwardStats* stats = nullptr,
                               RouterTrace* trace = nullptr,
-                              const MropePositions* mrope = nullptr) const;
+                              const MropePositions* mrope = nullptr,
+                              IndexTrace* index_trace = nullptr) const;
+
+  // Разогрев индексатора DSA: внимание плотное, а потеря — одна потеря
+  // индексатора (языковая в сумму не входит). Основная модель при этом не
+  // получает градиента вовсе: входы индексатора от её графа отрезаны. Выбирать
+  // параметры для оптимизатора надо через indexer_parameters(). Требует
+  // dsa_loss_coef > 0.
+  void set_dsa_warmup(bool warmup);
+  bool dsa_warmup() const { return dsa_warmup_; }
+
+  // Параметры индексаторов (имена содержат «.indexer.»): то, что учит разогрев
+  // и вторая стадия.
+  std::vector<NamedParameter> indexer_parameters();
 
   // Выходная проекция с мягким пределом логитов, если он задан: то, что стоит
   // между скрытым состоянием и логитами и у основной модели, и у модулей MTP.
@@ -812,7 +864,8 @@ class Model {
   autograd::Var mtp_hidden(int64_t depth, const autograd::Var& previous,
                            const std::vector<int32_t>& ids, int64_t batch,
                            int64_t seq, int64_t position_offset = 0,
-                           KvCache* cache = nullptr) const;
+                           KvCache* cache = nullptr,
+                           IndexTrace* index_trace = nullptr) const;
 
   // ids — batch * seq идентификаторов в порядке (батч, позиция).
   // Возвращает логиты формы (batch, seq, vocab).
@@ -963,6 +1016,8 @@ class Model {
   // накопленные обучающими проходами. Изменяемое, потому что loss() — const, а
   // накапливать надо в нём: так тренеру не нужно знать про след роутера.
   mutable std::vector<std::vector<float>> pending_loads_;
+  // Разогрев индексатора DSA: потеря модели — одна потеря индексатора.
+  bool dsa_warmup_ = false;
   Norm final_norm_;
   Linear lm_head_;  // не используется при связанных эмбеддингах
 

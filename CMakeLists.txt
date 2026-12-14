@@ -219,6 +219,7 @@ add_executable(llm_tests
   tests/test_dca.cpp
   tests/test_mrope.cpp
   tests/test_dsa.cpp
+  tests/test_dsa_train.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
   tests/test_int8.cpp

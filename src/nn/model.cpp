@@ -853,13 +853,19 @@ LatentAttention::LatentAttention(const ModelConfig& config, Rng* rng,
                       WeightStorage::kFloat);
     index_weights_ = Linear(d_model, config.dsa_heads, config.init_std, rng,
                             false, WeightStorage::kFloat);
-    index_norm_weight_ =
-        Var::constant(Tensor::full(Shape({config.dsa_head_dim}), 1.0f));
-    index_norm_bias_ =
-        Var::constant(Tensor::zeros(Shape({config.dsa_head_dim})));
-    index_q_.freeze();
-    index_k_.freeze();
-    index_weights_.freeze();
+    const Tensor norm_weight = Tensor::full(Shape({config.dsa_head_dim}), 1.0f);
+    const Tensor norm_bias = Tensor::zeros(Shape({config.dsa_head_dim}));
+    if (config.dsa_loss_coef > 0.0f) {
+      // Индексатор учится потерей KL: веса обучаемы вместе с нормировкой ключа.
+      index_norm_weight_ = Var::leaf(norm_weight, true, "index_norm_weight");
+      index_norm_bias_ = Var::leaf(norm_bias, true, "index_norm_bias");
+    } else {
+      index_norm_weight_ = Var::constant(norm_weight);
+      index_norm_bias_ = Var::constant(norm_bias);
+      index_q_.freeze();
+      index_k_.freeze();
+      index_weights_.freeze();
+    }
   }
 
   // Частоты считаются для ЧАСТИ С ПОЗИЦИЕЙ: поворачивается она одна, и
@@ -872,8 +878,8 @@ LatentAttention::LatentAttention(const ModelConfig& config, Rng* rng,
 }
 
 Var LatentAttention::forward(const Var& input, int64_t position_offset,
-                             KvCache* cache, int64_t layer,
-                             ForwardStats* stats) const {
+                             KvCache* cache, int64_t layer, ForwardStats* stats,
+                             IndexTrace* index_trace) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
@@ -939,8 +945,11 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
   // Выбор позиций индексатором DSA: добавка к оценкам каждой головы. Ключи
   // индексатора дописываются в кэш здесь же, после основных ключей того же
   // слоя.
+  // Плотный разогрев выбора не делает, но ключи индексатора в кэш не идут
+  // тоже: кэша при обучении индексатора нет.
+  const bool selecting = config_.dsa() && !dense_;
   Var index_bias;
-  if (config_.dsa()) {
+  if (selecting) {
     index_bias = Var::constant(
         index_selection(input, q_resid, position_offset, cache, layer));
   }
@@ -953,8 +962,8 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
   // раскрытие дороже: на одной позиции с кэшем и при float-весе.
   if (cache != nullptr && seq == 1 && kv_up_.dense_weight() != nullptr) {
     return attend_absorbed(q_nope, q_rot, latent_all, k_rot_all,
-                           position_offset,
-                           config_.dsa() ? &index_bias : nullptr, stats);
+                           position_offset, selecting ? &index_bias : nullptr,
+                           stats);
   }
 
   // --- раскрытие скрытого представления в ключи и значения голов ---
@@ -984,7 +993,7 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
               -2, -1)),
       Shape({batch * heads, seq, key_length}));
   Var scores = autograd::add(scores_nope, scores_rot);
-  if (config_.dsa()) {
+  if (selecting) {
     scores = autograd::add(scores, index_bias);
   }
 
@@ -994,6 +1003,13 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));
   }
+  if (index_trace != nullptr && config_.dsa() && config_.dsa_loss_coef > 0.0f &&
+      cache == nullptr) {
+    const Tensor selection = selecting ? index_bias.value() : Tensor();
+    index_trace->records.push_back(index_loss(
+        input, q_resid, weights.value(), selecting ? &selection : nullptr,
+        position_offset, index_trace->detailed));
+  }
   Var result = autograd::matmul(
       weights,
       autograd::reshape(values, Shape({batch * heads, key_length, value_dim})));
@@ -1001,6 +1017,156 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
   result = autograd::permute(result, {0, 2, 1, 3});
   result = autograd::reshape(result, Shape({batch, seq, heads * value_dim}));
   return output_.forward(result);
+}
+
+IndexRecord LatentAttention::index_loss(const Var& input, const Var& q_resid,
+                                        const Tensor& attention,
+                                        const Tensor* selection,
+                                        int64_t position_offset,
+                                        bool detailed) const {
+  // Входы индексатора отрезаны от графа основной модели: сигнал ему даёт
+  // только эта потеря (отчёт V3.2-Exp, 2.1). Целевое распределение — тоже
+  // постоянное.
+  const Var x = Var::constant(input.value());
+  const Var qr = Var::constant(q_resid.value());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t heads = config_.dsa_heads;
+  const int64_t dim = config_.dsa_head_dim;
+  const int64_t rope_dim = config_.mla_rope_dim;
+  const int64_t key_length = seq;  // обучение идёт без кэша
+
+  // Те же проекции и тот же поворот первых mla_rope_dim каналов, что у выбора
+  // (index_selection), но на ленте.
+  const Var q = autograd::permute(
+      autograd::reshape(index_q_.forward(qr), Shape({batch, seq, heads, dim})),
+      {0, 2, 1, 3});  // (b, heads, s, dim)
+  const Var k = autograd::layer_norm(index_k_.forward(x), index_norm_weight_,
+                                     index_norm_bias_, 1e-6f);  // (b, s, dim)
+  const Var w = index_weights_.forward(x);                      // (b, s, heads)
+
+  const Span<const double> frequencies = make_span(rope_frequencies_);
+  const Var q_rot =
+      autograd::rope(autograd::slice(q, 3, 0, rope_dim), position_offset,
+                     config_.rope_theta, 0, frequencies, rope_magnitude_);
+  const Var k_rot = autograd::rope(
+      autograd::reshape(autograd::slice(k, 2, 0, rope_dim),
+                        Shape({batch, 1, seq, rope_dim})),
+      position_offset, config_.rope_theta, 0, frequencies, rope_magnitude_);
+  Var dots = autograd::matmul(
+      autograd::reshape(q_rot, Shape({batch, heads * seq, rope_dim})),
+      autograd::transpose(
+          autograd::reshape(k_rot, Shape({batch, seq, rope_dim})), -2, -1));
+  if (dim > rope_dim) {
+    const int64_t rest = dim - rope_dim;
+    dots = autograd::add(
+        dots, autograd::matmul(
+                  autograd::reshape(autograd::slice(q, 3, rope_dim, rest),
+                                    Shape({batch, heads * seq, rest})),
+                  autograd::transpose(autograd::slice(k, 2, rope_dim, rest), -2,
+                                      -1)));
+  }  // (b, heads * s, key)
+
+  // ReLU: произведение со своей же индикаторной маской (постоянной), и
+  // производная получается 0/1 — в нуле, как принято, нулевая.
+  Tensor positive = Tensor::uninitialized(dots.value().shape());
+  {
+    const Tensor values = dots.value().contiguous();
+    for (int64_t i = 0; i < values.numel(); ++i) {
+      positive.data()[i] = values.data()[i] > 0.0f ? 1.0f : 0.0f;
+    }
+  }
+  const Var activated = autograd::mul(dots, Var::constant(std::move(positive)));
+
+  // I[b, s, t] = sum_h w[b, s, h] * relu_h[b, s, t], с множителями
+  // dim^-0.5 (под ReLU) и heads^-0.5 (на вес головы): оба положительны, и
+  // порядок позиций не меняют, но задают температуру softmax (источник —
+  // transformers, DeepseekV32Indexer, и inference/model.py).
+  const Var by_row = autograd::reshape(
+      autograd::permute(
+          autograd::reshape(activated, Shape({batch, heads, seq, key_length})),
+          {0, 2, 1, 3}),
+      Shape({batch * seq, heads, key_length}));
+  const Var mixed = autograd::matmul(
+      autograd::reshape(w, Shape({batch * seq, 1, heads})), by_row);
+  const float scale =
+      static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)) /
+                         std::sqrt(static_cast<double>(heads)));
+  const Var scores = autograd::mul_scalar(
+      autograd::reshape(mixed, Shape({batch, seq, key_length})), scale);
+
+  // Допустимые позиции строки: видимые, а при выборе ещё и выбранные.
+  Tensor allowed = Tensor::zeros(Shape({batch, seq, key_length}));
+  Tensor penalty = Tensor::zeros(Shape({batch, seq, key_length}));
+  Tensor keep_log = Tensor::zeros(Shape({batch, seq, key_length}));
+  const Tensor chosen =
+      selection != nullptr ? selection->contiguous() : Tensor();
+  const Tensor attn = attention.contiguous();
+  const int64_t attn_heads = config_.n_heads;
+  Tensor target = Tensor::zeros(Shape({batch, seq, key_length}));
+  double entropy_term = 0.0;
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t s = 0; s < seq; ++s) {
+      const int64_t visible = std::min(key_length, position_offset + s + 1);
+      const int64_t row = (b * seq + s) * key_length;
+      for (int64_t t = 0; t < key_length; ++t) {
+        bool ok = t < visible;
+        if (ok && selection != nullptr) {
+          // Выбор у всех голов один и тот же: берётся первая.
+          ok = chosen.data()[((b * attn_heads) * seq + s) * key_length + t] ==
+               0.0f;
+        }
+        allowed.data()[row + t] = ok ? 1.0f : 0.0f;
+        penalty.data()[row + t] = ok ? 0.0f : -1e30f;
+        keep_log.data()[row + t] = ok ? 0.0f : 1.0f;
+      }
+      // Целевое: сумма вероятностей по головам, нормированная по позициям.
+      // Каждая голова даёт строку единичной суммы, так что нормировка — деление
+      // на число голов; но делится на фактическую сумму, как в отчёте.
+      double total = 0.0;
+      for (int64_t t = 0; t < key_length; ++t) {
+        double sum = 0.0;
+        for (int64_t h = 0; h < attn_heads; ++h) {
+          sum += attn.data()[((b * attn_heads + h) * seq + s) * key_length + t];
+        }
+        target.data()[row + t] = static_cast<float>(sum);
+        total += sum;
+      }
+      for (int64_t t = 0; t < key_length; ++t) {
+        const double p = total > 0.0 ? target.data()[row + t] / total : 0.0;
+        target.data()[row + t] = static_cast<float>(p);
+        if (p > 0.0) {
+          entropy_term += p * std::log(p);
+        }
+      }
+    }
+  }
+
+  // KL(p || softmax(I)) = sum p log p - sum p log softmax(I); вне допустимых
+  // позиций p = 0, а к softmax добавляется единица под логарифмом, чтобы
+  // log(0) * 0 не дал NaN (на значение не влияет: p там нуль).
+  const Var masked = autograd::add(scores, Var::constant(std::move(penalty)));
+  const Var probabilities = autograd::softmax(masked);
+  const Var log_q = autograd::log(
+      autograd::add(probabilities, Var::constant(std::move(keep_log))));
+  const Var cross =
+      autograd::sum_all(autograd::mul(Var::constant(target), log_q));
+  const float rows = static_cast<float>(batch * seq);
+  Tensor entropy_tensor = Tensor::zeros(Shape({1}));
+  entropy_tensor.data()[0] = static_cast<float>(entropy_term);
+  const Var kl = autograd::mul_scalar(
+      autograd::sub(Var::constant(entropy_tensor), cross), 1.0f / rows);
+
+  IndexRecord record;
+  record.loss = autograd::reshape(kl, Shape({}));
+  if (detailed) {
+    record.scores = scores.value().contiguous();
+    record.allowed = allowed;
+    record.target = target;
+    record.q_resid = q_resid.value().contiguous();
+    record.attention = attn;
+  }
+  return record;
 }
 
 Tensor LatentAttention::index_selection(const Var& input, const Var& q_resid,
@@ -1250,6 +1416,15 @@ void LatentAttention::freeze() {
   kv_down_.freeze();
   kv_up_.freeze();
   output_.freeze();
+  if (config_.dsa()) {
+    // Индексатор, если он обучаем, замораживается вместе с остальным: иначе
+    // у дообучения «всё заморожено» остались бы обучаемые веса.
+    index_q_.freeze();
+    index_k_.freeze();
+    index_weights_.freeze();
+    index_norm_weight_ = Var::constant(index_norm_weight_.value());
+    index_norm_bias_ = Var::constant(index_norm_bias_.value());
+  }
 }
 
 void LatentAttention::pack_half() {
@@ -2029,8 +2204,8 @@ Var Block::feed_forward(const Var& input, ForwardStats* stats,
 }
 
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
-               int64_t layer, ForwardStats* stats,
-               const MropePositions* mrope) const {
+               int64_t layer, ForwardStats* stats, const MropePositions* mrope,
+               IndexTrace* index_trace) const {
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
@@ -2052,21 +2227,21 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
   }
   if (config_.mla()) {
     return latent_attention_.forward(input, position_offset, cache, layer,
-                                     stats);
+                                     stats, index_trace);
   }
   return attention_.forward(input, position_offset, cache, layer, stats, mrope);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats, RouterTrace* trace,
-                   const MropePositions* mrope) const {
+                   const MropePositions* mrope, IndexTrace* index_trace) const {
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
-    const Var attended =
-        dropout(mix(input, position_offset, cache, layer, stats, mrope),
-                config_.dropout);
+    const Var attended = dropout(
+        mix(input, position_offset, cache, layer, stats, mrope, index_trace),
+        config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
@@ -2084,7 +2259,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // зануляется та поправка, которая идёт в остаток, то есть уже
     // нормированная.
     Var attended = mix(attention_norm_.forward(input), position_offset, cache,
-                       layer, stats, mrope);
+                       layer, stats, mrope, index_trace);
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
@@ -2310,7 +2485,8 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                          int64_t seq, int64_t position_offset, KvCache* cache,
                          ForwardStats* stats, RouterTrace* trace,
-                         const MropePositions* mrope) const {
+                         const MropePositions* mrope,
+                         IndexTrace* index_trace) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -2342,7 +2518,7 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     static_cast<int64_t>(layer), stats, trace,
-                                    mrope);
+                                    mrope, index_trace);
   }
   // Длина кэша сдвигается один раз, после всех слоёв: они дописывают один и
   // тот же блок позиций, и сдвиг внутри цикла сбил бы отсчёт для следующего
@@ -2367,8 +2543,8 @@ Var Model::output_logits(const Var& hidden) const {
 
 Var Model::mtp_hidden(int64_t depth, const Var& previous,
                       const std::vector<int32_t>& ids, int64_t batch,
-                      int64_t seq, int64_t position_offset,
-                      KvCache* cache) const {
+                      int64_t seq, int64_t position_offset, KvCache* cache,
+                      IndexTrace* index_trace) const {
   LLM_CHECK_MSG(depth >= 1 && depth <= static_cast<int64_t>(mtp_.size()),
                 "модуль MTP " << depth << " вне 1.." << mtp_.size());
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
@@ -2390,7 +2566,7 @@ Var Model::mtp_hidden(int64_t depth, const Var& previous,
   // поворота, а не только имена параметров.
   const Var mixed = module.block.forward(
       autograd::add(from_token, from_state), position_offset, cache,
-      config_.n_layers + depth - 1, nullptr, nullptr);
+      config_.n_layers + depth - 1, nullptr, nullptr, nullptr, index_trace);
   return module.out_norm.forward(mixed);
 }
 
@@ -2473,8 +2649,13 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   const bool want_trace =
       config_.moe_experts != 0 &&
       (config_.moe_balance_coef > 0.0f || stats != nullptr || track_loads);
+  // Потеря индексатора DSA: собирается вместе с основной, если задан её вес.
+  IndexTrace index_trace;
+  const bool want_index = config_.dsa() && config_.dsa_loss_coef > 0.0f &&
+                          (autograd::grad_enabled() || stats != nullptr);
   const Var hidden = hidden_states(ids, batch, seq, 0, nullptr, stats,
-                                   want_trace ? &trace : nullptr);
+                                   want_trace ? &trace : nullptr, nullptr,
+                                   want_index ? &index_trace : nullptr);
   const Var logits = output_logits(hidden);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
@@ -2558,7 +2739,8 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
         }
       }
       const Var cut = autograd::slice(previous, 1, 0, length);
-      previous = mtp_hidden(depth, cut, shifted, batch, length);
+      previous = mtp_hidden(depth, cut, shifted, batch, length, 0, nullptr,
+                            want_index ? &index_trace : nullptr);
       const Var depth_logits = output_logits(previous);
       const Var depth_loss = autograd::cross_entropy(
           autograd::reshape(depth_logits,
@@ -2574,6 +2756,26 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
     total = autograd::add(
         total,
         autograd::mul_scalar(mtp_total, config_.mtp_loss_coef * mean_scale));
+  }
+
+  // Индексатор DSA: средняя по слоям потеря KL. При разогреве — единственная
+  // потеря модели; на второй стадии она прибавляется к языковой, и поскольку
+  // входы индексатора и цель отрезаны от графа, а выбор дискретен, её
+  // градиент достаётся одному индексатору, а градиент языковой потери — одной
+  // основной модели.
+  if (!index_trace.records.empty()) {
+    Var kl_sum = index_trace.records[0].loss;
+    for (std::size_t i = 1; i < index_trace.records.size(); ++i) {
+      kl_sum = autograd::add(kl_sum, index_trace.records[i].loss);
+    }
+    const float mean_scale =
+        1.0f / static_cast<float>(index_trace.records.size());
+    if (stats != nullptr) {
+      stats->index_kl = *kl_sum.value().data() * mean_scale;
+    }
+    const Var weighted =
+        autograd::mul_scalar(kl_sum, config_.dsa_loss_coef * mean_scale);
+    total = dsa_warmup_ ? weighted : autograd::add(total, weighted);
   }
 
   if (track_loads && !trace.empty()) {
@@ -2803,6 +3005,33 @@ void Model::enable_lora(const LoraConfig& config) {
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     blocks_[layer].enable_lora(config, &rng);
   }
+}
+
+void Model::set_dsa_warmup(bool warmup) {
+  if (warmup) {
+    LLM_CHECK_MSG(config_.dsa() && config_.dsa_loss_coef > 0.0f,
+                  "разогрев индексатора требует DSA и положительного веса "
+                  "потери индексатора");
+  }
+  dsa_warmup_ = warmup;
+  for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
+    blocks_[layer].set_dsa_dense(warmup);
+  }
+  for (std::size_t i = 0; i < mtp_.size(); ++i) {
+    mtp_[i].block.set_dsa_dense(warmup);
+  }
+}
+
+std::vector<NamedParameter> Model::indexer_parameters() {
+  std::vector<NamedParameter> all = parameters();
+  std::vector<NamedParameter> chosen;
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    if (all[i].name.find(".indexer.") != std::string::npos &&
+        all[i].value != nullptr && all[i].value->requires_grad()) {
+      chosen.push_back(all[i]);
+    }
+  }
+  return chosen;
 }
 
 void Model::apply_router_bias_update() {

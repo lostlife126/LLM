@@ -192,6 +192,13 @@ void ModelConfig::validate() const {
                   "окно свёртки " << linear_conv_kernel << " пусто");
   }
 
+  LLM_CHECK_MSG(std::isfinite(dsa_loss_coef) && dsa_loss_coef >= 0.0f,
+                "вес потери индексатора " << dsa_loss_coef
+                                          << " отрицателен или не конечен");
+  LLM_CHECK_MSG(dsa_loss_coef == 0.0f || dsa(), "задан вес потери индексатора "
+                                                    << dsa_loss_coef
+                                                    << ", а DSA не включено");
+
   // Двойное чанковое внимание. Проверяется в обе стороны; сочетания, которых у
   // Qwen2.5-1M не бывает и которые мы не проверяли, отвергаются.
   LLM_CHECK_MSG(
@@ -793,6 +800,9 @@ std::string ModelConfig::to_string() const {
     }
     if (dsa()) {
       oss << " dsa=" << dsa_topk << "/" << dsa_heads << "x" << dsa_head_dim;
+      if (dsa_loss_coef > 0.0f) {
+        oss << " dsa_loss=" << dsa_loss_coef;
+      }
     }
   }
   if (query_pre_attn_scalar > 0.0f) {
@@ -968,6 +978,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.mrope_interleaved == rhs.mrope_interleaved &&
          lhs.dsa_topk == rhs.dsa_topk && lhs.dsa_heads == rhs.dsa_heads &&
          lhs.dsa_head_dim == rhs.dsa_head_dim &&
+         lhs.dsa_loss_coef == rhs.dsa_loss_coef &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&
          lhs.rope_scaling == rhs.rope_scaling &&
          lhs.rope_scaling_factor == rhs.rope_scaling_factor &&
