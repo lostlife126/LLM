@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 27;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 28;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -42,7 +42,8 @@ const uint32_t kVersion = 27;  // 2 — развилки, 3 — QK-норма и
                                // 24 — разреженное внимание DSA,
                                // 25 — двойное чанковое внимание DCA,
                                // 26 — многомерный поворот M-RoPE,
-                               // 27 — вес потери индексатора DSA
+                               // 27 — вес потери индексатора DSA,
+                               // 28 — таблица делителей частоты (rope_freqs)
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -175,6 +176,10 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.mrope_width);
   write_pod<uint8_t>(file, config.mrope_interleaved ? 1 : 0);
   write_pod<float>(file, config.dsa_loss_coef);
+  write_pod<uint64_t>(file, config.rope_divisors.size());
+  for (std::size_t i = 0; i < config.rope_divisors.size(); ++i) {
+    write_pod<double>(file, config.rope_divisors[i]);
+  }
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -276,7 +281,7 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // читается через read_choice: незнакомый байт означал бы приём, которого
     // мы не знаем, и молча считать его отсутствием растяжения нельзя.
     config.rope_scaling = static_cast<ops::RopeScaling>(
-        read_choice(file, path, "растяжения позиций", 4));
+        read_choice(file, path, "растяжения позиций", 5));
     config.rope_scaling_factor = read_pod<float>(file, path);
     config.rope_original_max_position = read_pod<int64_t>(file, path);
     config.rope_beta_fast = read_pod<float>(file, path);
@@ -383,6 +388,17 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // Ноль — индексатор не учится. Коэффициент меняет веса, которые считаются
     // обучаемыми, и вместе с ним сравнивается конфигурация.
     config.dsa_loss_coef = read_pod<float>(file, path);
+  }
+  if (version >= 28) {
+    // Пусто — таблицы делителей нет, то есть прежнее поведение. Число
+    // ограничено: оно приходит из файла, а память под него выделяется здесь.
+    const uint64_t count = read_pod<uint64_t>(file, path);
+    LLM_CHECK_MSG(count <= (1u << 20),
+                  "файл " << path << ": " << count
+                          << " делителей частоты — не похоже на чекпоинт");
+    for (uint64_t i = 0; i < count; ++i) {
+      config.rope_divisors.push_back(read_pod<double>(file, path));
+    }
   }
   config.validate();
   return config;

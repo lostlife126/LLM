@@ -17,6 +17,8 @@
 #include "core/random.h"
 #include "gradcheck.h"
 #include "nn/model.h"
+#include "ops/rope.h"
+#include "serialize/checkpoint.h"
 #include "serialize/ggml_quants.h"
 #include "serialize/gguf.h"
 #include "serialize/hf_config.h"
@@ -809,7 +811,8 @@ void build_gguf_from(const std::string& arch,
                      const std::vector<NamedTensor>& hf_tensors,
                      bool quantize_matrices, const std::string& path,
                      uint64_t alignment, std::vector<NamedTensor>* twin,
-                     const std::vector<Meta>& meta) {
+                     const std::vector<Meta>& meta,
+                     const std::vector<TensorSpec>& extra = {}) {
   std::vector<TensorSpec> specs;
   for (std::size_t i = 0; i < hf_tensors.size(); ++i) {
     const NamedTensor& t = hf_tensors[i];
@@ -869,6 +872,7 @@ void build_gguf_from(const std::string& arch,
     all.push_back(
         meta_u32("general.alignment", static_cast<uint32_t>(alignment)));
   }
+  specs.insert(specs.end(), extra.begin(), extra.end());
   write_gguf(path, all, specs, alignment);
 }
 
@@ -1014,14 +1018,53 @@ LLM_TEST(Gguf, ConfigRefusesWhatItCannotRead) {
     LLM_CHECK(scaled.model.rope_scaling_factor == 4.0f);
     LLM_CHECK(scaled.model.rope_scaling == llm::ops::RopeScaling::kLinear);
   }
-  // Готовые множители частот (llama3) — отказ.
-  TensorSpec freqs;
-  freqs.name = "rope_freqs.weight";
-  freqs.dims = {4};
-  freqs.type = 0;
-  freqs.data = float_bytes(llm::Tensor::full(llm::Shape({4}), 1.0f));
-  LLM_EXPECT_THROWS(
-      load(model_metadata("llama", hf, false), {embedding, freqs}));
+  // Готовые множители частот (llama3): таблица читается в конфигурацию, а при
+  // ошибках в ней — отказ.
+  const auto table = [&](std::vector<float> values, int dims = 1) {
+    TensorSpec spec;
+    spec.name = "rope_freqs.weight";
+    spec.dims = {static_cast<int64_t>(values.size())};
+    if (dims == 2) {
+      spec.dims = {static_cast<int64_t>(values.size()), 1};
+    }
+    spec.type = 0;
+    llm::Tensor tensor =
+        llm::Tensor::zeros(llm::Shape({static_cast<int64_t>(values.size())}));
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      tensor.data()[i] = values[i];
+    }
+    spec.data = float_bytes(tensor);
+    return spec;
+  };
+  {
+    const HfConfig with_table = load(model_metadata("llama", hf, false),
+                                     {embedding, table({1.f, 2.f, 4.f, 8.f})});
+    LLM_CHECK(with_table.model.rope_scaling == llm::ops::RopeScaling::kFactors);
+    LLM_CHECK_EQ(with_table.model.rope_divisors.size(),
+                 static_cast<std::size_t>(4));
+    LLM_CHECK(with_table.model.rope_divisors[3] == 8.0);
+    // Лишние значения в конце (ggml требует не меньше n_dims / 2)
+    // отбрасываются.
+    LLM_CHECK_EQ(load(model_metadata("llama", hf, false),
+                      {embedding, table({1.f, 2.f, 4.f, 8.f, 9.f, 9.f})})
+                     .model.rope_divisors.size(),
+                 static_cast<std::size_t>(4));
+  }
+  LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false),
+                         {embedding, table({1.f, 2.f, 4.f})}));  // мало
+  LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false),
+                         {embedding, table({1.f, 0.f, 4.f, 8.f})}));
+  LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false),
+                         {embedding, table({1.f, -2.f, 4.f, 8.f})}));
+  LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false),
+                         {embedding, table({1.f, 2.f, 4.f, 8.f}, 2)}));
+  {
+    // Вместе с растяжением таблица не читается.
+    std::vector<Meta> meta = model_metadata("llama", hf, false);
+    meta.push_back(meta_str("llama.rope.scaling.type", "linear"));
+    meta.push_back(meta_f32("llama.rope.scaling.factor", 2.0f));
+    LLM_EXPECT_THROWS(load(meta, {embedding, table({1.f, 2.f, 4.f, 8.f})}));
+  }
   // Нет матрицы эмбеддингов.
   TensorSpec other;
   other.name = "x";
@@ -1047,4 +1090,245 @@ LLM_TEST(Gguf, ConfigRefusesWhatItCannotRead) {
     LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false), {wrong}));
   }
   std::remove(path.c_str());
+}
+
+namespace {
+
+// rope_freqs по conversion/llama.py (generate_extra_tensors), написано здесь
+// заново: множитель на пару — единица у быстрых пар, factor у медленных и
+// плавный переход между ними по длине волны.
+std::vector<float> converter_rope_factors(double base, int64_t dim,
+                                          double factor, double low_factor,
+                                          double high_factor, double old_ctx) {
+  std::vector<float> out;
+  const double pi = 3.14159265358979323846;
+  const double low_wavelen = old_ctx / low_factor;
+  const double high_wavelen = old_ctx / high_factor;
+  for (int64_t i = 0; i < dim / 2; ++i) {
+    const double freq = 1.0 / std::pow(base, static_cast<double>(2 * i) /
+                                                 static_cast<double>(dim));
+    const double wavelen = 2.0 * pi / freq;
+    if (wavelen < high_wavelen) {
+      out.push_back(1.0f);
+    } else if (wavelen > low_wavelen) {
+      out.push_back(static_cast<float>(factor));
+    } else {
+      const double smooth =
+          (old_ctx / wavelen - low_factor) / (high_factor - low_factor);
+      out.push_back(
+          static_cast<float>(1.0 / ((1.0 - smooth) / factor + smooth)));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+LLM_TEST(Gguf, Llama31RopeFactorsGiveTheSameFrequenciesAsLlama3Scaling) {
+  // Окно 64 выбрано так, чтобы у четырёх пар головы были все три области
+  // llama3: быстрая (множитель 1), переходная и медленные (множитель factor).
+  const std::string rope =
+      ",\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,"
+      "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,"
+      "\"original_max_position_embeddings\":64}";
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("llama", false, rope), "hf", 64);
+  LLM_CHECK(hf.model.rope_scaling == llm::ops::RopeScaling::kLlama3);
+  const HfConfig plain_hf =
+      llm::serialize::parse_hf_config(hf_json("llama", false, ""), "hf", 64);
+
+  const std::vector<float> factors =
+      converter_rope_factors(10000.0, 8, 8.0, 1.0, 4.0, 64.0);
+  LLM_CHECK(factors[0] == 1.0f && factors[3] == 8.0f);
+  LLM_CHECK(factors[1] > 1.0f && factors[1] < 8.0f);  // переходная область
+  TensorSpec spec;
+  spec.name = "rope_freqs.weight";
+  spec.dims = {4};
+  spec.type = 0;
+  {
+    llm::Tensor tensor = llm::Tensor::zeros(llm::Shape({4}));
+    for (int i = 0; i < 4; ++i) tensor.data()[i] = factors[i];
+    spec.data = float_bytes(tensor);
+  }
+
+  llm::nn::Model source(hf.model, 6161);
+  std::vector<llm::nn::NamedParameter> weights = source.parameters();
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    llm::Tensor& w = weights[i].value->value();
+    if (weights[i].name.find("norm") != std::string::npos) {
+      continue;
+    }
+    const llm::Tensor values = random_tensor(w.shape(), 500 + i);
+    for (int64_t k = 0; k < w.numel(); ++k)
+      w.data()[k] = values.data()[k] * 1.5f;
+  }
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  std::vector<NamedTensor> twin;
+  const std::string path = "/tmp/llm_gguf_llama31.gguf";
+  build_gguf_from("llama", plain, false, path, 32, &twin,
+                  model_metadata("llama", hf, false), {spec});
+  const GgufFile file = GgufFile::load(path);
+  const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+  LLM_CHECK(config.model.rope_scaling == llm::ops::RopeScaling::kFactors);
+
+  // Частоты: таблица делителей против llama3-растяжения по параметрам.
+  const std::vector<double> want = llm::ops::rope_frequencies(
+      hf.model.rope_theta, hf.model.rotary_width(), hf.model.rope_stretch());
+  const std::vector<double> got = llm::ops::rope_frequencies(
+      config.model.rope_theta, config.model.rotary_width(),
+      config.model.rope_stretch());
+  double worst = 0.0;
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    worst = std::max(worst, std::fabs(got[i] - want[i]) / want[i]);
+  }
+  std::fprintf(stderr, "  GGUF, rope_freqs против llama3: частоты %.3e\n",
+               worst);
+  // Допуск — по измерению (печатается выше): таблица хранится во float.
+  LLM_CHECK_MSG(worst < 1.3e-8, "частоты расходятся на " << worst);
+
+  // Модель из файла против модели из описания с llama3: логиты.
+  llm::nn::Model restored(config.model, 1);
+  const llm::serialize::SafeTensors view =
+      llm::serialize::gguf_tensors(file, config);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(view, config, &restored);
+  LLM_CHECK_MSG(
+      report.unused.empty(),
+      "не прочитано: " << (report.unused.empty() ? "" : report.unused[0]));
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8, 6};
+  const llm::Tensor a = source.forward(ids, 1, 9).value().contiguous();
+  const llm::Tensor b = restored.forward(ids, 1, 9).value().contiguous();
+  double gap = 0.0;
+  double scale = 0.0;
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    gap = std::max(gap,
+                   static_cast<double>(std::fabs(a.data()[i] - b.data()[i])));
+    scale = std::max(scale, static_cast<double>(std::fabs(a.data()[i])));
+  }
+  std::fprintf(stderr, "  GGUF, Llama 3.1: логиты %.3e при размахе %.3f\n", gap,
+               scale);
+  LLM_CHECK_MSG(gap < 1e-6 * scale, "логиты расходятся на " << gap);
+
+  // Без растяжения логиты другие: иначе проверка ничего не различала бы.
+  llm::nn::Model unscaled(plain_hf.model, 3);
+  std::vector<llm::nn::NamedParameter> up = unscaled.parameters();
+  std::vector<llm::nn::NamedParameter> sp = source.parameters();
+  for (std::size_t i = 0; i < up.size(); ++i) {
+    up[i].value->value() = sp[i].value->value();
+  }
+  const llm::Tensor c = unscaled.forward(ids, 1, 9).value().contiguous();
+  double different = 0.0;
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    different = std::max(
+        different, static_cast<double>(std::fabs(a.data()[i] - c.data()[i])));
+  }
+  LLM_CHECK_MSG(different > 100.0 * gap && different > 1e-4 * scale,
+                "растяжение не меняет логиты: " << different);
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Gguf, RopeDivisorsAreValidatedSerializedAndNotWrittenToHfConfig) {
+  llm::nn::ModelConfig config =
+      llm::serialize::parse_hf_config(hf_json("llama", false, ""), "hf", 64)
+          .model;
+  config.rope_scaling = llm::ops::RopeScaling::kFactors;
+  config.rope_divisors = {1.0, 1.5, 4.0, 8.0};
+  config.validate();
+  LLM_CHECK(config.to_string().find("rope=table4") != std::string::npos);
+  llm::nn::ModelConfig other = config;
+  LLM_CHECK(other == config);
+  other.rope_divisors[2] = 5.0;
+  LLM_CHECK(!(other == config));
+
+  // Проверки конфигурации.
+  const auto rejects = [&](llm::nn::ModelConfig c) {
+    LLM_EXPECT_THROWS(c.validate());
+  };
+  other = config;
+  other.rope_divisors.pop_back();
+  rejects(other);
+  other = config;
+  other.rope_divisors[1] = 0.0;
+  rejects(other);
+  other = config;
+  other.rope_divisors[1] = std::nan("");
+  rejects(other);
+  // Числа приёма рядом с таблицей: каждое из семи порознь.
+  for (int field = 0; field < 7; ++field) {
+    other = config;
+    if (field == 0) other.rope_scaling_factor = 2.0f;
+    if (field == 1) other.rope_original_max_position = 64;
+    if (field == 2) other.rope_beta_fast = 32.0f;
+    if (field == 3) other.rope_beta_slow = 1.0f;
+    if (field == 4) other.rope_attention_factor = 1.5f;
+    if (field == 5) other.rope_low_freq_factor = 1.0f;
+    if (field == 6) other.rope_high_freq_factor = 4.0f;
+    rejects(other);
+  }
+  other = config;
+  other.rope_scaling = llm::ops::RopeScaling::kNone;  // таблица без приёма
+  rejects(other);
+  other = config;
+  other.rope_scaling = llm::ops::RopeScaling::kLinear;
+  other.rope_scaling_factor = 2.0f;  // делители при другом приёме
+  rejects(other);
+
+  // Частоты: простое деление частоты пары на делитель.
+  const std::vector<double> plain =
+      llm::ops::rope_frequencies(10000.0f, 8, llm::ops::RopeStretch());
+  const std::vector<double> table =
+      llm::ops::rope_frequencies(10000.0f, 8, config.rope_stretch());
+  for (std::size_t i = 0; i < 4; ++i) {
+    LLM_CHECK(table[i] == plain[i] / config.rope_divisors[i]);
+  }
+  LLM_CHECK(llm::ops::rope_magnitude(config.rope_stretch()) == 1.0f);
+
+  // Чекпоинт хранит таблицу и возвращает ту же модель.
+  llm::nn::Model model(config, 77);
+  const std::string path = "/tmp/llm_rope_table.bin";
+  llm::serialize::save_checkpoint(path, &model, 2);
+  llm::nn::Model restored(config, 1);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &restored),
+               static_cast<int64_t>(2));
+  LLM_CHECK(restored.config() == config);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor a = model.forward(ids, 1, 6).value().contiguous();
+  const llm::Tensor b = restored.forward(ids, 1, 6).value().contiguous();
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.data()[i] == b.data()[i], "логит " << i);
+  }
+  std::remove(path.c_str());
+
+  // В config.json HuggingFace таблицу записать нечем — ни в ветке Llama и Qwen,
+  // ни в ветке Gemma.
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  llm::nn::ModelConfig gemma =
+      llm::serialize::parse_hf_config(
+          "{\"model_type\":\"gemma\",\"vocab_size\":16,\"hidden_size\":32,"
+          "\"intermediate_size\":64,\"num_hidden_layers\":2,"
+          "\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+          "\"head_dim\":8,\"rms_norm_eps\":1e-06,\"rope_theta\":10000.0}",
+          "g", 64)
+          .model;
+  LLM_CHECK(!gemma.qk_norm);
+  gemma.rope_scaling = llm::ops::RopeScaling::kFactors;
+  gemma.rope_divisors = {1.0, 1.5, 4.0, 8.0};
+  gemma.validate();
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(gemma));
+  gemma.rope_scaling = llm::ops::RopeScaling::kNone;
+  gemma.rope_divisors.clear();
+  gemma.validate();
+  LLM_CHECK(!llm::serialize::hf_config_json(gemma).empty());
+
+  // Само ядро частот тоже сверяет таблицу.
+  llm::ops::RopeStretch stretch;
+  stretch.kind = llm::ops::RopeScaling::kFactors;
+  stretch.divisors = {1.0, 2.0, 4.0};  // пар четыре
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, stretch));
+  stretch.divisors = {1.0, 2.0, 0.0, 4.0};
+  LLM_EXPECT_THROWS(llm::ops::rope_frequencies(10000.0f, 8, stretch));
+  stretch.divisors = {1.0, 2.0, 3.0, 4.0};
+  LLM_CHECK_EQ(llm::ops::rope_frequencies(10000.0f, 8, stretch).size(),
+               static_cast<std::size_t>(4));
 }

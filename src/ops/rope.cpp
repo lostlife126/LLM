@@ -184,6 +184,20 @@ std::vector<double> rope_frequencies(float theta, int64_t rotated,
     return out;
   }
 
+  if (stretch.kind == RopeScaling::kFactors) {
+    LLM_CHECK_MSG(static_cast<int64_t>(stretch.divisors.size()) == pairs,
+                  "делителей частоты " << stretch.divisors.size()
+                                       << ", а пар координат " << pairs);
+    for (int64_t pair = 0; pair < pairs; ++pair) {
+      const double divisor = stretch.divisors[static_cast<std::size_t>(pair)];
+      LLM_CHECK_MSG(std::isfinite(divisor) && divisor > 0.0,
+                    "делитель частоты пары " << pair << " равен " << divisor);
+      out[static_cast<std::size_t>(pair)] =
+          plain_frequency(theta, rotated, pair) / divisor;
+    }
+    return out;
+  }
+
   LLM_CHECK_MSG(stretch.factor > 0.0f, "множитель растяжения "
                                            << stretch.factor
                                            << " должен быть положительным");

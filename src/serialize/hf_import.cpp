@@ -1553,6 +1553,10 @@ void write_rope_parameters(std::ostringstream& out,
   if (config.rope_scaling == ops::RopeScaling::kNone) {
     return;
   }
+  LLM_CHECK_MSG(config.rope_scaling != ops::RopeScaling::kFactors,
+                "описание модели: таблица делителей частоты (rope_freqs GGUF) "
+                "в config.json не записывается — у HuggingFace для неё нет "
+                "поля, а параметры llama3 по ней не восстановить");
   out << "  \"rope_parameters\": {\"rope_type\": \"";
   if (config.rope_scaling == ops::RopeScaling::kLinear) {
     out << "linear";
@@ -1871,6 +1875,10 @@ std::string hf_config_json(const nn::ModelConfig& config) {
         << ",\n";
   }
   out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
+  LLM_CHECK_MSG(config.rope_scaling != ops::RopeScaling::kFactors,
+                "описание модели: таблица делителей частоты (rope_freqs GGUF) "
+                "в config.json не записывается — у HuggingFace для неё нет "
+                "поля, а параметры llama3 по ней не восстановить");
   if (config.rope_scaling != ops::RopeScaling::kNone) {
     // Растяжение пишется вложенным объектом — иначе его числа не отличить от
     // полей верхнего уровня. Имя rope_parameters, а не rope_scaling: у них это

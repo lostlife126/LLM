@@ -357,11 +357,6 @@ HfConfig read_gguf_config(const GgufFile& file, int64_t max_seq_len) {
   LLM_CHECK_MSG(!file.has(p + "attention.sliding_window") ||
                     file.integer(p + "attention.sliding_window") == 0,
                 origin << ": скользящее окно внимания; не читается");
-  LLM_CHECK_MSG(file.find("rope_freqs.weight") == nullptr,
-                origin << ": есть тензор rope_freqs.weight — готовые множители "
-                          "частот (llama3-масштабирование); наша модель "
-                          "задаёт растяжение параметрами, а не таблицей, и "
-                          "таблицу выразить нечем");
 
   const GgufTensorInfo* embedding = file.find("token_embd.weight");
   LLM_CHECK_MSG(embedding != nullptr && embedding->dims.size() == 2,
@@ -430,7 +425,38 @@ HfConfig read_gguf_config(const GgufFile& file, int64_t max_seq_len) {
     json << ",\"eos_token_id\":" << file.integer("tokenizer.ggml.eos_token_id");
   }
   json << "}";
-  return parse_hf_config(json.str(), origin, max_seq_len);
+  HfConfig result = parse_hf_config(json.str(), origin, max_seq_len);
+
+  // Готовые множители частот (rope_freqs.weight): llama3-масштабирование
+  // конвертер превращает в таблицу по паре координат (conversion/llama.py:
+  // generate_extra_tensors), а llama.cpp делит на них угол пары (ggml-cpu/
+  // ops.cpp: theta / ff). У нас это делители частоты в конфигурации. Вместе с
+  // линейным или другим растяжением таблица не читается: у ggml они бы
+  // перемножились, а порядок и смысл этого сочетания мы не проверяли.
+  const GgufTensorInfo* factors = file.find("rope_freqs.weight");
+  if (factors != nullptr) {
+    LLM_CHECK_MSG(scaling == "none",
+                  origin << ": rope_freqs.weight вместе с растяжением \""
+                         << scaling << "\" не читается");
+    LLM_CHECK_MSG(factors->dims.size() == 1,
+                  origin << ": rope_freqs.weight не вектор");
+    const Tensor table = file.read("rope_freqs.weight").contiguous();
+    const int64_t pairs = result.model.rotary_width() / 2;
+    // ggml требует не меньше n_dims / 2 значений (ops.cpp: ASSERT ne[0] >=
+    // n_dims / 2); лишние читателю не нужны, но таблица из другого числа пар
+    // означала бы другую голову, и расхождение в меньшую сторону — отказ.
+    LLM_CHECK_MSG(table.numel() >= pairs,
+                  origin << ": в rope_freqs.weight " << table.numel()
+                         << " значений, а пар координат " << pairs);
+    result.model.rope_scaling = ops::RopeScaling::kFactors;
+    result.model.rope_divisors.clear();
+    for (int64_t i = 0; i < pairs; ++i) {
+      result.model.rope_divisors.push_back(
+          static_cast<double>(table.data()[i]));
+    }
+    result.model.validate();
+  }
+  return result;
 }
 
 namespace {
@@ -493,6 +519,9 @@ SafeTensors gguf_tensors(const GgufFile& file, const HfConfig& config) {
   std::vector<SafeTensors::Synthetic> added;
   for (std::size_t i = 0; i < file.tensors().size(); ++i) {
     const GgufTensorInfo& info = file.tensors()[i];
+    if (info.name == "rope_freqs.weight") {
+      continue;  // уже в конфигурации (read_gguf_config)
+    }
     bool query = false;
     bool key = false;
     std::string name = hf_name(info.name, &query, &key);

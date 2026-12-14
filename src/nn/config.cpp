@@ -425,10 +425,32 @@ void ModelConfig::validate() const {
         rope_scaling_factor == 0.0f && rope_original_max_position == 0 &&
             rope_beta_fast == 0.0f && rope_beta_slow == 0.0f &&
             rope_attention_factor == 0.0f && rope_low_freq_factor == 0.0f &&
-            rope_high_freq_factor == 0.0f,
+            rope_high_freq_factor == 0.0f && rope_divisors.empty(),
         "заданы числа растяжения позиций, но приём не выбран — они "
         "ни на что не влияют");
+  } else if (rope_scaling == ops::RopeScaling::kFactors) {
+    LLM_CHECK_MSG(position == PositionKind::kRope && !mla(),
+                  "таблица делителей частоты относится к обычному повороту: "
+                  "при MLA частоты считаются по части с позицией");
+    LLM_CHECK_MSG(
+        rope_scaling_factor == 0.0f && rope_original_max_position == 0 &&
+            rope_beta_fast == 0.0f && rope_beta_slow == 0.0f &&
+            rope_attention_factor == 0.0f && rope_low_freq_factor == 0.0f &&
+            rope_high_freq_factor == 0.0f,
+        "у таблицы делителей нет параметров приёма: числа "
+        "растяжения заданы рядом с ней и ни на что не влияют");
+    LLM_CHECK_MSG(
+        static_cast<int64_t>(rope_divisors.size()) == rotary_width() / 2,
+        "делителей частоты " << rope_divisors.size() << ", а пар координат "
+                             << rotary_width() / 2);
+    for (std::size_t i = 0; i < rope_divisors.size(); ++i) {
+      LLM_CHECK_MSG(
+          std::isfinite(rope_divisors[i]) && rope_divisors[i] > 0.0,
+          "делитель частоты пары " << i << " равен " << rope_divisors[i]);
+    }
   } else {
+    LLM_CHECK_MSG(rope_divisors.empty(),
+                  "заданы делители частоты, но приём — не таблица делителей");
     LLM_CHECK_MSG(position == PositionKind::kRope,
                   "растяжение позиций задано, но поворот не выбран способом "
                   "кодирования позиции — растягивать нечего");
@@ -740,10 +762,14 @@ std::string ModelConfig::to_string() const {
       oss << "linear";
     } else if (rope_scaling == ops::RopeScaling::kYarn) {
       oss << "yarn";
+    } else if (rope_scaling == ops::RopeScaling::kFactors) {
+      oss << "table" << rope_divisors.size();
     } else {
       oss << "llama3";
     }
-    oss << "x" << rope_scaling_factor;
+    if (rope_scaling != ops::RopeScaling::kFactors) {
+      oss << "x" << rope_scaling_factor;
+    }
     if (rope_original_max_position != 0) {
       oss << " trained=" << rope_original_max_position;
     }
@@ -987,7 +1013,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.rope_beta_slow == rhs.rope_beta_slow &&
          lhs.rope_attention_factor == rhs.rope_attention_factor &&
          lhs.rope_low_freq_factor == rhs.rope_low_freq_factor &&
-         lhs.rope_high_freq_factor == rhs.rope_high_freq_factor;
+         lhs.rope_high_freq_factor == rhs.rope_high_freq_factor &&
+         lhs.rope_divisors == rhs.rope_divisors;
 }
 
 bool operator!=(const ModelConfig& lhs, const ModelConfig& rhs) {

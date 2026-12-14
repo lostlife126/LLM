@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "ops/rope.h"
 
@@ -126,6 +127,14 @@ struct ModelConfig {
   // Границы перехода у llama3, в долях обученного окна. Нули — не задано.
   float rope_low_freq_factor = 0.0f;
   float rope_high_freq_factor = 0.0f;
+
+  // Делители частоты каждой пары координат (rope_scaling = kFactors): готовая
+  // таблица вместо параметров приёма. Так устроен rope_freqs в GGUF у llama3:
+  // конвертер превращает low_freq_factor, high_freq_factor, factor и обученное
+  // окно в числа на пару (conversion/llama.py: generate_extra_tensors), а
+  // исходных параметров в файле не остаётся. Число делителей — половина
+  // поворачиваемых координат; пусто у всех прочих приёмов.
+  std::vector<double> rope_divisors;
 
   float norm_eps = 1e-5f;
   float init_std = 0.02f;
@@ -856,6 +865,7 @@ struct ModelConfig {
     stretch.attention_factor = rope_attention_factor;
     stretch.low_freq_factor = rope_low_freq_factor;
     stretch.high_freq_factor = rope_high_freq_factor;
+    stretch.divisors = rope_divisors;
     return stretch;
   }
 
@@ -1063,8 +1073,9 @@ struct ModelConfig {
 // размерности DSA добавили двадцать четыре: 408 стало 432. Размеры DCA добавили
 // шестнадцать: 432 стало 448. Три куска M-RoPE и признак перемежения
 // добавили тридцать два: 448 стало 480. Вес потери индексатора DSA (float
-// в хвосте, с выравниванием) добавил восемь: 480 стало 488.
-static_assert(sizeof(ModelConfig) == 488,
+// в хвосте, с выравниванием) добавил восемь: 480 стало 488. Таблица делителей
+// частоты (вектор) добавила тридцать два: 488 стало 520.
+static_assert(sizeof(ModelConfig) == 520,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

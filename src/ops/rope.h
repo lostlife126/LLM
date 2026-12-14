@@ -68,7 +68,11 @@ namespace ops {
 // последовательности и меняется по ходу генерации — это не постоянная
 // таблица), longrope (множитель на каждую пару отдельным списком в файле) и
 // proportional (их исходник не читался). Все три отвергаются при чтении.
-enum class RopeScaling { kNone, kLinear, kYarn, kLlama3 };
+//   kFactors — готовая таблица делителей частоты на каждую пару (rope_freqs у
+//             GGUF; llama.cpp делит угол пары на множитель: theta / ff,
+//             ggml-cpu/ops.cpp, ggml_rope_cache_init). Параметров приёма в ней
+//             нет — только результат, который они дали.
+enum class RopeScaling { kNone, kLinear, kYarn, kLlama3, kFactors };
 
 // Параметры растяжения. Собраны структурой, а не семью аргументами: половина
 // из них нужна одному приёму и не нужна другому, и порядок семи чисел в вызове
@@ -88,6 +92,9 @@ struct RopeStretch {
   float attention_factor = 0.0f;
   float low_freq_factor = 0.0f;
   float high_freq_factor = 0.0f;
+  // Делитель частоты каждой пары (только kFactors): rotated / 2 положительных
+  // чисел.
+  std::vector<double> divisors;
 };
 
 // Таблица частот: по одной на пару координат, то есть rotated / 2 штук.
