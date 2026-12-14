@@ -395,16 +395,24 @@ void Linear::collect(const std::string& prefix,
   }
 }
 
-Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage)
-    : config_(config) {
+Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage,
+                     bool shares_kv)
+    : config_(config), shares_kv_(shares_kv) {
   const int64_t d_model = config.d_model;
   // Свободные члены — у этих трёх и только у них; разбор в ModelConfig.
   const bool bias = config.attention_qkv_bias;
   query_ = Linear(d_model, config.query_width(), config.init_std, rng, bias,
                   storage);
-  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
-  value_ =
-      Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+  // Слой с общим KV ключей и значений не считает, и проекций у него нет.
+  if (!shares_kv_) {
+    key_ =
+        Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+    value_ =
+        Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+  }
+  if (config.value_norm) {
+    value_norm_ = Var::constant(Tensor::full(Shape({config.head_dim()}), 1.0f));
+  }
   // Вход выходной проекции — то, что отдаёт внимание, а не d_model. У Llama
   // это одно и то же, а при самостоятельной размерности головы — нет.
   output_ = Linear(config.attention_dim(), d_model, residual_init_std(config),
@@ -425,8 +433,10 @@ Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage)
     const float start = config.zero_centered_norm ? 0.0f : 1.0f;
     query_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start),
                             true, "query_norm");
-    key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start), true,
-                          "key_norm");
+    if (!shares_kv_) {
+      key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), start),
+                            true, "key_norm");
+    }
   }
 
   // Стоки заводятся последними, то есть случайные числа тратятся после всех
@@ -471,7 +481,8 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 
 Var Attention::forward(const Var& input, int64_t position_offset,
                        KvCache* cache, int64_t layer, ForwardStats* stats,
-                       const MropePositions* mrope) const {
+                       const MropePositions* mrope, const SharedKv* reuse,
+                       SharedKv* store) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
@@ -501,9 +512,20 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   } else {
     queries = split_heads(query_.forward(input), batch, seq, heads);
   }
-  Var keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads);
-  Var values =
-      split_heads(value_.forward(input), batch, seq, config_.n_kv_heads);
+  const bool reusing = reuse != nullptr;
+  LLM_CHECK_MSG(
+      reusing == shares_kv_,
+      "слой " << layer
+              << (shares_kv_ ? " берёт чужие ключи и значения, а источник "
+                               "не передан"
+                             : " считает свои ключи и значения, а ему "
+                               "передан источник"));
+  Var keys;
+  Var values;
+  if (!reusing) {
+    keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads);
+    values = split_heads(value_.forward(input), batch, seq, config_.n_kv_heads);
+  }
 
   if (config_.qk_norm) {
     // Нормировка идёт по размерности головы и до поворота. Порядок важен:
@@ -515,8 +537,14 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     // насытился, а градиент через него исчез.
     queries = autograd::rms_norm(queries, query_norm_, config_.norm_eps,
                                  config_.zero_centered_norm);
-    keys = autograd::rms_norm(keys, key_norm_, config_.norm_eps,
-                              config_.zero_centered_norm);
+    if (!reusing) {
+      keys = autograd::rms_norm(keys, key_norm_, config_.norm_eps,
+                                config_.zero_centered_norm);
+    }
+  }
+  if (config_.value_norm && !reusing) {
+    // Нормировка значений без веса: только деление на среднеквадратичное.
+    values = autograd::rms_norm(values, value_norm_, config_.norm_eps, false);
   }
 
   // Поворот применяется к запросам и ключам, но не к значениям: позиция должна
@@ -602,14 +630,24 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     const float theta = config_.layer_rope_theta(layer);
     queries = autograd::rope(queries, position_offset, theta,
                              config_.rope_rotary_dim, frequencies, magnitude);
-    keys = autograd::rope(keys, position_offset, theta, config_.rope_rotary_dim,
-                          frequencies, magnitude);
+    if (!reusing) {
+      keys = autograd::rope(keys, position_offset, theta,
+                            config_.rope_rotary_dim, frequencies, magnitude);
+    }
   }
 
   // Ключей и значений может быть больше, чем запросов: при генерации запрос
   // один, а ключи накоплены за весь предыдущий текст.
   int64_t key_length = seq;
-  if (cache != nullptr) {
+  if (reusing) {
+    // Чужие ключи и значения уже полной длины (вместе с кэшем), повёрнутые и
+    // нормированные слоем-источником; в кэш этого слоя они не пишутся.
+    LLM_CHECK_MSG(reuse->defined,
+                  "слой " << layer << ": источник общего KV ещё не посчитан");
+    keys = reuse->keys;
+    values = reuse->values;
+    key_length = keys.shape().dim(2);
+  } else if (cache != nullptr) {
     LLM_CHECK_MSG(!autograd::grad_enabled(),
                   "KV-кэш несовместим с построением ленты: градиент через "
                   "сохранённые ключи не идёт");
@@ -620,6 +658,11 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     keys = Var::constant(cached_keys);
     values = Var::constant(cached_values);
     key_length = cached_keys.shape().dim(2);
+  }
+  if (store != nullptr) {
+    store->keys = keys;
+    store->values = values;
+    store->defined = true;
   }
 
   keys = repeat_kv(keys, batch, config_.n_kv_heads, config_.heads_per_kv(),
@@ -742,10 +785,10 @@ void Attention::enable_lora(const LoraConfig& config, Rng* rng) {
   if (config.attention_query) {
     query_.enable_lora(config.rank, config.alpha, rng);
   }
-  if (config.attention_key) {
+  if (config.attention_key && !shares_kv_) {
     key_.enable_lora(config.rank, config.alpha, rng);
   }
-  if (config.attention_value) {
+  if (config.attention_value && !shares_kv_) {
     value_.enable_lora(config.rank, config.alpha, rng);
   }
   if (config.attention_output) {
@@ -755,34 +798,43 @@ void Attention::enable_lora(const LoraConfig& config, Rng* rng) {
 
 void Attention::merge_lora() {
   query_.merge_lora();
-  key_.merge_lora();
-  value_.merge_lora();
+  if (!shares_kv_) {
+    key_.merge_lora();
+    value_.merge_lora();
+  }
   output_.merge_lora();
 }
 
 void Attention::freeze() {
   if (config_.qk_norm) {
     query_norm_ = Var::constant(query_norm_.value());
-    key_norm_ = Var::constant(key_norm_.value());
+    if (!shares_kv_) {
+      key_norm_ = Var::constant(key_norm_.value());
+    }
   }
   if (config_.attention_sinks) {
     sinks_ = Var::constant(sinks_.value());
   }
   query_.freeze();
-  key_.freeze();
-  value_.freeze();
+  if (!shares_kv_) {
+    key_.freeze();
+    value_.freeze();
+  }
   output_.freeze();
 }
 
 void Attention::pack_half() {
   query_.pack_half();
-  key_.pack_half();
-  value_.pack_half();
+  if (!shares_kv_) {
+    key_.pack_half();
+    value_.pack_half();
+  }
   output_.pack_half();
 }
 
 int64_t Attention::pack_int8() {
-  return query_.pack_int8() + key_.pack_int8() + value_.pack_int8() +
+  return query_.pack_int8() +
+         (shares_kv_ ? 0 : key_.pack_int8() + value_.pack_int8()) +
          output_.pack_int8();
 }
 
@@ -794,10 +846,12 @@ void Attention::collect(const std::string& prefix,
     query_norm.value = &query_norm_;
     out->push_back(query_norm);
 
-    NamedParameter key_norm;
-    key_norm.name = prefix + ".key_norm";
-    key_norm.value = &key_norm_;
-    out->push_back(key_norm);
+    if (!shares_kv_) {
+      NamedParameter key_norm;
+      key_norm.name = prefix + ".key_norm";
+      key_norm.value = &key_norm_;
+      out->push_back(key_norm);
+    }
   }
   if (config_.attention_sinks) {
     NamedParameter sinks;
@@ -806,8 +860,10 @@ void Attention::collect(const std::string& prefix,
     out->push_back(sinks);
   }
   query_.collect(prefix + ".query", out, prepared);
-  key_.collect(prefix + ".key", out, prepared);
-  value_.collect(prefix + ".value", out, prepared);
+  if (!shares_kv_) {
+    key_.collect(prefix + ".key", out, prepared);
+    value_.collect(prefix + ".value", out, prepared);
+  }
   output_.collect(prefix + ".output", out, prepared);
 }
 
@@ -1485,9 +1541,62 @@ void LatentAttention::collect(const std::string& prefix,
   }
 }
 
+namespace {
+
+// Квантиль стандартного нормального закона (обратная функция распределения).
+//
+// Нужна один раз на слой, ради порога разреженности активации (у них —
+// torch.distributions.Normal(0, 1).icdf). Начальное приближение — рациональное
+// Эклама, затем два шага Галлея по erfc. libm здесь допустим: это постоянная,
+// вычисляемая при построении модели и округляемая до float; расхождение двух
+// libm в последнем разряде double до float не доходит.
+double normal_quantile(double p) {
+  LLM_CHECK_MSG(p > 0.0 && p < 1.0, "квантиль при p = " << p);
+  static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02,
+                             -2.759285104469687e+02, 1.383577518672690e+02,
+                             -3.066479806614716e+01, 2.506628277459239e+00};
+  static const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02,
+                             -1.556989798598866e+02, 6.680131188771972e+01,
+                             -1.328068155288572e+01};
+  static const double c[] = {-7.784894002430293e-03, -3.223964580411365e-01,
+                             -2.400758277161838e+00, -2.549732539343734e+00,
+                             4.374664141464968e+00,  2.938163982698783e+00};
+  static const double d[] = {7.784695709041462e-03, 3.224671290700398e-01,
+                             2.445134137142996e+00, 3.754408661907416e+00};
+  const double low = 0.02425;
+  double x;
+  if (p < low) {
+    const double q = std::sqrt(-2.0 * std::log(p));
+    x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+        ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
+  } else if (p <= 1.0 - low) {
+    const double q = p - 0.5;
+    const double r = q * q;
+    x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) *
+        q /
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0);
+  } else {
+    const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+    x = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+        ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
+  }
+  for (int step = 0; step < 2; ++step) {
+    const double error = 0.5 * std::erfc(-x / std::sqrt(2.0)) - p;
+    const double u = error * std::sqrt(2.0 * M_PI) * std::exp(x * x / 2.0);
+    x = x - u / (1.0 + x * u / 2.0);
+  }
+  return x;
+}
+
+}  // namespace
+
 Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,
-         WeightStorage storage)
-    : kind_(config.ffn) {
+         WeightStorage storage, float sparsity)
+    : kind_(config.ffn), sparsity_(sparsity) {
+  if (sparsity_ > 0.0f) {
+    cutoff_multiplier_ =
+        static_cast<float>(normal_quantile(static_cast<double>(sparsity_)));
+  }
   const int64_t width = hidden != 0 ? hidden : config.ffn_hidden;
   LLM_CHECK_MSG(width > 0, "ширина FFN " << width << " пуста");
   if (gated()) {
@@ -1505,7 +1614,22 @@ Var Mlp::forward(const Var& input, ForwardStats* stats) const {
     // Вентиль решает, какие каналы пропустить дальше, и решение зависит от
     // входа. У обычного FFN такого выбора нет: активация применяется к
     // каждому каналу одинаково.
-    const Var raw_gate = gate_.forward(input);
+    Var raw_gate = gate_.forward(input);
+    if (sparsity_ > 0.0f) {
+      // Гауссов порог (Gemma3nTextMLP._gaussian_topk): по последней оси берутся
+      // среднее и среднеквадратичное отклонение (без поправки на выборку),
+      // порог — среднее + отклонение * квантиль, а ниже порога вентиль
+      // обнуляется. Остаётся relu(x - порог); GELU применится уже к нему.
+      const std::vector<int> last = {static_cast<int>(raw_gate.shape().rank()) -
+                                     1};
+      const Var mean = autograd::mean(raw_gate, last, true);
+      const Var centered = autograd::sub(raw_gate, mean);
+      const Var deviation = autograd::sqrt(
+          autograd::mean(autograd::mul(centered, centered), last, true));
+      const Var cutoff = autograd::add(
+          mean, autograd::mul_scalar(deviation, cutoff_multiplier_));
+      raw_gate = autograd::relu(autograd::sub(raw_gate, cutoff));
+    }
     if (stats != nullptr) {
       // Доля каналов, которые вентиль пропускает дальше. Схлопывание к нулю
       // или к единице означало бы, что вентиль перестал выбирать и FFN
@@ -2330,8 +2454,132 @@ void MoeMlp::update_bias(const std::vector<float>& assignments, float rate) {
   }
 }
 
+Gemma3nLayer::Gemma3nLayer(const ModelConfig& config, Rng* rng)
+    : config_(config) {
+  const int64_t d = config.d_model;
+  const int64_t a = config.altup_inputs;
+  const int64_t r = config.laurel_rank;
+  const int64_t p = config.per_layer_dim;
+  // Масштаб исправленного выхода начинается с нуля (так у них, и из файла он
+  // всё равно приходит готовым); всё остальное — обычные веса, а нормировки —
+  // с единичным весом.
+  correct_output_scale_ =
+      Var::leaf(Tensor::zeros(Shape({d})), true, "altup.correct_output_scale");
+  correction_ = Linear(a, a, config.init_std, rng);
+  prediction_ = Linear(a, a * a, config.init_std, rng);
+  router_ = Linear(d, a, config.init_std, rng);
+  router_norm_ = Norm(config, rng);
+  laurel_left_ = Linear(d, r, config.init_std, rng);
+  laurel_right_ = Linear(r, d, config.init_std, rng);
+  laurel_norm_ = Norm(config, rng);
+  input_gate_ = Linear(d, p, config.init_std, rng);
+  projection_ = Linear(p, d, config.init_std, rng);
+  post_norm_ = Norm(config, rng);
+}
+
+Var Gemma3nLayer::modalities(const Var& x) const {
+  // Нормировка, множитель 1/d, проекция, тангенс. Тангенс — частный случай
+  // мягкого предела (cap * tanh(x * scale / cap) при обоих, равных единице), и
+  // своя реализация ядра у него уже есть, без libm.
+  const Var routed = router_.forward(autograd::mul_scalar(
+      router_norm_.forward(x), 1.0f / static_cast<float>(config_.d_model)));
+  return autograd::softcap(routed, 1.0f, 1.0f);
+}
+
+std::vector<Var> Gemma3nLayer::predict(const std::vector<Var>& streams) const {
+  const int64_t a = config_.altup_inputs;
+  LLM_CHECK_MSG(static_cast<int64_t>(streams.size()) == a,
+                "потоков " << streams.size() << " вместо " << a);
+  // Коэффициенты предсказания: плоский выход проекции (b, t, a * a) — это
+  // матрица a x a по строкам, строка p собирает предсказание потока p из всех
+  // потоков (в их коде это reshape, permute и matmul, и по смыслу — то же).
+  const Var coefficients = prediction_.forward(modalities(streams[0]));
+  std::vector<Var> predictions;
+  for (int64_t p = 0; p < a; ++p) {
+    Var sum;
+    for (int64_t q = 0; q < a; ++q) {
+      const Var term =
+          autograd::mul(streams[static_cast<std::size_t>(q)],
+                        autograd::slice(coefficients, 2, p * a + q, 1));
+      sum = q == 0 ? term : autograd::add(sum, term);
+    }
+    // Исходный поток прибавляется ПОСЛЕ суммы, а не в начале: так у них
+    // (predictions += hidden_states после matmul).
+    predictions.push_back(
+        autograd::add(sum, streams[static_cast<std::size_t>(p)]));
+  }
+  return predictions;
+}
+
+std::vector<Var> Gemma3nLayer::correct(const std::vector<Var>& predictions,
+                                       const Var& activated) const {
+  const int64_t a = config_.altup_inputs;
+  const Var innovation = autograd::sub(activated, predictions[0]);
+  // Коэффициенты поправки: проекция плюс единица, по одному на поток.
+  const Var coefficients =
+      autograd::add_scalar(correction_.forward(modalities(activated)), 1.0f);
+  std::vector<Var> corrected;
+  for (int64_t p = 0; p < a; ++p) {
+    corrected.push_back(autograd::add(
+        autograd::mul(innovation, autograd::slice(coefficients, 2, p, 1)),
+        predictions[static_cast<std::size_t>(p)]));
+  }
+  return corrected;
+}
+
+Var Gemma3nLayer::scale_output(const Var& corrected) const {
+  return autograd::mul(
+      corrected,
+      autograd::reshape(correct_output_scale_, Shape({1, 1, config_.d_model})));
+}
+
+Var Gemma3nLayer::laurel(const Var& normed) const {
+  return autograd::add(normed, laurel_norm_.forward(laurel_right_.forward(
+                                   laurel_left_.forward(normed))));
+}
+
+Var Gemma3nLayer::per_layer(const Var& first,
+                            const Var& per_layer_input) const {
+  const Var gated = autograd::mul(autograd::gelu(input_gate_.forward(first)),
+                                  per_layer_input);
+  return post_norm_.forward(projection_.forward(gated));
+}
+
+void Gemma3nLayer::collect(const std::string& prefix,
+                           std::vector<NamedParameter>* out,
+                           Prepared prepared) {
+  NamedParameter scale;
+  scale.name = prefix + ".correct_output_scale";
+  scale.value = &correct_output_scale_;
+  out->push_back(scale);
+  correction_.collect(prefix + ".correction", out, prepared);
+  prediction_.collect(prefix + ".prediction", out, prepared);
+  router_.collect(prefix + ".router", out, prepared);
+  router_norm_.collect(prefix + ".router_norm", out);
+  laurel_left_.collect(prefix + ".laurel_left", out, prepared);
+  laurel_right_.collect(prefix + ".laurel_right", out, prepared);
+  laurel_norm_.collect(prefix + ".laurel_norm", out);
+  input_gate_.collect(prefix + ".input_gate", out, prepared);
+  projection_.collect(prefix + ".projection", out, prepared);
+  post_norm_.collect(prefix + ".post_norm", out);
+}
+
+void Gemma3nLayer::freeze() {
+  correct_output_scale_ = Var::constant(correct_output_scale_.value());
+  correction_.freeze();
+  prediction_.freeze();
+  router_.freeze();
+  router_norm_.freeze();
+  laurel_left_.freeze();
+  laurel_right_.freeze();
+  laurel_norm_.freeze();
+  input_gate_.freeze();
+  projection_.freeze();
+  post_norm_.freeze();
+}
+
 Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
-             WeightStorage storage)
+             WeightStorage storage, int64_t layer)
     : config_(config),
       kind_(kind),
       attention_norm_(config, rng),
@@ -2358,7 +2606,7 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   } else if (config.mla()) {
     latent_attention_ = LatentAttention(config, rng, storage);
   } else {
-    attention_ = Attention(config, rng, storage);
+    attention_ = Attention(config, rng, storage, config.layer_shares_kv(layer));
   }
   // Та же причина, что и у смешивания позиций: веса рисуются подряд, и если
   // заводить оба вида FFN, поток случайных чисел зависел бы от существования
@@ -2366,8 +2614,63 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   if (sparse_) {
     moe_mlp_ = MoeMlp(config, rng, storage);
   } else {
-    mlp_ = Mlp(config, rng, 0, storage);
+    // Ширина и разреженность по слоям — только у Gemma 3n; у остальных списки
+    // пусты, и ширина берётся из ffn_hidden, как и раньше.
+    mlp_ = Mlp(
+        config, rng,
+        config.ffn_hidden_layers.empty() ? 0 : config.layer_ffn_hidden(layer),
+        storage,
+        config.activation_sparsity.empty()
+            ? 0.0f
+            : config.layer_activation_sparsity(layer));
   }
+  if (config.gemma3n()) {
+    gemma3n_ = Gemma3nLayer(config, rng);
+  }
+}
+
+void Block::forward_streams(std::vector<Var>* streams,
+                            const Var& per_layer_input, int64_t position_offset,
+                            KvCache* cache, int64_t layer, ForwardStats* stats,
+                            SharedKvSlots* shared) const {
+  LLM_CHECK_MSG(config_.gemma3n() && shared != nullptr,
+                "потоки AltUp есть только у модели Gemma 3n");
+  // Порядок — хвост Gemma3nTextDecoderLayer.forward (modeling_gemma3n.py).
+  const std::vector<Var> predictions = gemma3n_.predict(*streams);
+  const Var& active = predictions[0];
+  const Var normed = attention_norm_.forward(active);
+  const Var laurel = gemma3n_.laurel(normed);
+
+  // Ключи и значения: свои считаются и, если кто-то берёт чужие, отдаются в
+  // слот своего вида внимания (последний слой вида до границы и остаётся
+  // источником); слой за границей читает слот и своих не считает.
+  SharedKv* slot =
+      config_.layer_window(layer) != 0 ? &shared->windowed : &shared->full;
+  const bool reuse = config_.layer_shares_kv(layer);
+  const Var attended = attention_.forward(
+      normed, position_offset, cache, layer, stats, nullptr,
+      reuse ? slot : nullptr,
+      (!reuse && config_.kv_shared_layers > 0) ? slot : nullptr);
+  const Var gated =
+      autograd::add(active, attention_post_norm_.forward(attended));
+  const Var attention_laurel =
+      autograd::mul_scalar(autograd::add(gated, laurel), 0.70710678118654752f);
+
+  const Var transformed = mlp_post_norm_.forward(
+      feed_forward(mlp_norm_.forward(attention_laurel), stats, nullptr));
+  const Var output = autograd::add(attention_laurel, transformed);
+
+  std::vector<Var> corrected = gemma3n_.correct(predictions, output);
+  Var first = corrected[0];
+  if (config_.altup_correct_scale) {
+    first = gemma3n_.scale_output(first);
+  }
+  // Вклад входа по слою прибавляется ко всем потокам, кроме активного.
+  const Var extra = gemma3n_.per_layer(first, per_layer_input);
+  for (std::size_t i = 1; i < corrected.size(); ++i) {
+    corrected[i] = autograd::add(corrected[i], extra);
+  }
+  *streams = corrected;
 }
 
 // Прямой проход FFN слоя — плотного или разреженного.
@@ -2414,6 +2717,8 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats, RouterTrace* trace,
                    const MropePositions* mrope, IndexTrace* index_trace) const {
+  LLM_CHECK_MSG(!config_.gemma3n(),
+                "слой Gemma 3n работает с потоками AltUp: forward_streams");
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
@@ -2463,6 +2768,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
 }
 
 void Block::enable_lora(const LoraConfig& config, Rng* rng) {
+  LLM_CHECK_MSG(!config_.gemma3n(),
+                "дообучение адаптерами для слоёв Gemma 3n не описано");
   // Адаптеры описаны для проекций обычного внимания и плотного FFN; у
   // линейного слоя и у экспертов другие проекции, и натягивать на них те же
   // имена значило бы обещать то, чего не проверяли.
@@ -2485,6 +2792,9 @@ void Block::merge_lora() {
 }
 
 void Block::freeze() {
+  if (config_.gemma3n()) {
+    gemma3n_.freeze();
+  }
   attention_norm_.freeze();
   mlp_norm_.freeze();
   if (config_.sandwich_norm) {
@@ -2571,6 +2881,9 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   } else {
     mlp_.collect(prefix + ".mlp", out, prepared);
   }
+  if (config_.gemma3n()) {
+    gemma3n_.collect(prefix + ".gemma3n", out, prepared);
+  }
 }
 
 Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
@@ -2596,7 +2909,8 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
 
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
     blocks_.push_back(Block(config, config.layer_kind(layer),
-                            config.layer_is_sparse(layer), &rng, storage));
+                            config.layer_is_sparse(layer), &rng, storage,
+                            layer));
   }
 
   final_norm_ = Norm(config, &rng);
@@ -2604,6 +2918,29 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
   if (!config.tie_embeddings) {
     lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng,
                       false, storage);
+  }
+
+  if (config.gemma3n()) {
+    // Вход по слоям и проекции потоков AltUp; заводятся после слоёв и головы,
+    // чтобы прочие веса от них не зависели.
+    const int64_t width = config.n_layers * config.per_layer_dim;
+    per_layer_table_ =
+        Var::leaf(normal_tensor(Shape({config.per_layer_vocab, width}),
+                                config.init_std, &rng),
+                  true, "per_layer_table");
+    per_layer_projection_ =
+        Linear(config.d_model, width, config.init_std, &rng, false);
+    per_layer_norm_ =
+        Var::leaf(Tensor::full(Shape({config.per_layer_dim}), 1.0f), true,
+                  "per_layer_norm");
+    for (int64_t i = 1; i < config.altup_inputs; ++i) {
+      altup_in_.push_back(
+          Linear(config.d_model, config.d_model, config.init_std, &rng));
+    }
+    for (int64_t i = 1; i < config.altup_inputs; ++i) {
+      altup_out_.push_back(
+          Linear(config.d_model, config.d_model, config.init_std, &rng));
+    }
   }
 
   // Модули MTP заводятся ПОСЛЕ всего остального: случайные числа тратятся в
@@ -2688,6 +3025,11 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                               << " выходят за контекст "
                               << config_.max_seq_len);
 
+  if (config_.gemma3n()) {
+    return hidden_states_gemma3n(ids, batch, seq, position_offset, cache,
+                                 stats);
+  }
+
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
   // сами, чтобы слой эмбеддингов не знал про батчи.
   Var hidden = embed(ids, batch, seq);
@@ -2720,6 +3062,78 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     cache->advance(seq);
   }
   return final_norm_.forward(hidden);
+}
+
+Var Model::hidden_states_gemma3n(const std::vector<int32_t>& ids, int64_t batch,
+                                 int64_t seq, int64_t position_offset,
+                                 KvCache* cache, ForwardStats* stats) const {
+  const int64_t d = config_.d_model;
+  const int64_t layers = config_.n_layers;
+  const int64_t width = config_.per_layer_dim;
+  const Var embedded = embed(ids, batch, seq);
+
+  // Входы по слоям (get_per_layer_inputs, project_per_layer_inputs): токен вне
+  // словаря таблицы берёт строку нуль; таблица умножается на корень из ширины
+  // входа, проекция эмбеддинга — на d^-0.5 и нормируется по ширине входа.
+  std::vector<int32_t> table_ids = ids;
+  for (std::size_t i = 0; i < table_ids.size(); ++i) {
+    if (table_ids[i] < 0 || table_ids[i] >= config_.per_layer_vocab) {
+      table_ids[i] = 0;
+    }
+  }
+  const Var from_table = autograd::reshape(
+      autograd::mul_scalar(autograd::embedding(per_layer_table_, table_ids),
+                           std::sqrt(static_cast<float>(width))),
+      Shape({batch, seq, layers, width}));
+  const Var projected = autograd::rms_norm(
+      autograd::reshape(
+          autograd::mul_scalar(per_layer_projection_.forward(embedded),
+                               1.0f / std::sqrt(static_cast<float>(d))),
+          Shape({batch, seq, layers, width})),
+      per_layer_norm_, config_.norm_eps, false);
+  const Var per_layer = autograd::mul_scalar(
+      autograd::add(projected, from_table), 0.70710678118654752f);
+
+  // Потоки AltUp: нулевой — эмбеддинг, остальные — его проекции, приведённые к
+  // той же среднеквадратичной величине.
+  const std::vector<int> last = {2};
+  const auto magnitude = [&last](const Var& x) {
+    return autograd::sqrt(autograd::mean(autograd::mul(x, x), last, true));
+  };
+  const auto rescaled = [&](const Var& projection, const Var& target) {
+    const Var actual = autograd::sqrt(autograd::clamp_min(
+        autograd::mean(autograd::mul(projection, projection), last, true),
+        1e-5f));
+    return autograd::div(autograd::mul(projection, target), actual);
+  };
+  std::vector<Var> streams;
+  streams.push_back(embedded);
+  const Var target = magnitude(embedded);
+  for (std::size_t i = 0; i < altup_in_.size(); ++i) {
+    streams.push_back(rescaled(altup_in_[i].forward(embedded), target));
+  }
+
+  SharedKvSlots shared;
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    const Var layer_input = autograd::reshape(
+        autograd::slice(per_layer, 2, layer, 1), Shape({batch, seq, width}));
+    blocks_[static_cast<std::size_t>(layer)].forward_streams(
+        &streams, layer_input, position_offset, cache, layer, stats, &shared);
+  }
+  if (cache != nullptr) {
+    cache->advance(seq);
+  }
+
+  // Потоки обратно в один: проекции на выходе, та же величина, среднее.
+  const Var out_target = magnitude(streams[0]);
+  Var total = streams[0];
+  for (std::size_t i = 0; i < altup_out_.size(); ++i) {
+    total = autograd::add(
+        total, rescaled(altup_out_[i].forward(streams[i + 1]), out_target));
+  }
+  const Var mean = autograd::mul_scalar(
+      total, 1.0f / static_cast<float>(config_.altup_inputs));
+  return final_norm_.forward(mean);
 }
 
 Var Model::output_logits(const Var& hidden) const {
@@ -3158,6 +3572,24 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
 
   if (!config_.tie_embeddings) {
     lm_head_.collect("lm_head", &result, prepared);
+  }
+  if (config_.gemma3n()) {
+    NamedParameter table;
+    table.name = "per_layer_table";
+    table.value = &per_layer_table_;
+    result.push_back(table);
+    per_layer_projection_.collect("per_layer_projection", &result, prepared);
+    NamedParameter norm;
+    norm.name = "per_layer_norm";
+    norm.value = &per_layer_norm_;
+    result.push_back(norm);
+    for (std::size_t i = 0; i < altup_in_.size(); ++i) {
+      altup_in_[i].collect("altup_in." + std::to_string(i), &result, prepared);
+    }
+    for (std::size_t i = 0; i < altup_out_.size(); ++i) {
+      altup_out_[i].collect("altup_out." + std::to_string(i), &result,
+                            prepared);
+    }
   }
   for (std::size_t depth = 0; depth < mtp_.size(); ++depth) {
     const std::string prefix = "mtp" + std::to_string(depth + 1);

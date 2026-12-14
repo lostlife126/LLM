@@ -931,6 +931,291 @@ HfConfig parse_recurrent_gemma(const JsonValue& root, const std::string& origin,
   return result;
 }
 
+// --- Gemma 3n ---
+//
+// Читается текстовая часть. Файлы выложены как многомодальная модель
+// (model_type "gemma3n": text_config рядом с vision_config и audio_config), и
+// веса текста лежат под model.language_model.; зрительная и звуковая башни и
+// их эмбеддеры нам не нужны и читаются как невостребованные. Источник —
+// configuration_gemma3n.py (прочитан); config.json настоящих выпусков у нас
+// нет, поэтому набор полей и умолчания взяты из класса.
+HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
+                       int64_t max_seq_len) {
+  HfConfig result;
+  nn::ModelConfig& model = result.model;
+  JsonValue root = file_root;
+  const JsonValue outer_type = file_root.find("model_type");
+  const bool wrapper = outer_type.defined() && outer_type.is_string() &&
+                       outer_type.text() == "gemma3n";
+  if (wrapper) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(given(root) && root.is_object(),
+                  origin << ": у gemma3n нет text_config");
+    result.vision_wrapper = true;
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known =
+          name == "model_type" || name == "architectures" ||
+          name == "text_config" || name == "vision_config" ||
+          name == "audio_config" || name == "audio_soft_tokens_per_image" ||
+          name == "vision_soft_tokens_per_image" || name == "boi_token_id" ||
+          name == "eoi_token_id" || name == "image_token_id" ||
+          name == "boa_token_id" || name == "eoa_token_id" ||
+          name == "audio_token_id" || name == "initializer_range" ||
+          name == "tie_word_embeddings" || name == "use_cache" ||
+          name == "quantization_config" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+    const JsonValue architectures = file_root.find("architectures");
+    if (architectures.defined() && architectures.is_array() &&
+        architectures.size() > 0) {
+      result.architecture = architectures.at(0).text();
+    }
+  }
+
+  std::vector<std::string> consumed;
+  consumed.push_back("model_type");
+  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.find(name);
+  };
+  const auto integer_or = [&take](const char* name,
+                                  int64_t fallback) -> int64_t {
+    const JsonValue value = take(name);
+    return given(value) ? value.integer() : fallback;
+  };
+  const JsonValue inner_type = root.find("model_type");
+  LLM_CHECK_MSG(!given(inner_type) || inner_type.text() == "gemma3n_text",
+                origin << ": model_type текста \"" << inner_type.text()
+                       << "\", а ждали gemma3n_text");
+
+  model.vocab_size = integer_or("vocab_size", 262400);
+  model.d_model = integer_or("hidden_size", 2048);
+  model.n_layers = integer_or("num_hidden_layers", 35);
+  model.n_heads = integer_or("num_attention_heads", 8);
+  model.n_kv_heads = integer_or("num_key_value_heads", 2);
+  LLM_CHECK_MSG(model.n_heads > 0 && model.d_model % model.n_heads == 0,
+                origin << ": hidden_size=" << model.d_model
+                       << " не делится на число голов " << model.n_heads);
+  const int64_t head_dim = integer_or("head_dim", 256);
+  model.attention_head_dim =
+      head_dim == model.d_model / model.n_heads ? 0 : head_dim;
+  const JsonValue eps = take("rms_norm_eps");
+  model.norm_eps = given(eps) ? static_cast<float>(eps.number()) : 1e-6f;
+
+  // Ширина FFN: число или список по слоям. Равномерный список записывается как
+  // число — два написания одного и того же расходились бы в сравнении.
+  const JsonValue width = take("intermediate_size");
+  if (given(width) && width.is_array()) {
+    LLM_CHECK_MSG(static_cast<int64_t>(width.size()) == model.n_layers,
+                  origin << ": intermediate_size — список из " << width.size()
+                         << " значений при " << model.n_layers << " слоях");
+    bool uniform = true;
+    for (std::size_t i = 0; i < width.size(); ++i) {
+      model.ffn_hidden_layers.push_back(width.at(i).integer());
+      uniform = uniform && width.at(i).integer() == width.at(0).integer();
+    }
+    model.ffn_hidden = width.at(0).integer();
+    if (uniform) {
+      model.ffn_hidden_layers.clear();
+    }
+  } else {
+    model.ffn_hidden = given(width) ? width.integer() : 16384;
+  }
+
+  const JsonValue activation = take("hidden_activation");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "gelu_pytorch_tanh",
+                origin << ": hidden_activation=\"" << activation.text()
+                       << "\", а у нас GELU через тангенс");
+  LLM_CHECK_MSG(!truthy(take("attention_bias")),
+                origin << ": attention_bias=true: у Gemma 3n свободных "
+                          "членов у проекций внимания нет");
+  const JsonValue dropout = take("attention_dropout");
+  LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
+                origin << ": attention_dropout — приём обучения, а не вывода");
+  take("initializer_range");
+  take("use_cache");
+  take("pad_token_id");
+  const JsonValue bos = take("bos_token_id");
+  if (bos.defined() && bos.is_number()) {
+    result.bos_token_id = bos.integer();
+  }
+  const JsonValue eos = take("eos_token_id");
+  if (eos.defined() && eos.is_number()) {
+    result.eos_token_id = eos.integer();
+  }
+  take("max_position_embeddings");
+  const JsonValue tied = take("tie_word_embeddings");
+  result.tie_embeddings = given(tied) ? truthy(tied) : true;
+  model.tie_embeddings = result.tie_embeddings;
+
+  // Устройство, общее для всего класса.
+  model.norm = nn::NormKind::kRmsNorm;
+  model.zero_centered_norm = false;  // вес — множитель, а не (1 + вес)
+  model.position = nn::PositionKind::kRope;
+  model.ffn = nn::FfnKind::kGeGlu;
+  model.post_norm = false;
+  model.sandwich_norm = true;
+  model.qk_norm = true;
+  model.value_norm = true;
+  model.scale_embeddings = true;
+  // Оценки внимания без масштаба: у них self.scaling = 1.0 (знаменатель 1).
+  model.query_pre_attn_scalar = 1.0f;
+  model.z_loss_coef = 0.0f;
+  LLM_CHECK_MSG(max_seq_len > 0, "окно должно быть положительным");
+  model.max_seq_len = max_seq_len;
+  const JsonValue cap = take("final_logit_softcapping");
+  const bool cap_listed = root.find("final_logit_softcapping").defined();
+  model.final_logit_softcap =
+      cap_listed ? (given(cap) ? static_cast<float>(cap.number()) : 0.0f)
+                 : 30.0f;
+
+  // Слои с окном и без: наша схема — период, где полным оказывается последний
+  // слой группы ((layer + 1) % period == 0); у класса по умолчанию период пять.
+  model.sliding_window = integer_or("sliding_window", 512);
+  LLM_CHECK_MSG(model.sliding_window > 0,
+                origin << ": sliding_window=" << model.sliding_window);
+  const JsonValue types = take("layer_types");
+  int64_t period = 5;
+  if (given(types)) {
+    LLM_CHECK_MSG(types.is_array() &&
+                      static_cast<int64_t>(types.size()) == model.n_layers,
+                  origin << ": layer_types не список длины " << model.n_layers);
+    period = 0;
+    for (std::size_t i = 0; i < types.size() && period == 0; ++i) {
+      if (types.at(i).text() == "full_attention") {
+        period = static_cast<int64_t>(i) + 1;
+      }
+    }
+    LLM_CHECK_MSG(period > 0, origin << ": layer_types без полного внимания");
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      const bool full = (static_cast<int64_t>(i) + 1) % period == 0;
+      LLM_CHECK_MSG(
+          types.at(i).text() == (full ? "full_attention" : "sliding_attention"),
+          origin << ": layer_types[" << i << "]=\"" << types.at(i).text()
+                 << "\" не укладывается в схему «полный слой — "
+                    "последний в группе из "
+                 << period << "»");
+    }
+  }
+  model.sliding_window_period = period;
+
+  // Поворот: свои основания у слоёв с окном и без. Новая запись — словарь по
+  // видам слоёв; старая — rope_theta (полные) и rope_local_base_freq (окно).
+  const JsonValue parameters = take("rope_parameters");
+  const JsonValue legacy_scaling = take("rope_scaling");
+  LLM_CHECK_MSG(!given(legacy_scaling),
+                origin << ": rope_scaling: растяжение позиций у Gemma 3n мы не "
+                          "читаем");
+  double global_theta = 1000000.0;
+  double local_theta = 10000.0;
+  consumed.push_back("rope_theta");
+  consumed.push_back("rope_local_base_freq");
+  if (given(parameters)) {
+    LLM_CHECK_MSG(parameters.is_object(),
+                  origin << ": rope_parameters не объект");
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const std::string name = parameters.key_at(i);
+      LLM_CHECK_MSG(name == "full_attention" || name == "sliding_attention",
+                    origin << ": в rope_parameters вид слоёв \"" << name
+                           << "\", которого мы не разбираем");
+      const JsonValue entry = parameters.value_at(i);
+      if (!given(entry)) {
+        continue;
+      }
+      for (std::size_t j = 0; j < entry.size(); ++j) {
+        const std::string key = entry.key_at(j);
+        LLM_CHECK_MSG(key == "rope_type" || key == "rope_theta",
+                      origin << ": в rope_parameters." << name << " поле \""
+                             << key << "\", которого мы не разбираем");
+      }
+      const JsonValue kind = entry.find("rope_type");
+      LLM_CHECK_MSG(!given(kind) || kind.text() == "default",
+                    origin << ": rope_type=\"" << kind.text() << "\" у слоёв "
+                           << name << ": растяжение не " << "читается");
+      const JsonValue theta = entry.find("rope_theta");
+      if (given(theta)) {
+        (name == "full_attention" ? global_theta : local_theta) =
+            theta.number();
+      }
+    }
+  }
+  const JsonValue flat_global = root.find("rope_theta");
+  if (given(flat_global)) {
+    global_theta = flat_global.number();
+  }
+  const JsonValue flat_local = root.find("rope_local_base_freq");
+  if (given(flat_local)) {
+    local_theta = flat_local.number();
+  }
+  model.rope_theta = static_cast<float>(global_theta);
+  model.rope_local_theta = static_cast<float>(local_theta);
+
+  // AltUp, LAuReL, вход по слоям, общий KV.
+  model.altup_inputs = integer_or("altup_num_inputs", 4);
+  LLM_CHECK_MSG(integer_or("altup_active_idx", 0) == 0,
+                origin << ": altup_active_idx не нуль: слой прибавляет вклад к "
+                          "потокам с первого, и иной активный поток описывал "
+                          "бы другую модель");
+  take("altup_coef_clip");  // срез коэффициентов — только при обучении
+  const JsonValue correct_scale = take("altup_correct_scale");
+  model.altup_correct_scale =
+      given(correct_scale) ? truthy(correct_scale) : true;
+  model.laurel_rank = integer_or("laurel_rank", 64);
+  model.per_layer_dim = integer_or("hidden_size_per_layer_input", 256);
+  model.per_layer_vocab = integer_or("vocab_size_per_layer_input", 262144);
+  model.kv_shared_layers = integer_or("num_kv_shared_layers", 15);
+
+  // Доля разреженности активации по слоям: число на все, список или умолчание
+  // класса (первые десять слоёв — 0.95, если слоёв больше десяти).
+  const JsonValue sparsity = take("activation_sparsity_pattern");
+  std::vector<float> pattern;
+  if (given(sparsity) && sparsity.is_array()) {
+    LLM_CHECK_MSG(static_cast<int64_t>(sparsity.size()) == model.n_layers,
+                  origin << ": activation_sparsity_pattern из "
+                         << sparsity.size() << " значений при "
+                         << model.n_layers << " слоях");
+    for (std::size_t i = 0; i < sparsity.size(); ++i) {
+      pattern.push_back(static_cast<float>(sparsity.at(i).number()));
+    }
+  } else if (given(sparsity)) {
+    pattern.assign(static_cast<std::size_t>(model.n_layers),
+                   static_cast<float>(sparsity.number()));
+  } else {
+    const int64_t sparse_layers = model.n_layers > 10 ? 10 : 0;
+    for (int64_t i = 0; i < model.n_layers; ++i) {
+      pattern.push_back(i < sparse_layers ? 0.95f : 0.0f);
+    }
+  }
+  bool any_sparse = false;
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    any_sparse = any_sparse || pattern[i] > 0.0f;
+  }
+  if (any_sparse) {
+    model.activation_sparsity = pattern;
+  }
+
+  parse_quantization(take("quantization_config"), origin, &result);
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    if (std::find(consumed.begin(), consumed.end(), name) != consumed.end()) {
+      continue;
+    }
+    if (is_harmless(name)) {
+      result.ignored.push_back(name);
+      continue;
+    }
+    LLM_CHECK_MSG(false,
+                  origin << ": в config.json поле \"" << name
+                         << "\", смысл которого нам неизвестен. Пропустить "
+                            "его молча нельзя: если оно меняет вычисление, "
+                            "модель загрузится и будет выдавать связный мусор");
+  }
+  model.validate();
+  return result;
+}
+
 }  // namespace
 
 HfConfig parse_hf_config(const std::string& text, const std::string& origin,
@@ -949,6 +1234,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   const std::string outer_name =
       (outer_type.defined() && outer_type.is_string()) ? outer_type.text()
                                                        : std::string();
+  if (outer_name == "gemma3n" || outer_name == "gemma3n_text") {
+    return parse_gemma3n(file_root, origin, max_seq_len);
+  }
   const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
                   outer_name == "qwen3_vl";
   JsonValue root = file_root;

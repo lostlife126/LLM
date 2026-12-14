@@ -236,7 +236,8 @@ enum class Layout {
   kGemma,
   kGemma2,
   kGemma3,
-  kRecurrentGemma
+  kRecurrentGemma,
+  kGemma3n
 };
 
 bool is_gemma(Layout layout) {
@@ -498,7 +499,21 @@ Layout check_recurrent_gemma(const nn::ModelConfig& shape, const char* what) {
   return Layout::kRecurrentGemma;
 }
 
+// Gemma 3n: раскладка только на чтение. Набор развилок задаёт сама
+// конфигурация (validate); здесь — то, что нужно именно чтению.
+Layout check_gemma3n(const nn::ModelConfig& shape, const char* what) {
+  LLM_CHECK_MSG(shape.sliding_window > 0 && shape.sliding_window_period > 0 &&
+                    shape.full_attention_layers == 0 &&
+                    shape.rope_local_theta > 0.0f,
+                what << ": у Gemma 3n окно задаётся периодом, и у слоёв с "
+                        "окном своё основание поворота");
+  return Layout::kGemma3n;
+}
+
 Layout check_layout_core(const nn::ModelConfig& shape, const char* what) {
+  if (shape.gemma3n()) {
+    return check_gemma3n(shape, what);
+  }
   // Признаки RecurrentGemma идут набором: любой из них — это её раскладка, а
   // полнота набора проверяется там.
   if (shape.ffn_bias || shape.attention_out_bias ||
@@ -773,7 +788,13 @@ bool starts_with(const std::string& text, const char* prefix) {
 }
 
 bool is_vision_tensor(const std::string& name) {
-  return starts_with(name, "visual.") || starts_with(name, "model.visual.");
+  // Зрительные и звуковые башни: Qwen-VL держит visual, Gemma 3n — свои башни
+  // и эмбеддеры мультимодальных токенов рядом с языковой моделью.
+  return starts_with(name, "visual.") || starts_with(name, "model.visual.") ||
+         starts_with(name, "model.vision_tower.") ||
+         starts_with(name, "model.audio_tower.") ||
+         starts_with(name, "model.embed_vision.") ||
+         starts_with(name, "model.embed_audio.");
 }
 
 }  // namespace
@@ -867,6 +888,15 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.full_attention_period == config.model.full_attention_period &&
           shape.rope_rotary_dim == config.model.rope_rotary_dim &&
           shape.attention_qkv_bias == config.model.attention_qkv_bias &&
+          shape.altup_inputs == config.model.altup_inputs &&
+          shape.altup_correct_scale == config.model.altup_correct_scale &&
+          shape.laurel_rank == config.model.laurel_rank &&
+          shape.per_layer_dim == config.model.per_layer_dim &&
+          shape.per_layer_vocab == config.model.per_layer_vocab &&
+          shape.kv_shared_layers == config.model.kv_shared_layers &&
+          shape.value_norm == config.model.value_norm &&
+          shape.ffn_hidden_layers == config.model.ffn_hidden_layers &&
+          shape.activation_sparsity == config.model.activation_sparsity &&
           shape.attention_out_bias == config.model.attention_out_bias &&
           shape.ffn_bias == config.model.ffn_bias &&
           shape.embedding_multiplier_bf16 ==
@@ -1004,7 +1034,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // префиксом и с другим номером слоя для выбора плотного/разреженного FFN.
   const auto import_block = [&](const std::string& source,
                                 const std::string& target, nn::LayerKind kind,
-                                bool sparse) {
+                                bool sparse, int64_t layer_index) {
+    // Слой Gemma 3n с общим KV ключей и значений в модели не имеет; в файле
+    // их тензоры лежат, и остаются невостребованными (report.unused).
+    const bool borrows_kv =
+        shape.gemma3n() && shape.layer_shares_kv(layer_index);
     // У RecurrentGemma другие имена (temporal_pre_norm, temporal_block,
     // channel_pre_norm, mlp_block, final_norm): modeling_recurrent_gemma.py,
     // RecurrentGemmaDecoderLayer. Признак один на всю модель.
@@ -1192,9 +1226,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       // Запросы и ключи поворачиваются, значения и выходная проекция нет.
       rotated(from + "q_proj.weight", to + "query.weight", shape.n_heads,
               query_stride(shape));
-      rotated(from + "k_proj.weight", to + "key.weight", shape.n_kv_heads,
-              head_dim);
-      transposed(from + "v_proj.weight", to + "value.weight");
+      if (!borrows_kv) {
+        rotated(from + "k_proj.weight", to + "key.weight", shape.n_kv_heads,
+                head_dim);
+        transposed(from + "v_proj.weight", to + "value.weight");
+      }
       transposed(from + "o_proj.weight", to + "output.weight");
       if (shape.attention_out_bias) {
         plain(from + "o_proj.bias", to + "output.bias");
@@ -1226,7 +1262,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
             {from + "q_norm.weight", to + "query_norm"},
             {from + "k_norm.weight", to + "key_norm"},
         };
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < (borrows_kv ? 1 : 2); ++i) {
           copy_into(permute_norm_weight(file.read(norms[i][0]), rotary, true),
                     find_parameter(&parameters, norms[i][1]), norms[i][0],
                     &report.values_copied);
@@ -1309,13 +1345,39 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         }
       }
     }
+
+    if (shape.gemma3n()) {
+      // AltUp, LAuReL и вход по слою (Gemma3nTextDecoderLayer): имена класса.
+      // Матрицы лежат как (выход, вход) и транспонируются, нормировки и масштаб
+      // — как есть.
+      const std::string to = target + "gemma3n.";
+      plain(source + "altup.correct_output_scale", to + "correct_output_scale");
+      transposed(source + "altup.correction_coefs.weight",
+                 to + "correction.weight");
+      transposed(source + "altup.prediction_coefs.weight",
+                 to + "prediction.weight");
+      transposed(source + "altup.modality_router.weight", to + "router.weight");
+      plain(source + "altup.router_norm.weight", to + "router_norm.weight");
+      transposed(source + "laurel.linear_left.weight",
+                 to + "laurel_left.weight");
+      transposed(source + "laurel.linear_right.weight",
+                 to + "laurel_right.weight");
+      plain(source + "laurel.post_laurel_norm.weight",
+            to + "laurel_norm.weight");
+      transposed(source + "per_layer_input_gate.weight",
+                 to + "input_gate.weight");
+      transposed(source + "per_layer_projection.weight",
+                 to + "projection.weight");
+      plain(source + "post_per_layer_input_norm.weight",
+            to + "post_norm.weight");
+    }
   };
 
   for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
     std::ostringstream ours;
     ours << "block." << layer << ".";
     import_block(layer_prefix(layer), ours.str(), shape.layer_kind(layer),
-                 shape.layer_is_sparse(layer));
+                 shape.layer_is_sparse(layer), layer);
   }
 
   // Модули MTP (DeepSeek-V3 и Qwen3.5): у DeepSeek слой с номером n_layers +
@@ -1370,7 +1432,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     used.push_back(joined_name);
 
     import_block(source, target + "block.", nn::LayerKind::kAttention,
-                 shape.layer_is_sparse(source_layer));
+                 shape.layer_is_sparse(source_layer), -1);
 
     // Своя таблица эмбеддингов и своя голова у слоя в файле есть, а у нас они
     // общие с основной моделью (так задумано и у DeepSeek, и в нашем модуле).
@@ -1406,6 +1468,20 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 
   plain(shape.ffn_bias ? "model.final_norm.weight" : "model.norm.weight",
         "final_norm.weight");
+  if (shape.gemma3n()) {
+    // Входы по слоям и проекции потоков AltUp (Gemma3nTextModel).
+    plain("model.embed_tokens_per_layer.weight", "per_layer_table");
+    transposed("model.per_layer_model_projection.weight",
+               "per_layer_projection.weight");
+    plain("model.per_layer_projection_norm.weight", "per_layer_norm");
+    for (int64_t i = 0; i + 1 < shape.altup_inputs; ++i) {
+      transposed("model.altup_projections." + std::to_string(i) + ".weight",
+                 "altup_in." + std::to_string(i) + ".weight");
+      transposed(
+          "model.altup_unembed_projections." + std::to_string(i) + ".weight",
+          "altup_out." + std::to_string(i) + ".weight");
+    }
+  }
 
   if (!config.tie_embeddings) {
     transposed("lm_head.weight", "lm_head.weight");
@@ -1430,8 +1506,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
-  LLM_CHECK_MSG(check_layout(shape, "запись весов") != Layout::kRecurrentGemma,
-                "запись весов: раскладку RecurrentGemma мы только читаем");
+  const Layout written = check_layout(shape, "запись весов");
+  LLM_CHECK_MSG(
+      written != Layout::kRecurrentGemma && written != Layout::kGemma3n,
+      "запись весов: раскладки RecurrentGemma и Gemma 3n мы только "
+      "читаем");
   LLM_CHECK_MSG(shape.mtp_depth <= 1, "запись весов: модулей MTP "
                                           << shape.mtp_depth
                                           << ", а у Qwen3.5 склейка fc и "
@@ -1804,8 +1883,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
-  LLM_CHECK_MSG(layout != Layout::kRecurrentGemma,
-                "описание модели: config.json RecurrentGemma мы только читаем");
+  LLM_CHECK_MSG(layout != Layout::kRecurrentGemma && layout != Layout::kGemma3n,
+                "описание модели: config.json RecurrentGemma и Gemma 3n мы "
+                "только читаем");
   LLM_CHECK_MSG(!config.mrope(),
                 "описание модели: M-RoPE записывается в config.json моделей "
                 "с изображениями (qwen2_vl, qwen3_vl), а их описания мы не "

@@ -284,6 +284,44 @@ struct ModelConfig {
   // 50.596, а 50.5. Разница в 0.19% на входе — не шум, а другой вход модели.
   bool embedding_multiplier_bf16 = false;
 
+  // --- Gemma 3n (текстовая часть) -----------------------------------------
+  //
+  // Источник — modeling_gemma3n.py и configuration_gemma3n.py (прочитаны). Всё
+  // вместе включается altup_inputs > 0; остальные поля без него обязаны быть
+  // нулевыми (validate).
+  //
+  // AltUp: остаточный поток — не один вектор, а altup_inputs потоков; слой
+  // видит только активный (нулевой), остальные предсказывает и поправляет
+  // обучаемыми коэффициентами. altup_correct_scale — множить ли исправленный
+  // активный поток на обучаемый масштаб. Номер активного потока всегда нуль
+  // (в их коде он поле, но слой прибавляет вклад к потокам с первого, то есть
+  // иное значение выразило бы другую модель; в выложенных файлах — нуль).
+  int64_t altup_inputs = 0;
+  bool altup_correct_scale = false;
+
+  // LAuReL: низкоранговая добавка к остатку; ранг промежуточной проекции.
+  int64_t laurel_rank = 0;
+
+  // Эмбеддинги по слоям: у каждого слоя свой вход размерности per_layer_dim,
+  // собранный из таблицы токенов (словарь per_layer_vocab, ширина строки
+  // n_layers * per_layer_dim) и проекции обычного эмбеддинга.
+  int64_t per_layer_dim = 0;
+  int64_t per_layer_vocab = 0;
+
+  // Общий KV: последние kv_shared_layers слоёв не считают ключи и значения, а
+  // берут их у последнего слоя того же вида (с окном или без) до этой границы.
+  int64_t kv_shared_layers = 0;
+
+  // Нормировка значений без обучаемого веса (v_norm у Gemma 3n).
+  bool value_norm = false;
+
+  // Ширина FFN каждого слоя, если у слоёв она разная (у Gemma 3n она бывает
+  // разной); пусто — везде ffn_hidden. Разреженность активации по слоям: доля
+  // обнуляемых по гауссову порогу значений вентиля, ноль — без порога; пусто —
+  // ни у одного слоя.
+  std::vector<int64_t> ffn_hidden_layers;
+  std::vector<float> activation_sparsity;
+
   // Скользящее окно внимания: запросу видны только последние sliding_window
   // позиций, считая себя. Ноль означает всю историю, и это значение по
   // умолчанию.
@@ -875,6 +913,31 @@ struct ModelConfig {
     return (layer + 1) % moe_period == 0;
   }
 
+  // Проверка полей Gemma 3n (отдельной функцией ради читаемости validate).
+  void validate_gemma3n() const;
+
+  bool gemma3n() const { return altup_inputs > 0; }
+
+  // Ширина FFN слоя и доля разреженности активации его вентиля.
+  int64_t layer_ffn_hidden(int64_t layer) const {
+    return ffn_hidden_layers.empty()
+               ? ffn_hidden
+               : ffn_hidden_layers[static_cast<std::size_t>(layer)];
+  }
+  float layer_activation_sparsity(int64_t layer) const {
+    return activation_sparsity.empty()
+               ? 0.0f
+               : activation_sparsity[static_cast<std::size_t>(layer)];
+  }
+
+  // Слой берёт ключи и значения у другого слоя (и сам их не считает).
+  bool layer_shares_kv(int64_t layer) const {
+    return kv_shared_layers > 0 && layer >= n_layers - kv_shared_layers;
+  }
+  // У какого слоя: последнего до границы общего KV с тем же видом внимания
+  // (окно или полное). Определён только для слоёв, берущих чужой KV.
+  int64_t kv_source_layer(int64_t layer) const;
+
   // Сколько параметров у разреженного FFN одного слоя: роутер, эксперты и —
   // если он есть — общий эксперт со своим вентилем.
   int64_t moe_parameter_count() const {
@@ -1126,8 +1189,9 @@ struct ModelConfig {
 // в хвосте, с выравниванием) добавил восемь: 480 стало 488. Таблица делителей
 // частоты (вектор) добавила тридцать два: 488 стало 520. Вид линейных слоёв,
 // ширина RG-LRU и три bool (свободные члены выходной проекции и FFN, округление
-// множителя эмбеддингов) добавили шестнадцать: 520 стало 536.
-static_assert(sizeof(ModelConfig) == 536,
+// множителя эмбеддингов) добавили шестнадцать: 520 стало 536. Поля Gemma 3n
+// (пять int64, два bool и два вектора) добавили сто четыре: 536 стало 640.
+static_assert(sizeof(ModelConfig) == 640,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

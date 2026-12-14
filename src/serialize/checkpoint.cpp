@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 29;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 30;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -45,7 +45,9 @@ const uint32_t kVersion = 29;  // 2 — развилки, 3 — QK-норма и
                                // 27 — вес потери индексатора DSA,
                                // 28 — таблица делителей частоты (rope_freqs),
                                // 29 — RG-LRU и свободные члены выходной
-                               // проекции и FFN (RecurrentGemma)
+                               // проекции и FFN (RecurrentGemma),
+                               // 30 — Gemma 3n (AltUp, LAuReL, вход по слоям,
+                               // общий KV, разреженность активации)
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -187,6 +189,21 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.attention_out_bias ? 1 : 0);
   write_pod<uint8_t>(file, config.ffn_bias ? 1 : 0);
   write_pod<uint8_t>(file, config.embedding_multiplier_bf16 ? 1 : 0);
+  write_pod<int64_t>(file, config.altup_inputs);
+  write_pod<uint8_t>(file, config.altup_correct_scale ? 1 : 0);
+  write_pod<int64_t>(file, config.laurel_rank);
+  write_pod<int64_t>(file, config.per_layer_dim);
+  write_pod<int64_t>(file, config.per_layer_vocab);
+  write_pod<int64_t>(file, config.kv_shared_layers);
+  write_pod<uint8_t>(file, config.value_norm ? 1 : 0);
+  write_pod<uint64_t>(file, config.ffn_hidden_layers.size());
+  for (std::size_t i = 0; i < config.ffn_hidden_layers.size(); ++i) {
+    write_pod<int64_t>(file, config.ffn_hidden_layers[i]);
+  }
+  write_pod<uint64_t>(file, config.activation_sparsity.size());
+  for (std::size_t i = 0; i < config.activation_sparsity.size(); ++i) {
+    write_pod<float>(file, config.activation_sparsity[i]);
+  }
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -414,6 +431,31 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.attention_out_bias = read_pod<uint8_t>(file, path) != 0;
     config.ffn_bias = read_pod<uint8_t>(file, path) != 0;
     config.embedding_multiplier_bf16 = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 30) {
+    config.altup_inputs = read_pod<int64_t>(file, path);
+    config.altup_correct_scale = read_pod<uint8_t>(file, path) != 0;
+    config.laurel_rank = read_pod<int64_t>(file, path);
+    config.per_layer_dim = read_pod<int64_t>(file, path);
+    config.per_layer_vocab = read_pod<int64_t>(file, path);
+    config.kv_shared_layers = read_pod<int64_t>(file, path);
+    config.value_norm = read_pod<uint8_t>(file, path) != 0;
+    // Длины списков приходят из файла, а память под них выделяется здесь:
+    // предел — число слоёв, которого у настоящей модели не бывает больше.
+    const uint64_t widths = read_pod<uint64_t>(file, path);
+    LLM_CHECK_MSG(widths <= (1u << 16),
+                  "файл " << path << ": " << widths
+                          << " ширин FFN по слоям — не похоже на чекпоинт");
+    for (uint64_t i = 0; i < widths; ++i) {
+      config.ffn_hidden_layers.push_back(read_pod<int64_t>(file, path));
+    }
+    const uint64_t sparsity = read_pod<uint64_t>(file, path);
+    LLM_CHECK_MSG(sparsity <= (1u << 16),
+                  "файл " << path << ": " << sparsity
+                          << " долей разреженности — не похоже на чекпоинт");
+    for (uint64_t i = 0; i < sparsity; ++i) {
+      config.activation_sparsity.push_back(read_pod<float>(file, path));
+    }
   }
   config.validate();
   return config;

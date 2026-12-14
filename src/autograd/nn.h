@@ -68,6 +68,12 @@ Var diagonal_scan(const Var& decay, const Var& input,
 // RG-LRU от NaN: у него аргумент 1 - a^2 уходит к нулю, когда множитель a
 // подходит к единице, а у обычного корня производная там бесконечна.
 Var sqrt_bounded(const Var& input);
+// max(x, 0). Производная в нуле — нуль, как у torch.relu.
+Var relu(const Var& input);
+
+// max(x, minimum). Производная — единица там, где x >= minimum, как у
+// torch.clamp(min=...): в самой границе градиент проходит.
+Var clamp_min(const Var& input, float minimum);
 Var silu(const Var& input);
 Var gelu(const Var& input);
 

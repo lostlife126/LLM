@@ -178,6 +178,7 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(!embedding_multiplier_bf16 || scale_embeddings,
                 "округление множителя эмбеддингов до bfloat16 задано, а "
                 "множителя нет (scale_embeddings выключено)");
+  validate_gemma3n();
   LLM_CHECK_MSG(!ffn_bias || moe_experts == 0,
                 "свободные члены FFN описаны для плотного FFN; у экспертов их "
                 "не проверяли");
@@ -626,6 +627,85 @@ float ModelConfig::attention_scale() const {
   return mla_score_multiplier != 1.0f ? scale * mla_score_multiplier : scale;
 }
 
+int64_t ModelConfig::kv_source_layer(int64_t layer) const {
+  LLM_CHECK_MSG(layer_shares_kv(layer),
+                "слой " << layer << " не берёт чужих ключей и значений");
+  const bool windowed = layer_window(layer) != 0;
+  for (int64_t source = n_layers - kv_shared_layers - 1; source >= 0;
+       --source) {
+    if ((layer_window(source) != 0) == windowed) {
+      return source;
+    }
+  }
+  LLM_CHECK_MSG(false, "для слоя " << layer
+                                   << " нет слоя с тем же видом внимания до "
+                                      "границы общего KV");
+  return -1;
+}
+
+void ModelConfig::validate_gemma3n() const {
+  if (altup_inputs == 0) {
+    // Без AltUp ни одно из полей Gemma 3n не имеет смысла, и ненулевое было
+    // бы полем, которое молча ничего не значит.
+    LLM_CHECK_MSG(!altup_correct_scale && laurel_rank == 0 &&
+                      per_layer_dim == 0 && per_layer_vocab == 0 &&
+                      kv_shared_layers == 0 && !value_norm &&
+                      ffn_hidden_layers.empty() && activation_sparsity.empty(),
+                  "заданы поля Gemma 3n при altup_inputs = 0");
+    return;
+  }
+  LLM_CHECK_MSG(altup_inputs >= 2,
+                "потоков AltUp " << altup_inputs << ": нужно хотя бы два");
+  LLM_CHECK_MSG(laurel_rank > 0 && per_layer_dim > 0 && per_layer_vocab > 0,
+                "Gemma 3n: ранг LAuReL, размерность входа по слоям и словарь "
+                "таблицы по слоям обязаны быть положительны, получено "
+                    << laurel_rank << ", " << per_layer_dim << ", "
+                    << per_layer_vocab);
+  LLM_CHECK_MSG(sandwich_norm && qk_norm && value_norm && !zero_centered_norm &&
+                    scale_embeddings && position == PositionKind::kRope &&
+                    ffn == FfnKind::kGeGlu && norm == NormKind::kRmsNorm &&
+                    !post_norm,
+                "Gemma 3n: сэндвич-нормировка, нормировки запроса, ключа и "
+                "значения, обычный (не нулевого центра) вес, множитель входа, "
+                "поворот и GeGLU — набор развилок класса");
+  LLM_CHECK_MSG(!mla() && !dca() && !mrope() && !dsa() && mtp_depth == 0 &&
+                    moe_experts == 0 && full_attention_period == 0 &&
+                    !attention_output_gate && !attention_sinks && !ffn_bias &&
+                    !attention_out_bias && !attention_qkv_bias &&
+                    attn_logit_softcap == 0.0f &&
+                    rope_scaling == ops::RopeScaling::kNone,
+                "Gemma 3n не сочетается с MLA, DCA, M-RoPE, DSA, MTP, "
+                "экспертами, линейными слоями, вентилем и стоками внимания, "
+                "свободными членами и пределом оценок: у неё их нет");
+  LLM_CHECK_MSG(kv_shared_layers >= 0 && kv_shared_layers < n_layers,
+                "слоёв с общим KV " << kv_shared_layers << " при " << n_layers
+                                    << " слоях");
+  LLM_CHECK_MSG(ffn_hidden_layers.empty() ||
+                    static_cast<int64_t>(ffn_hidden_layers.size()) == n_layers,
+                "ширин FFN по слоям " << ffn_hidden_layers.size() << " при "
+                                      << n_layers << " слоях");
+  for (std::size_t i = 0; i < ffn_hidden_layers.size(); ++i) {
+    LLM_CHECK_MSG(ffn_hidden_layers[i] > 0,
+                  "ширина FFN слоя " << i << " равна " << ffn_hidden_layers[i]);
+  }
+  LLM_CHECK_MSG(
+      activation_sparsity.empty() ||
+          static_cast<int64_t>(activation_sparsity.size()) == n_layers,
+      "долей разреженности по слоям " << activation_sparsity.size() << " при "
+                                      << n_layers << " слоях");
+  for (std::size_t i = 0; i < activation_sparsity.size(); ++i) {
+    LLM_CHECK_MSG(
+        activation_sparsity[i] >= 0.0f && activation_sparsity[i] < 1.0f,
+        "доля разреженности слоя " << i << " равна " << activation_sparsity[i]
+                                   << ", а нужна из [0, 1)");
+  }
+  for (int64_t layer = 0; layer < n_layers; ++layer) {
+    if (layer_shares_kv(layer)) {
+      kv_source_layer(layer);  // проверка наличия источника
+    }
+  }
+}
+
 namespace {
 
 // float -> bfloat16 -> float, округление к ближайшему чётному. bfloat16 — это
@@ -736,21 +816,45 @@ int64_t ModelConfig::parameter_count() const {
 
   // Свободные члены FFN: у каждой из матриц «вверх» — на ffn_hidden, у «вниз» —
   // на d_model.
-  const int64_t ffn_weights =
-      ffn_matrix_count() * d_model * ffn_hidden +
-      (ffn_bias ? (ffn_matrix_count() - 1) * ffn_hidden + d_model : 0);
+  const auto dense_ffn_weights = [&](int64_t width) {
+    return ffn_matrix_count() * d_model * width +
+           (ffn_bias ? (ffn_matrix_count() - 1) * width + d_model : 0);
+  };
+  const int64_t ffn_weights = dense_ffn_weights(ffn_hidden);
   const int64_t sparse_ffn_weights = moe_parameter_count();
   const int64_t block_norms = norms_per_layer() * norm_parameter_count();
 
   // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
   for (int64_t layer = 0; layer < n_layers; ++layer) {
     total += block_norms;
-    total += layer_is_sparse(layer) ? sparse_ffn_weights : ffn_weights;
+    total += layer_is_sparse(layer)
+                 ? sparse_ffn_weights
+                 : dense_ffn_weights(layer_ffn_hidden(layer));
     if (layer_kind(layer) == LayerKind::kAttention) {
       total += attention + qk_norm_parameter_count() + sink_parameter_count();
+      if (layer_shares_kv(layer)) {
+        // Слой берёт чужие ключи и значения: ни их проекций, ни нормировки
+        // ключа у него нет (у нормировки значения весов нет вовсе).
+        total -= 2 * d_model * kv_dim() + head_dim();
+      }
     } else {
       total += linear;
     }
+    if (gemma3n()) {
+      const int64_t a = altup_inputs;
+      total += d_model  // масштаб исправленного выхода
+               + a * a      // коэффициенты поправки
+               + a * a * a  // коэффициенты предсказания
+               + d_model * a + d_model  // роутер и его нормировка
+               + 2 * d_model * laurel_rank + d_model  // LAuReL и его норма
+               + 2 * d_model * per_layer_dim + d_model;  // вход по слою
+    }
+  }
+  if (gemma3n()) {
+    total += per_layer_vocab * n_layers * per_layer_dim  // таблица по слоям
+             + d_model * n_layers * per_layer_dim  // проекция эмбеддинга
+             + per_layer_dim  // норма проекции
+             + 2 * (altup_inputs - 1) * d_model * d_model;  // вход и выход
   }
   total += norm_parameter_count();  // финальная нормировка
 
@@ -831,6 +935,13 @@ std::string ModelConfig::to_string() const {
   }
   if (embedding_multiplier_bf16) {
     oss << " embed_bf16";
+  }
+  if (gemma3n()) {
+    oss << " altup=" << altup_inputs << " laurel=" << laurel_rank
+        << " per_layer=" << per_layer_dim << "x" << per_layer_vocab;
+    if (kv_shared_layers != 0) {
+      oss << " kv_shared=" << kv_shared_layers;
+    }
   }
   if (sliding_window != 0) {
     oss << " window=" << sliding_window;
@@ -1055,6 +1166,15 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.ffn_bias == rhs.ffn_bias &&
          lhs.embedding_multiplier_bf16 == rhs.embedding_multiplier_bf16 &&
          lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
+         lhs.altup_inputs == rhs.altup_inputs &&
+         lhs.altup_correct_scale == rhs.altup_correct_scale &&
+         lhs.laurel_rank == rhs.laurel_rank &&
+         lhs.per_layer_dim == rhs.per_layer_dim &&
+         lhs.per_layer_vocab == rhs.per_layer_vocab &&
+         lhs.kv_shared_layers == rhs.kv_shared_layers &&
+         lhs.value_norm == rhs.value_norm &&
+         lhs.ffn_hidden_layers == rhs.ffn_hidden_layers &&
+         lhs.activation_sparsity == rhs.activation_sparsity &&
          lhs.sliding_window == rhs.sliding_window &&
          lhs.full_attention_layers == rhs.full_attention_layers &&
          lhs.sliding_window_period == rhs.sliding_window_period &&

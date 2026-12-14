@@ -404,11 +404,29 @@ autograd::Var repeat_kv(const autograd::Var& input, int64_t batch,
                         int64_t kv_heads, int64_t repeats, int64_t seq,
                         int64_t head_dim);
 
+// Ключи и значения слоя внимания (batch, kv_heads, длина, head_dim) — то, что
+// слои Gemma 3n с общим KV берут у слоя-источника. Ключи повёрнуты, значения
+// нормированы, а длина — полная, вместе с кэшем.
+struct SharedKv {
+  autograd::Var keys;
+  autograd::Var values;
+  bool defined = false;
+};
+
+// Источники общего KV по виду внимания: со скользящим окном и без.
+struct SharedKvSlots {
+  SharedKv windowed;
+  SharedKv full;
+};
+
 class Attention {
  public:
   Attention() {}
+  // shares_kv — слой не считает ключи и значения, а берёт чужие (Gemma 3n):
+  // проекций и нормировки ключа у него нет.
   Attention(const ModelConfig& config, Rng* rng,
-            WeightStorage storage = WeightStorage::kFloat);
+            WeightStorage storage = WeightStorage::kFloat,
+            bool shares_kv = false);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
@@ -424,10 +442,15 @@ class Attention {
   // mrope — позиции трёх осей M-RoPE для позиций этого вызова (см. nn/mrope.h);
   // без них слой считает обычный поворот, то есть текст. Нужен только при
   // config.mrope().
+  //
+  // reuse — чужие ключи и значения: тогда свои не считаются и в кэш не
+  // пишутся. store — куда отдать свои (после кэша) для таких слоёв.
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
                         ForwardStats* stats = nullptr,
-                        const MropePositions* mrope = nullptr) const;
+                        const MropePositions* mrope = nullptr,
+                        const SharedKv* reuse = nullptr,
+                        SharedKv* store = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -446,6 +469,10 @@ class Attention {
   // Масштабы нормировки запросов и ключей; существуют только при qk_norm.
   autograd::Var query_norm_;
   autograd::Var key_norm_;
+  // Нормировка значений без обучаемого веса (Gemma 3n): единичный вес,
+  // постоянный узел. Параметров у неё нет.
+  autograd::Var value_norm_;
+  bool shares_kv_ = false;
   // Стоки внимания, по скаляру на голову; существуют только при
   // attention_sinks. Пустой Var означает, что их нет — ядро softmax понимает
   // это само.
@@ -478,8 +505,12 @@ class Mlp {
   // шириной со свой собственный, и обе ширины — поля конфигурации, не
   // совпадающие с ffn_hidden. То же сигнальное значение, что у полей
   // конфигурации с нулём.
+  //
+  // sparsity — доля разреженности активации вентиля (Gemma 3n): значения ниже
+  // гауссова порога среднее + std * icdf(sparsity) обнуляются до GELU. Ноль —
+  // порога нет.
   Mlp(const ModelConfig& config, Rng* rng, int64_t hidden = 0,
-      WeightStorage storage = WeightStorage::kFloat);
+      WeightStorage storage = WeightStorage::kFloat, float sparsity = 0.0f);
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr) const;
@@ -498,6 +529,8 @@ class Mlp {
   bool gated() const { return kind_ != FfnKind::kGeluMlp; }
 
   FfnKind kind_ = FfnKind::kSwiGlu;
+  float sparsity_ = 0.0f;
+  float cutoff_multiplier_ = 0.0f;  // icdf(sparsity) нормального закона
   Linear gate_;  // существует только у вентильных видов
   Linear up_;
   Linear down_;
@@ -772,14 +805,76 @@ class MoeMlp {
   Linear shared_gate_;
 };
 
+// Добавки слоя Gemma 3n к обычному блоку: AltUp, LAuReL и вход по слою.
+//
+// Источник — modeling_gemma3n.py (Gemma3nTextAltUp, Gemma3nTextLaurelBlock и
+// хвост Gemma3nTextDecoderLayer.forward; прочитаны).
+//
+// AltUp. Остаточный поток — altup_inputs векторов. predict даёт предсказание
+// каждого потока: p[i] = h[i] + сумма по j из C[i][j] * h[j], где матрица C
+// (altup_inputs x altup_inputs) считается из активного потока роутером
+// (нормировка, множитель 1/d, проекция, tanh) и проекцией prediction_coefs.
+// correct после слоя поправляет предсказания разностью между выходом слоя и
+// предсказанием активного потока: c[i] = p[i] + (1 + k[i]) * (выход - p[0]),
+// где k — проекция correction_coefs от тех же модальностей.
+class Gemma3nLayer {
+ public:
+  Gemma3nLayer() {}
+  Gemma3nLayer(const ModelConfig& config, Rng* rng);
+
+  std::vector<autograd::Var> predict(
+      const std::vector<autograd::Var>& streams) const;
+  std::vector<autograd::Var> correct(
+      const std::vector<autograd::Var>& predictions,
+      const autograd::Var& activated) const;
+  // Исправленный активный поток, умноженный на обучаемый масштаб.
+  autograd::Var scale_output(const autograd::Var& corrected) const;
+  // LAuReL: x + норма(правая(левая(x))).
+  autograd::Var laurel(const autograd::Var& normed) const;
+  // Вход по слою: gate -> GELU -> умножение на вход слоя -> проекция -> норма.
+  autograd::Var per_layer(const autograd::Var& first,
+                          const autograd::Var& per_layer_input) const;
+
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+  void freeze();
+
+ private:
+  autograd::Var modalities(const autograd::Var& x) const;
+
+  ModelConfig config_;
+  autograd::Var correct_output_scale_;
+  Linear correction_;
+  Linear prediction_;
+  Linear router_;
+  Norm router_norm_;
+  Linear laurel_left_;
+  Linear laurel_right_;
+  Norm laurel_norm_;
+  Linear input_gate_;
+  Linear projection_;
+  Norm post_norm_;
+};
+
 class Block {
  public:
   Block() {}
   // kind — чем слой смешивает позиции, sparse — разреженный ли у него FFN.
   // Оба передаются отдельно от конфигурации, потому что это свойства СЛОЯ, а
   // не модели: в разнородном стеке слои разные, а конфигурация одна.
+  //
+  // layer — номер слоя: от него зависят ширина FFN, разреженность активации и
+  // общий KV у Gemma 3n.
   Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
-        WeightStorage storage = WeightStorage::kFloat);
+        WeightStorage storage = WeightStorage::kFloat, int64_t layer = 0);
+
+  // Слой Gemma 3n: потоки AltUp на входе и на выходе, а не один вектор.
+  // per_layer_input — вход этого слоя размерности per_layer_dim; shared —
+  // источники общего KV, общие на все слои одного прохода.
+  void forward_streams(std::vector<autograd::Var>* streams,
+                       const autograd::Var& per_layer_input,
+                       int64_t position_offset, KvCache* cache, int64_t layer,
+                       ForwardStats* stats, SharedKvSlots* shared) const;
 
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
@@ -831,6 +926,7 @@ class Block {
   LatentAttention latent_attention_;
   LinearAttention linear_attention_;
   RgLru rg_lru_;
+  Gemma3nLayer gemma3n_;
   // Как и у смешивания позиций: заведены оба, веса получает только тот, чей
   // вид выбран для этого слоя.
   Mlp mlp_;
@@ -1077,6 +1173,21 @@ class Model {
   bool dsa_warmup_ = false;
   Norm final_norm_;
   Linear lm_head_;  // не используется при связанных эмбеддингах
+
+  // Gemma 3n: таблица входов по слоям (словарь, n_layers * per_layer_dim),
+  // проекция обычного эмбеддинга в тот же вид, вес её нормировки и проекции
+  // потоков AltUp на входе и на выходе (по altup_inputs - 1 штуке).
+  autograd::Var per_layer_table_;
+  Linear per_layer_projection_;
+  autograd::Var per_layer_norm_;
+  std::vector<Linear> altup_in_;
+  std::vector<Linear> altup_out_;
+
+  // Прямой проход слоёв Gemma 3n: потоки AltUp вместо одного вектора.
+  autograd::Var hidden_states_gemma3n(const std::vector<int32_t>& ids,
+                                      int64_t batch, int64_t seq,
+                                      int64_t position_offset, KvCache* cache,
+                                      ForwardStats* stats) const;
 
   // Таблица эмбеддингов, уложенная транспонированной и в половинной
   // разрядности: d_model строк, vocab столбцов. Пуста, пока pack_half не

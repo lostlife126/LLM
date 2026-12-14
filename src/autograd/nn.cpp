@@ -231,6 +231,43 @@ Var sqrt_bounded(const Var& input) {
                       });
 }
 
+namespace {
+
+// Общая часть relu и clamp_min: значение max(x, minimum), а обратный проход
+// пропускает градиент там, где аргумент выше границы (строго — для relu,
+// нестрого — для clamp_min).
+Var bounded_below(const Var& input, float minimum, bool inclusive,
+                  const char* name) {
+  const Tensor x = input.value().contiguous();
+  Tensor out = Tensor::uninitialized(x.shape());
+  for (int64_t i = 0; i < x.numel(); ++i) {
+    out.data()[i] = x.data()[i] > minimum ? x.data()[i] : minimum;
+  }
+  if (!tracking(input)) {
+    return Var::constant(std::move(out));
+  }
+  const NodePtr node = input.node();
+  return Var::from_op(std::move(out), name, {node},
+                      [node, x, minimum, inclusive](const Tensor& grad) {
+                        const Tensor g = grad.contiguous();
+                        Tensor result = Tensor::uninitialized(x.shape());
+                        for (int64_t i = 0; i < x.numel(); ++i) {
+                          const bool open = inclusive ? x.data()[i] >= minimum
+                                                      : x.data()[i] > minimum;
+                          result.data()[i] = open ? g.data()[i] : 0.0f;
+                        }
+                        node->accumulate(std::move(result));
+                      });
+}
+
+}  // namespace
+
+Var relu(const Var& input) { return bounded_below(input, 0.0f, false, "relu"); }
+
+Var clamp_min(const Var& input, float minimum) {
+  return bounded_below(input, minimum, true, "clamp_min");
+}
+
 Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
                      const Var& decay, const Var& beta,
                      const Tensor& initial_state, Tensor* final_state) {
