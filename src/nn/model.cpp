@@ -524,7 +524,52 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   //
   // При других способах кодирования позиции внимание остаётся полностью
   // симметричным по позициям, и порядок задаётся только каузальной маской.
-  if (config_.position == PositionKind::kRope) {
+  // Двойное чанковое внимание: ключи вращаются по номеру внутри чанка, а
+  // запрос — тремя способами (в свой чанк, в предыдущий, в более старые), и
+  // оценки трёх видов склеиваются ниже. Какие виды нужны, зависит от того,
+  // доходят ли запросы до второго и третьего чанка: до тех пор внимание
+  // обычное, и лишних вычислений нет.
+  const bool dual_chunks =
+      config_.dca() && config_.position == PositionKind::kRope;
+  const int64_t chunk_len = dual_chunks ? config_.dca_chunk_length() : 1;
+  const int64_t last_query = position_offset + seq - 1;
+  const bool need_successive = dual_chunks && last_query / chunk_len >= 1;
+  const bool need_inter = dual_chunks && last_query / chunk_len >= 2;
+  Var queries_successive;
+  Var queries_inter;
+  if (dual_chunks) {
+    const int64_t chunk = config_.dca_chunk_size;
+    std::vector<int64_t> key_positions(static_cast<std::size_t>(seq));
+    std::vector<int64_t> own(key_positions.size());
+    std::vector<int64_t> successive(key_positions.size());
+    std::vector<int64_t> inter(key_positions.size());
+    for (int64_t t = 0; t < seq; ++t) {
+      const int64_t inside = (position_offset + t) % chunk_len;
+      const std::size_t at = static_cast<std::size_t>(t);
+      key_positions[at] = inside;
+      own[at] = inside;
+      successive[at] = std::min(inside + chunk_len, chunk);
+      inter[at] = std::min(2 * chunk_len - 1, chunk);
+    }
+    const Span<const double> frequencies = make_span(rope_frequencies_);
+    const float theta = config_.rope_theta;
+    keys =
+        autograd::rope_at(keys, key_positions, theta, config_.rope_rotary_dim,
+                          frequencies, rope_magnitude_);
+    const Var plain = queries;
+    queries = autograd::rope_at(plain, own, theta, config_.rope_rotary_dim,
+                                frequencies, rope_magnitude_);
+    if (need_successive) {
+      queries_successive =
+          autograd::rope_at(plain, successive, theta, config_.rope_rotary_dim,
+                            frequencies, rope_magnitude_);
+    }
+    if (need_inter) {
+      queries_inter =
+          autograd::rope_at(plain, inter, theta, config_.rope_rotary_dim,
+                            frequencies, rope_magnitude_);
+    }
+  } else if (config_.position == PositionKind::kRope) {
     // Слой с окном при заданном локальном основании вращается со своим
     // основанием и БЕЗ растяжения: растяжение у Gemma 3 относится к глобальным
     // слоям (разбор — у rope_local_theta). Пустая таблица частот означает, что
@@ -565,6 +610,14 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // сворачиваются в одну ось: голова — такой же независимый пример, как
   // элемент батча.
   queries = autograd::reshape(queries, Shape({batch * heads, seq, head_dim}));
+  if (need_successive) {
+    queries_successive = autograd::reshape(
+        queries_successive, Shape({batch * heads, seq, head_dim}));
+  }
+  if (need_inter) {
+    queries_inter =
+        autograd::reshape(queries_inter, Shape({batch * heads, seq, head_dim}));
+  }
   keys = autograd::reshape(keys, Shape({batch * heads, key_length, head_dim}));
   values =
       autograd::reshape(values, Shape({batch * heads, key_length, head_dim}));
@@ -577,6 +630,46 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   const float scale = config_.attention_scale();
 
   Var scores = autograd::matmul(queries, autograd::transpose(keys, -2, -1));
+  if (need_successive) {
+    // Оценки трёх видов берутся каждая на своих ключах: свой чанк, предыдущий
+    // и все прежние. Маски — нули и единицы; будущие ключи закрывает
+    // каузальная маска softmax, и что в них стоит, не важно.
+    Tensor own_mask = Tensor::zeros(Shape({batch * heads, seq, key_length}));
+    Tensor successive_mask =
+        Tensor::zeros(Shape({batch * heads, seq, key_length}));
+    Tensor inter_mask = Tensor::zeros(Shape({batch * heads, seq, key_length}));
+    for (int64_t matrix = 0; matrix < batch * heads; ++matrix) {
+      for (int64_t t = 0; t < seq; ++t) {
+        const int64_t query_chunk = (position_offset + t) / chunk_len;
+        float* own_row = own_mask.data() + (matrix * seq + t) * key_length;
+        float* successive_row =
+            successive_mask.data() + (matrix * seq + t) * key_length;
+        float* inter_row = inter_mask.data() + (matrix * seq + t) * key_length;
+        for (int64_t j = 0; j < key_length; ++j) {
+          const int64_t key_chunk = j / chunk_len;
+          if (key_chunk == query_chunk) {
+            own_row[j] = 1.0f;
+          } else if (key_chunk == query_chunk - 1) {
+            successive_row[j] = 1.0f;
+          } else if (key_chunk < query_chunk - 1) {
+            inter_row[j] = 1.0f;
+          }
+        }
+      }
+    }
+    const Var transposed_keys = autograd::transpose(keys, -2, -1);
+    scores = autograd::mul(scores, Var::constant(std::move(own_mask)));
+    scores = autograd::add(
+        scores,
+        autograd::mul(autograd::matmul(queries_successive, transposed_keys),
+                      Var::constant(std::move(successive_mask))));
+    if (need_inter) {
+      scores = autograd::add(
+          scores,
+          autograd::mul(autograd::matmul(queries_inter, transposed_keys),
+                        Var::constant(std::move(inter_mask))));
+    }
+  }
 
   // Мягкий предел логитов внимания, если он задан. Масштаб при этом УХОДИТ в
   // ограничение, а softmax получает единицу: у Gemma 2 порядок именно такой —

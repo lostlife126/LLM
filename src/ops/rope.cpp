@@ -12,7 +12,8 @@ namespace {
 
 Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
                       int64_t rotary_dim, bool inverse,
-                      Span<const double> frequencies, float magnitude) {
+                      Span<const double> frequencies, float magnitude,
+                      const std::vector<int64_t>* positions = nullptr) {
   LLM_CHECK_MSG(input.rank() >= 2, "RoPE нужны оси позиции и координаты");
   const int64_t head_dim = input.dim(-1);
   const int64_t sequence = input.dim(-2);
@@ -49,6 +50,10 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
   }
   const int64_t pairs = rotated / 2;
   const int64_t blocks = input.numel() / (sequence * head_dim);
+  LLM_CHECK_MSG(positions == nullptr ||
+                    static_cast<int64_t>(positions->size()) == sequence,
+                "позиций " << (positions != nullptr ? positions->size() : 0)
+                           << " при " << sequence << " строках");
   LLM_CHECK_MSG(frequencies.empty() ||
                     frequencies.size() == static_cast<std::size_t>(pairs),
                 "в таблице частот " << frequencies.size()
@@ -84,8 +89,11 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
       frequency = frequencies[static_cast<std::size_t>(pair)];
     }
     for (int64_t step = 0; step < sequence; ++step) {
-      const double angle =
-          static_cast<double>(step + position_offset) * frequency;
+      // Свои позиции строк (двойное чанковое внимание) или подряд от сдвига.
+      const int64_t position =
+          positions != nullptr ? (*positions)[static_cast<std::size_t>(step)]
+                               : step + position_offset;
+      const double angle = static_cast<double>(position) * frequency;
       const std::size_t index = static_cast<std::size_t>(step * pairs + pair);
       // Множитель сворачивается в косинус с синусом — так же, как у них
       // (modeling_rope_utils.py: cos = emb.cos() * attention_scaling). При
@@ -296,6 +304,21 @@ Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
                      Span<const double> frequencies, float magnitude) {
   return apply_rotation(grad_output, position_offset, theta, rotary_dim, true,
                         frequencies, magnitude);
+}
+
+Tensor rope_at(const Tensor& input, const std::vector<int64_t>& positions,
+               float theta, int64_t rotary_dim, Span<const double> frequencies,
+               float magnitude) {
+  return apply_rotation(input, 0, theta, rotary_dim, false, frequencies,
+                        magnitude, &positions);
+}
+
+Tensor rope_backward_at(const Tensor& grad_output,
+                        const std::vector<int64_t>& positions, float theta,
+                        int64_t rotary_dim, Span<const double> frequencies,
+                        float magnitude) {
+  return apply_rotation(grad_output, 0, theta, rotary_dim, true, frequencies,
+                        magnitude, &positions);
 }
 
 }  // namespace ops

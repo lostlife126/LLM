@@ -741,6 +741,62 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // Qwen3.5 мы не видели. Без поля считается один модуль, и есть ли он в файле
   // на самом деле, выясняет чтение весов по тензорам. Включаются модули не
   // здесь, а по просьбе — request_mtp.
+  // Двойное чанковое внимание (Qwen2.5-1M и 1M-выпуски Qwen3): поле
+  // dual_chunk_attention_config, которое transformers не читает вовсе
+  // (modeling_qwen2.py DCA не содержит); семантика — по vLLM v0.10.0
+  // (dual_chunk_flash_attn.py, DualChunkRotaryEmbedding: chunk_size и
+  // local_size с умолчаниями 8192 и 1024). Поле принимается только у семейств,
+  // где оно бывает: у остальных оно остаётся непрочитанным и отвергается как
+  // незнакомое, чтобы файл не прошёл молча с другим вниманием.
+  if (family == Family::kQwen2 || family == Family::kQwen3) {
+    const JsonValue dual = take("dual_chunk_attention_config");
+    if (given(dual)) {
+      LLM_CHECK_MSG(dual.is_object(),
+                    origin << ": dual_chunk_attention_config не объект");
+      for (std::size_t i = 0; i < dual.size(); ++i) {
+        const std::string name = dual.key_at(i);
+        LLM_CHECK_MSG(name == "chunk_size" || name == "local_size" ||
+                          name == "original_max_position_embeddings" ||
+                          name == "sparse_attention_config" ||
+                          name == "sparse_attention_enabled" ||
+                          name == "sparse_attention_threshold" ||
+                          name == "sparse_attention_last_q",
+                      origin << ": в dual_chunk_attention_config поле \""
+                             << name << "\", которого мы не разбираем");
+      }
+      const JsonValue chunk = dual.find("chunk_size");
+      const JsonValue local = dual.find("local_size");
+      model.dca_chunk_size = given(chunk) ? chunk.integer() : 8192;
+      model.dca_local_size = given(local) ? local.integer() : 1024;
+      LLM_CHECK_MSG(model.dca_chunk_size > 0,
+                    origin << ": chunk_size=" << model.dca_chunk_size
+                           << " в dual_chunk_attention_config");
+      // Множитель по логарифму длины (original_max_position_embeddings > 0)
+      // у vLLM применяется и к ключам при записи в кэш, и к масштабу оценок, и
+      // к запросам при генерации по-разному; воспроизвести его, не имея их
+      // отчёта, нельзя, и файл с ним отвергается.
+      const JsonValue original = dual.find("original_max_position_embeddings");
+      LLM_CHECK_MSG(
+          !given(original) || original.integer() == 0,
+          origin << ": original_max_position_embeddings=" << original.integer()
+                 << " в dual_chunk_attention_config: логарифмический "
+                    "масштаб длины у vLLM действует и на ключи в "
+                    "кэше, и на оценки, и на запросы по-разному, и "
+                    "мы его не воспроизводим");
+      // Разреженное внимание поверх DCA включается у vLLM самим наличием
+      // sparse_attention_config, если не сказано обратное; оно приближает
+      // плотное, и результат у него другой.
+      const JsonValue sparse_config = dual.find("sparse_attention_config");
+      const JsonValue sparse_flag = dual.find("sparse_attention_enabled");
+      const bool sparse =
+          given(sparse_flag) ? truthy(sparse_flag) : given(sparse_config);
+      LLM_CHECK_MSG(!sparse, origin
+                                 << ": в dual_chunk_attention_config включено "
+                                    "разреженное внимание (MInference); мы "
+                                    "воспроизводим только плотное");
+    }
+  }
+
   if (family == Family::kQwen35) {
     const JsonValue mtp_layers = take("mtp_num_hidden_layers");
     result.mtp_modules_in_file = given(mtp_layers) ? mtp_layers.integer() : 1;

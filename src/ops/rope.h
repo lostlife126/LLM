@@ -144,6 +144,21 @@ Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
                      Span<const double> frequencies = Span<const double>(),
                      float magnitude = 1.0f);
 
+// То же, но у каждой строки (оси position) своя позиция, заданная списком, а
+// не подряд от сдвига. Нужно двойному чанковому вниманию: запрос и ключ
+// вращаются по номеру позиции ВНУТРИ чанка, и три варианта запроса — по трём
+// разным правилам (см. ModelConfig::dca_chunk_size). Длина списка обязана
+// равняться числу строк. Позиции могут повторяться и идти не по порядку.
+Tensor rope_at(const Tensor& input, const std::vector<int64_t>& positions,
+               float theta, int64_t rotary_dim = 0,
+               Span<const double> frequencies = Span<const double>(),
+               float magnitude = 1.0f);
+Tensor rope_backward_at(const Tensor& grad_output,
+                        const std::vector<int64_t>& positions, float theta,
+                        int64_t rotary_dim = 0,
+                        Span<const double> frequencies = Span<const double>(),
+                        float magnitude = 1.0f);
+
 }  // namespace ops
 }  // namespace llm
 

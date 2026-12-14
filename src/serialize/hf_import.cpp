@@ -564,6 +564,11 @@ Layout check_layout_core(const nn::ModelConfig& shape, const char* what) {
 // молча выбросить их значило бы отдать модель без того, что она обучала.
 Layout check_layout(const nn::ModelConfig& shape, const char* what) {
   const Layout layout = check_layout_core(shape, what);
+  LLM_CHECK_MSG(shape.dca_chunk_size == 0 || layout == Layout::kQwen2 ||
+                    layout == Layout::kQwen3,
+                what << ": двойное чанковое внимание записывается только в "
+                        "описании qwen2 и qwen3 (dual_chunk_attention_config); "
+                        "у прочих семейств для него нет поля");
   LLM_CHECK_MSG(shape.mtp_depth == 0 || layout == Layout::kQwen35,
                 what << ": модули MTP в чужой раскладке выражаются только у "
                         "Qwen3.5 (и у DeepSeek, отдельно): у прочих "
@@ -722,6 +727,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.moe_period == config.model.moe_period &&
           shape.moe_normalize_weights == config.model.moe_normalize_weights &&
           shape.mtp_depth == config.model.mtp_depth &&
+          shape.dca_chunk_size == config.model.dca_chunk_size &&
+          shape.dca_local_size == config.model.dca_local_size &&
           shape.moe_first_dense == config.model.moe_first_dense &&
           shape.moe_sigmoid_router == config.model.moe_sigmoid_router &&
           shape.moe_groups == config.model.moe_groups &&
@@ -1560,6 +1567,11 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   std::ostringstream out;
   out << "{\n";
   out << "  \"architectures\": [\"" << architecture << "\"],\n";
+  if (config.dca()) {
+    out << "  \"dual_chunk_attention_config\": {\"chunk_size\": "
+        << config.dca_chunk_size
+        << ", \"local_size\": " << config.dca_local_size << "},\n";
+  }
   if (layout != Layout::kQwen2) {
     // Поля attention_bias класс Qwen2Config не объявляет вовсе
     // (configuration_qwen2.py:60-80): свободные члены там зашиты в код, а не

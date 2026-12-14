@@ -192,6 +192,33 @@ void ModelConfig::validate() const {
                   "окно свёртки " << linear_conv_kernel << " пусто");
   }
 
+  // Двойное чанковое внимание. Проверяется в обе стороны; сочетания, которых у
+  // Qwen2.5-1M не бывает и которые мы не проверяли, отвергаются.
+  LLM_CHECK_MSG(
+      dca_chunk_size >= 0 && dca_local_size >= 0,
+      "размеры DCA отрицательны: " << dca_chunk_size << ", " << dca_local_size);
+  if (dca()) {
+    LLM_CHECK_MSG(dca_chunk_size > dca_local_size,
+                  "чанк DCA " << dca_chunk_size << " не больше локального окна "
+                              << dca_local_size
+                              << ": длина чанка L = чанк - окно должна быть "
+                                 "положительной");
+    LLM_CHECK_MSG(position == PositionKind::kRope,
+                  "DCA переписывает номера позиций поворота, а способ "
+                  "кодирования позиции другой");
+    LLM_CHECK_MSG(!mla() && full_attention_period == 0 && sliding_window == 0 &&
+                      !attention_sinks && attn_logit_softcap == 0.0f &&
+                      rope_local_theta == 0.0f && mtp_depth == 0,
+                  "DCA проверено только на обычном полном внимании: без MLA, "
+                  "линейных слоёв, скользящего окна, стоков, мягкого предела "
+                  "оценок, своего основания поворота и модулей MTP");
+  } else {
+    LLM_CHECK_MSG(dca_local_size == 0, "задано локальное окно DCA "
+                                           << dca_local_size
+                                           << ", но размер чанка нулевой "
+                                              "— оно ни на что не влияет");
+  }
+
   // Скользящее окно. Два написания одного и того же — окно без скользящих
   // слоёв и слои без окна — расходятся молча, поэтому отвергаются оба.
   LLM_CHECK_MSG(sliding_window >= 0,
@@ -646,6 +673,9 @@ std::string ModelConfig::to_string() const {
   if (attention_sinks) {
     oss << " sinks";
   }
+  if (dca()) {
+    oss << " dca=" << dca_chunk_size << "/" << dca_local_size;
+  }
   if (full_attention_period != 0) {
     oss << " full_every=" << full_attention_period;
     oss << " lin=" << linear_k_heads() << "/" << linear_v_heads() << "x"
@@ -901,6 +931,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.mla_rope_dim == rhs.mla_rope_dim &&
          lhs.mla_value_dim == rhs.mla_value_dim &&
          lhs.mla_score_multiplier == rhs.mla_score_multiplier &&
+         lhs.dca_chunk_size == rhs.dca_chunk_size &&
+         lhs.dca_local_size == rhs.dca_local_size &&
          lhs.dsa_topk == rhs.dsa_topk && lhs.dsa_heads == rhs.dsa_heads &&
          lhs.dsa_head_dim == rhs.dsa_head_dim &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&

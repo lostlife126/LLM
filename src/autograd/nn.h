@@ -85,6 +85,12 @@ Var rope(const Var& input, int64_t position_offset, float theta,
          Span<const double> frequencies = Span<const double>(),
          float magnitude = 1.0f);
 
+// Поворот с заданными позициями строк: см. ops::rope_at.
+Var rope_at(const Var& input, const std::vector<int64_t>& positions,
+            float theta, int64_t rotary_dim = 0,
+            Span<const double> frequencies = Span<const double>(),
+            float magnitude = 1.0f);
+
 // Функция потерь: скаляр, от которого идёт обратный проход всего обучения.
 Var cross_entropy(const Var& logits, const std::vector<int32_t>& targets);
 
