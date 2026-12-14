@@ -110,7 +110,14 @@ class SafeTensors {
     std::string name;
     std::vector<int64_t> shape;
     std::function<Tensor()> make;
+    // Необязательно: сразу count строк, начиная с first (для матриц, которые
+    // умеют отдавать строки без целого тензора, — таблица эмбеддингов GGUF).
+    std::function<Tensor(int64_t, int64_t)> make_rows;
   };
+
+  // Набор из одних вычисляемых тензоров: файла за ним нет.
+  static SafeTensors from_synthetic(const std::string& label,
+                                    const std::vector<Synthetic>& added);
 
   // Копия набора, где перечисленные тензоры скрыты, а перечисленные вычисляемые
   // добавлены. Скрытый тензор по-прежнему доступен самим вычисляемым (они
@@ -184,6 +191,7 @@ class SafeTensors {
   std::vector<std::pair<std::string, std::string>> metadata_;
   // Вычисляемые тензоры по именам; их записи в entries_ помечены synthetic.
   std::map<std::string, std::function<Tensor()>> makers_;
+  std::map<std::string, std::function<Tensor(int64_t, int64_t)>> row_makers_;
 };
 
 // Преобразования половинной точности. Вынесены наружу ради тестов: ошибка

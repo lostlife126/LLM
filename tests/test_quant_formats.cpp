@@ -616,9 +616,13 @@ LLM_TEST(QuantFormats, ViewHidesPackedTensorsAndServesRowsAndRefusesMisuse) {
   }
   // Переименование и замена: скрывать нечего, имя занято.
   LLM_EXPECT_THROWS(file.with_replaced({"нет"}, {}));
-  LLM_EXPECT_THROWS(file.with_replaced(
-      {},
-      {{"m.bias", {1}, []() { return llm::Tensor::zeros(llm::Shape({1})); }}}));
+  {
+    llm::serialize::SafeTensors::Synthetic clash;
+    clash.name = "m.bias";
+    clash.shape = {1};
+    clash.make = []() { return llm::Tensor::zeros(llm::Shape({1})); };
+    LLM_EXPECT_THROWS(file.with_replaced({}, {clash}));
+  }
   std::remove(path.c_str());
 }
 

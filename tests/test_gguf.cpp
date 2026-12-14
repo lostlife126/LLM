@@ -1,0 +1,1050 @@
+// GGUF: контейнер, блочные форматы ggml и чтение модели.
+//
+// Файл и блоки собираются здесь заново — по структурам ggml-common.h и по
+// правилам размещения из ggml-quants.c, — а ожидаемые числа берутся из
+// исходных целых, которые записал сборщик. Проверяется, что чтение обратно
+// записи, а не что оно повторяет собственный код.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "core/random.h"
+#include "gradcheck.h"
+#include "nn/model.h"
+#include "serialize/ggml_quants.h"
+#include "serialize/gguf.h"
+#include "serialize/hf_config.h"
+#include "serialize/hf_import.h"
+#include "serialize/safetensors.h"
+#include "testing.h"
+
+namespace {
+
+using llm::serialize::GgufFile;
+using llm::serialize::HfConfig;
+using llm::serialize::NamedTensor;
+using llm::testing::random_tensor;
+
+typedef std::vector<uint8_t> Bytes;
+
+void put32(Bytes* out, uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    out->push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put64(Bytes* out, uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    out->push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put16(Bytes* out, uint16_t v) {
+  out->push_back(static_cast<uint8_t>(v));
+  out->push_back(static_cast<uint8_t>(v >> 8));
+}
+void put_string(Bytes* out, const std::string& s) {
+  put64(out, s.size());
+  out->insert(out->end(), s.begin(), s.end());
+}
+
+// Половина для точно представимого нормального значения (любого знака).
+uint16_t half_bits(float v) {
+  const bool negative = v < 0.0f;
+  int exponent = 0;
+  float mantissa = std::frexp(std::fabs(v), &exponent);  // [0.5, 1)
+  mantissa *= 2.0f;
+  exponent -= 1;  // m в [1, 2)
+  const float fraction = (mantissa - 1.0f) * 1024.0f;
+  LLM_CHECK_MSG(
+      fraction == std::floor(fraction) && exponent >= -14 && exponent <= 15,
+      "значение " << v << " не представимо точно в половине");
+  return static_cast<uint16_t>((negative ? 0x8000 : 0) |
+                               ((exponent + 15) << 10) |
+                               static_cast<int>(fraction));
+}
+
+const float kScales[] = {0.5f, 0.25f, 0.125f, 0.0625f, 1.0f, 0.75f, 1.5f, 2.0f};
+
+float pick_scale(llm::Rng* rng) { return kScales[rng->index(8)]; }
+
+// --- сборщик файла GGUF ---
+
+struct Meta {
+  std::string key;
+  Bytes encoded;  // тип и значение
+};
+
+Meta meta_u32(const std::string& key, uint32_t v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 4);
+  put32(&m.encoded, v);
+  return m;
+}
+Meta meta_f32(const std::string& key, float v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 6);
+  uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  put32(&m.encoded, bits);
+  return m;
+}
+Meta meta_str(const std::string& key, const std::string& v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 8);
+  put_string(&m.encoded, v);
+  return m;
+}
+Meta meta_str_array(const std::string& key, const std::vector<std::string>& v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 9);
+  put32(&m.encoded, 8);
+  put64(&m.encoded, v.size());
+  for (std::size_t i = 0; i < v.size(); ++i) put_string(&m.encoded, v[i]);
+  return m;
+}
+
+struct TensorSpec {
+  std::string name;
+  std::vector<int64_t> dims;  // порядок файла: быстрое измерение первым
+  uint32_t type = 0;
+  Bytes data;
+};
+
+void write_gguf(const std::string& path, const std::vector<Meta>& metadata,
+                const std::vector<TensorSpec>& tensors, uint64_t alignment,
+                uint32_t version = 3) {
+  Bytes out;
+  out.push_back('G');
+  out.push_back('G');
+  out.push_back('U');
+  out.push_back('F');
+  put32(&out, version);
+  put64(&out, tensors.size());
+  put64(&out, metadata.size());
+  for (std::size_t i = 0; i < metadata.size(); ++i) {
+    put_string(&out, metadata[i].key);
+    out.insert(out.end(), metadata[i].encoded.begin(),
+               metadata[i].encoded.end());
+  }
+  uint64_t cursor = 0;
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    put_string(&out, tensors[i].name);
+    put32(&out, static_cast<uint32_t>(tensors[i].dims.size()));
+    for (std::size_t d = 0; d < tensors[i].dims.size(); ++d) {
+      put64(&out, static_cast<uint64_t>(tensors[i].dims[d]));
+    }
+    put32(&out, tensors[i].type);
+    put64(&out, cursor);
+    cursor += tensors[i].data.size();
+    cursor += (alignment - cursor % alignment) % alignment;
+  }
+  while (out.size() % alignment != 0) out.push_back(0);
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    out.insert(out.end(), tensors[i].data.begin(), tensors[i].data.end());
+    while (out.size() % alignment != 0) out.push_back(0);
+  }
+  std::ofstream file(path.c_str(), std::ios::binary);
+  file.write(reinterpret_cast<const char*>(out.data()),
+             static_cast<std::streamsize>(out.size()));
+}
+
+// --- кодировщики блоков: по исходным целым и параметрам ---
+//
+// Каждый возвращает байты блока и ожидаемые значения в порядке элементов.
+// Размещение выписано по структурам ggml-common.h и по тому, откуда
+// dequantize_row_* берёт каждый элемент, но в обратную сторону: «элемент e
+// лежит там-то», а не «из такого-то места получается такой-то элемент».
+
+struct Block {
+  Bytes bytes;
+  std::vector<float> expected;
+};
+
+int rnd(llm::Rng* r, int n) { return static_cast<int>(r->index(n)); }
+
+Block enc_q4_0(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  int q[32];
+  for (int i = 0; i < 32; ++i) q[i] = rnd(r, 16);
+  put16(&b.bytes, half_bits(d));
+  for (int j = 0; j < 16; ++j) {
+    b.bytes.push_back(static_cast<uint8_t>(q[j] | (q[j + 16] << 4)));
+  }
+  for (int i = 0; i < 32; ++i)
+    b.expected.push_back(static_cast<float>(q[i] - 8) * d);
+  return b;
+}
+
+Block enc_q4_1(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  const float m = (r->index(2) ? 1.0f : -1.0f) * pick_scale(r);
+  int q[32];
+  for (int i = 0; i < 32; ++i) q[i] = rnd(r, 16);
+  put16(&b.bytes, half_bits(d));
+  put16(&b.bytes, half_bits(m));
+  for (int j = 0; j < 16; ++j) {
+    b.bytes.push_back(static_cast<uint8_t>(q[j] | (q[j + 16] << 4)));
+  }
+  for (int i = 0; i < 32; ++i)
+    b.expected.push_back(static_cast<float>(q[i]) * d + m);
+  return b;
+}
+
+Block enc_q5(llm::Rng* r, bool with_min) {
+  Block b;
+  const float d = pick_scale(r);
+  const float m = (r->index(2) ? 1.0f : -1.0f) * pick_scale(r);
+  int q[32];
+  for (int i = 0; i < 32; ++i) q[i] = rnd(r, 32);
+  put16(&b.bytes, half_bits(d));
+  if (with_min) put16(&b.bytes, half_bits(m));
+  uint32_t qh = 0;
+  for (int i = 0; i < 32; ++i) qh |= static_cast<uint32_t>(q[i] >> 4) << i;
+  put32(&b.bytes, qh);
+  for (int j = 0; j < 16; ++j) {
+    b.bytes.push_back(
+        static_cast<uint8_t>((q[j] & 15) | ((q[j + 16] & 15) << 4)));
+  }
+  for (int i = 0; i < 32; ++i) {
+    b.expected.push_back(with_min ? static_cast<float>(q[i]) * d + m
+                                  : static_cast<float>(q[i] - 16) * d);
+  }
+  return b;
+}
+
+Block enc_q8_0(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  put16(&b.bytes, half_bits(d));
+  for (int i = 0; i < 32; ++i) {
+    const int q = rnd(r, 256) - 128;
+    b.bytes.push_back(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    b.expected.push_back(static_cast<float>(q) * d);
+  }
+  return b;
+}
+
+// Общая геометрия Q2_K и Q3_K: элемент e лежит в байте qs[(e/128)*32 + e%32]
+// на сдвиге 2 * ((e % 128) / 32), а подблок масштаба — e / 16.
+Block enc_q2_k(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  const float dmin = pick_scale(r);
+  int sc[16];
+  int mn[16];
+  for (int s = 0; s < 16; ++s) {
+    sc[s] = rnd(r, 16);
+    mn[s] = rnd(r, 16);
+  }
+  int q[256];
+  Bytes qs(64, 0);
+  for (int e = 0; e < 256; ++e) {
+    q[e] = rnd(r, 4);
+    qs[(e / 128) * 32 + e % 32] |=
+        static_cast<uint8_t>(q[e] << (2 * ((e % 128) / 32)));
+  }
+  for (int s = 0; s < 16; ++s)
+    b.bytes.push_back(static_cast<uint8_t>(sc[s] | (mn[s] << 4)));
+  b.bytes.insert(b.bytes.end(), qs.begin(), qs.end());
+  put16(&b.bytes, half_bits(d));
+  put16(&b.bytes, half_bits(dmin));
+  for (int e = 0; e < 256; ++e) {
+    const float dl = d * static_cast<float>(sc[e / 16]);
+    const float ml = dmin * static_cast<float>(mn[e / 16]);
+    b.expected.push_back(dl * static_cast<float>(q[e]) - ml);
+  }
+  return b;
+}
+
+Block enc_q3_k(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  int s[16];
+  for (int i = 0; i < 16; ++i) s[i] = rnd(r, 64);
+  int q[256];
+  Bytes hmask(32, 0);
+  Bytes qs(64, 0);
+  for (int e = 0; e < 256; ++e) {
+    q[e] = rnd(r, 8) - 4;  // -4..3
+    qs[(e / 128) * 32 + e % 32] |=
+        static_cast<uint8_t>((q[e] & 3) << (2 * ((e % 128) / 32)));
+    if (q[e] >= 0) {
+      hmask[e % 32] |=
+          static_cast<uint8_t>(1 << ((e / 128) * 4 + (e % 128) / 32));
+    }
+  }
+  // Двенадцать байт шестибитных масштабов: младшие четыре бита в двух
+  // четвёрках, старшие два — в третьей (разбор — по тексту
+  // dequantize_row_q3_K).
+  uint8_t raw[12];
+  for (int i = 0; i < 4; ++i) {
+    raw[i] = static_cast<uint8_t>((s[i] & 0xF) | ((s[i + 8] & 0xF) << 4));
+    raw[4 + i] =
+        static_cast<uint8_t>((s[4 + i] & 0xF) | ((s[12 + i] & 0xF) << 4));
+    raw[8 + i] =
+        static_cast<uint8_t>((s[i] >> 4) | ((s[4 + i] >> 4) << 2) |
+                             ((s[8 + i] >> 4) << 4) | ((s[12 + i] >> 4) << 6));
+  }
+  b.bytes.insert(b.bytes.end(), hmask.begin(), hmask.end());
+  b.bytes.insert(b.bytes.end(), qs.begin(), qs.end());
+  b.bytes.insert(b.bytes.end(), raw, raw + 12);
+  put16(&b.bytes, half_bits(d));
+  for (int e = 0; e < 256; ++e) {
+    const float dl = d * static_cast<float>(s[e / 16] - 32);
+    b.expected.push_back(dl * static_cast<float>(q[e]));
+  }
+  return b;
+}
+
+// Двенадцать байт шестибитных масштабов и минимумов Q4_K/Q5_K.
+void pack_scale_min(const int* sc, const int* mn, uint8_t* out) {
+  for (int j = 0; j < 4; ++j) {
+    out[j] = static_cast<uint8_t>(sc[j] | ((sc[j + 4] >> 4) << 6));
+    out[j + 4] = static_cast<uint8_t>(mn[j] | ((mn[j + 4] >> 4) << 6));
+  }
+  for (int j = 4; j < 8; ++j) {
+    out[j + 4] = static_cast<uint8_t>((sc[j] & 0xF) | ((mn[j] & 0xF) << 4));
+  }
+}
+
+Block enc_q45_k(llm::Rng* r, bool five) {
+  Block b;
+  const float d = pick_scale(r);
+  const float dmin = pick_scale(r);
+  int sc[8];
+  int mn[8];
+  for (int s = 0; s < 8; ++s) {
+    sc[s] = rnd(r, 64);
+    mn[s] = rnd(r, 64);
+  }
+  int q[256];
+  Bytes qs(128, 0);
+  Bytes qh(32, 0);
+  for (int e = 0; e < 256; ++e) {
+    q[e] = rnd(r, five ? 32 : 16);
+    const int chunk = e / 64;
+    const int l = e % 32;
+    const bool high_half = (e % 64) >= 32;
+    qs[32 * chunk + l] |=
+        static_cast<uint8_t>((q[e] & 15) << (high_half ? 4 : 0));
+    if (five && (q[e] >> 4)) {
+      qh[l] |= static_cast<uint8_t>(1 << (2 * chunk + (high_half ? 1 : 0)));
+    }
+  }
+  put16(&b.bytes, half_bits(d));
+  put16(&b.bytes, half_bits(dmin));
+  uint8_t packed[12];
+  pack_scale_min(sc, mn, packed);
+  b.bytes.insert(b.bytes.end(), packed, packed + 12);
+  if (five) b.bytes.insert(b.bytes.end(), qh.begin(), qh.end());
+  b.bytes.insert(b.bytes.end(), qs.begin(), qs.end());
+  for (int e = 0; e < 256; ++e) {
+    const float d1 = d * static_cast<float>(sc[e / 32]);
+    const float m1 = dmin * static_cast<float>(mn[e / 32]);
+    b.expected.push_back(d1 * static_cast<float>(q[e]) - m1);
+  }
+  return b;
+}
+
+Block enc_q6_k(llm::Rng* r) {
+  Block b;
+  const float d = pick_scale(r);
+  int sc[16];
+  for (int i = 0; i < 16; ++i) sc[i] = rnd(r, 41) - 20;
+  int q[256];
+  Bytes ql(128, 0);
+  Bytes qh(64, 0);
+  for (int e = 0; e < 256; ++e) {
+    q[e] = rnd(r, 64) - 32;
+    const int v = q[e] + 32;
+    const int n = e / 128;
+    const int g = (e % 128) / 32;
+    const int l = e % 32;
+    ql[n * 64 + (g % 2) * 32 + l] |=
+        static_cast<uint8_t>((v & 15) << (g >= 2 ? 4 : 0));
+    qh[n * 32 + l] |= static_cast<uint8_t>((v >> 4) << (2 * g));
+  }
+  b.bytes.insert(b.bytes.end(), ql.begin(), ql.end());
+  b.bytes.insert(b.bytes.end(), qh.begin(), qh.end());
+  for (int i = 0; i < 16; ++i)
+    b.bytes.push_back(static_cast<uint8_t>(static_cast<int8_t>(sc[i])));
+  put16(&b.bytes, half_bits(d));
+  for (int e = 0; e < 256; ++e) {
+    const int n = e / 128;
+    const int g = (e % 128) / 32;
+    const int l = e % 32;
+    b.expected.push_back(d * static_cast<float>(sc[n * 8 + l / 16 + 2 * g]) *
+                         static_cast<float>(q[e]));
+  }
+  return b;
+}
+
+Block encode(uint32_t type, llm::Rng* r) {
+  switch (type) {
+    case 2:
+      return enc_q4_0(r);
+    case 3:
+      return enc_q4_1(r);
+    case 6:
+      return enc_q5(r, false);
+    case 7:
+      return enc_q5(r, true);
+    case 8:
+      return enc_q8_0(r);
+    case 10:
+      return enc_q2_k(r);
+    case 11:
+      return enc_q3_k(r);
+    case 12:
+      return enc_q45_k(r, false);
+    case 13:
+      return enc_q45_k(r, true);
+    case 14:
+      return enc_q6_k(r);
+  }
+  LLM_CHECK_MSG(false, "нет кодировщика для типа " << type);
+  return Block();
+}
+
+}  // namespace
+
+LLM_TEST(Gguf, EveryBlockFormatIsTheInverseOfItsEncoder) {
+  const uint32_t types[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14};
+  for (std::size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+    llm::Rng rng(900 + types[t]);
+    Bytes data;
+    std::vector<float> expected;
+    for (int block = 0; block < 4; ++block) {
+      const Block b = encode(types[t], &rng);
+      data.insert(data.end(), b.bytes.begin(), b.bytes.end());
+      expected.insert(expected.end(), b.expected.begin(), b.expected.end());
+    }
+    const llm::serialize::GgmlType type =
+        static_cast<llm::serialize::GgmlType>(types[t]);
+    LLM_CHECK_EQ(static_cast<int64_t>(data.size()),
+                 llm::serialize::ggml_row_bytes(
+                     type, static_cast<int64_t>(expected.size())));
+    std::vector<float> got(expected.size(), 12345.0f);
+    llm::serialize::ggml_dequantize(
+        type, data.data(), static_cast<int64_t>(expected.size()), got.data());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      LLM_CHECK_MSG(got[i] == expected[i],
+                    llm::serialize::ggml_type_name(types[t])
+                        << ", элемент " << i << ": " << got[i] << " против "
+                        << expected[i]);
+    }
+  }
+}
+
+LLM_TEST(Gguf, TypeTableCoversSupportedTypesAndRefusesTheRest) {
+  using llm::serialize::ggml_type_supported;
+  for (uint32_t t :
+       {0u, 1u, 2u, 3u, 6u, 7u, 8u, 10u, 11u, 12u, 13u, 14u, 30u}) {
+    LLM_CHECK_MSG(ggml_type_supported(t), "тип " << t);
+  }
+  for (uint32_t t : {4u, 5u, 9u, 15u, 16u, 20u, 23u, 31u, 34u, 39u, 99u}) {
+    LLM_CHECK_MSG(!ggml_type_supported(t), "тип " << t);
+  }
+  LLM_CHECK(llm::serialize::ggml_type_name(12) == "Q4_K");
+  LLM_CHECK(llm::serialize::ggml_type_name(16) == "IQ2_XXS");
+  using llm::serialize::GgmlType;
+  // Размеры блоков по GGML_QUANT_SIZES.
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ4_0),
+               static_cast<int64_t>(18));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ4_1),
+               static_cast<int64_t>(20));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ5_0),
+               static_cast<int64_t>(22));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ5_1),
+               static_cast<int64_t>(24));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ8_0),
+               static_cast<int64_t>(34));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ2K),
+               static_cast<int64_t>(84));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ3K),
+               static_cast<int64_t>(110));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ4K),
+               static_cast<int64_t>(144));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ5K),
+               static_cast<int64_t>(176));
+  LLM_CHECK_EQ(llm::serialize::ggml_block_bytes(GgmlType::kQ6K),
+               static_cast<int64_t>(210));
+  LLM_EXPECT_THROWS(llm::serialize::ggml_row_bytes(GgmlType::kQ4_0, 33));
+}
+
+namespace {
+
+Meta meta_raw(const std::string& key, uint32_t type, uint64_t value,
+              int width) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, type);
+  for (int i = 0; i < width; ++i) {
+    m.encoded.push_back(static_cast<uint8_t>(value >> (8 * i)));
+  }
+  return m;
+}
+
+Bytes float_bytes(const llm::Tensor& t) {
+  const llm::Tensor dense = t.contiguous();
+  Bytes out;
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    uint32_t bits;
+    std::memcpy(&bits, &dense.data()[i], 4);
+    put32(&out, bits);
+  }
+  return out;
+}
+
+// Матрица (выход, вход) в Q8_0: масштаб блока — ближайшая степень двойки не
+// меньше max|w| / 127 (точно представима в половине), q = round(w / d).
+// Возвращает байты и то, во что матрица развернётся.
+Bytes q8_0_bytes(const llm::Tensor& matrix, llm::Tensor* dequantized) {
+  const llm::Tensor w = matrix.contiguous();
+  const int64_t rows = w.dim(0);
+  const int64_t columns = w.dim(1);
+  LLM_CHECK(columns % 32 == 0);
+  *dequantized = llm::Tensor::zeros(w.shape());
+  Bytes out;
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t b = 0; b < columns / 32; ++b) {
+      float top = 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        top = std::max(top, std::fabs(w(r, b * 32 + i)));
+      }
+      float d = 1.0f / 1024.0f;
+      while (d * 127.0f < top) {
+        d *= 2.0f;
+      }
+      put16(&out, half_bits(d));
+      for (int i = 0; i < 32; ++i) {
+        const int q = static_cast<int>(std::lround(w(r, b * 32 + i) / d));
+        const int clamped = std::max(-127, std::min(127, q));
+        out.push_back(static_cast<uint8_t>(static_cast<int8_t>(clamped)));
+        (*dequantized)(r, b * 32 + i) = static_cast<float>(clamped) * d;
+      }
+    }
+  }
+  return out;
+}
+
+// permute() из conversion/llama.py: (n_head, 2, rows/n_head/2, ...) с обменом
+// осей 1 и 2 — из половинок HuggingFace в чередующиеся пары.
+llm::Tensor convert_permute(const llm::Tensor& weights, int64_t n_head) {
+  const llm::Tensor w = weights.contiguous();
+  const int64_t rows = w.dim(0);
+  const int64_t columns = w.rank() == 2 ? w.dim(1) : 1;
+  const int64_t half = rows / n_head / 2;
+  llm::Tensor out = llm::Tensor::zeros(w.shape());
+  for (int64_t h = 0; h < n_head; ++h) {
+    for (int64_t a = 0; a < 2; ++a) {
+      for (int64_t j = 0; j < half; ++j) {
+        const int64_t from = (h * 2 + a) * half + j;
+        const int64_t to = (h * half + j) * 2 + a;
+        for (int64_t c = 0; c < columns; ++c) {
+          if (w.rank() == 2) {
+            out(to, c) = w(from, c);
+          } else {
+            out.data()[to] = w.data()[from];
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+struct ArchCase {
+  std::string arch;
+  std::string json;
+  bool tied;
+};
+
+std::string hf_json(const std::string& model_type, bool tied,
+                    const std::string& extra) {
+  return std::string("{\"model_type\":\"") + model_type +
+         "\",\"vocab_size\":16,\"hidden_size\":32,\"intermediate_size\":64,"
+         "\"num_hidden_layers\":2,\"num_attention_heads\":4,"
+         "\"num_key_value_heads\":2,\"head_dim\":8,\"rms_norm_eps\":1e-05,"
+         "\"rope_theta\":10000.0,\"max_position_embeddings\":64,"
+         "\"tie_word_embeddings\":" +
+         (tied ? "true" : "false") + extra + "}";
+}
+
+// Имя HuggingFace -> имя GGUF (таблица записана здесь, по constants.py).
+std::string gguf_name(const std::string& hf) {
+  if (hf == "model.embed_tokens.weight") return "token_embd.weight";
+  if (hf == "model.norm.weight") return "output_norm.weight";
+  if (hf == "lm_head.weight") return "output.weight";
+  const std::string head = "model.layers.";
+  LLM_CHECK_MSG(hf.compare(0, head.size(), head) == 0, hf);
+  const std::size_t dot = hf.find('.', head.size());
+  const std::string layer = hf.substr(head.size(), dot - head.size());
+  const std::string rest = hf.substr(dot + 1);
+  struct P {
+    const char* hf;
+    const char* gg;
+  };
+  const P table[] = {{"input_layernorm", "attn_norm"},
+                     {"self_attn.q_proj", "attn_q"},
+                     {"self_attn.k_proj", "attn_k"},
+                     {"self_attn.v_proj", "attn_v"},
+                     {"self_attn.o_proj", "attn_output"},
+                     {"self_attn.q_norm", "attn_q_norm"},
+                     {"self_attn.k_norm", "attn_k_norm"},
+                     {"post_attention_layernorm", "ffn_norm"},
+                     {"mlp.gate_proj", "ffn_gate"},
+                     {"mlp.up_proj", "ffn_up"},
+                     {"mlp.down_proj", "ffn_down"}};
+  for (std::size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
+    for (const char* suffix : {".weight", ".bias"}) {
+      if (rest == std::string(table[i].hf) + suffix) {
+        return "blk." + layer + "." + table[i].gg + suffix;
+      }
+    }
+  }
+  LLM_CHECK_MSG(false, "нет имени GGUF для " << hf);
+  return "";
+}
+
+std::vector<Meta> model_metadata(const std::string& arch, const HfConfig& hf,
+                                 bool with_key_length) {
+  std::vector<Meta> meta;
+  meta.push_back(meta_str("general.architecture", arch));
+  meta.push_back(meta_u32(arch + ".context_length", 64));
+  meta.push_back(meta_u32(arch + ".embedding_length", 32));
+  meta.push_back(meta_u32(arch + ".block_count", 2));
+  meta.push_back(meta_u32(arch + ".feed_forward_length", 64));
+  meta.push_back(meta_u32(arch + ".attention.head_count", 4));
+  meta.push_back(meta_u32(arch + ".attention.head_count_kv", 2));
+  meta.push_back(meta_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-5f));
+  meta.push_back(meta_f32(arch + ".rope.freq_base", 10000.0f));
+  meta.push_back(meta_u32(arch + ".rope.dimension_count", 8));
+  if (with_key_length) {
+    meta.push_back(meta_u32(arch + ".attention.key_length", 8));
+  }
+  meta.push_back(meta_u32("tokenizer.ggml.bos_token_id", 1));
+  meta.push_back(meta_u32("tokenizer.ggml.eos_token_id", 2));
+  (void)hf;
+  return meta;
+}
+
+}  // namespace
+
+LLM_TEST(Gguf, ContainerReadsMetadataTypesAlignmentAndTensorShapes) {
+  const std::string path = "/tmp/llm_gguf_container.gguf";
+  std::vector<Meta> meta;
+  meta.push_back(meta_raw("t.u8", 0, 200, 1));
+  meta.push_back(meta_raw("t.i8", 1, 0xFE, 1));
+  meta.push_back(meta_raw("t.u16", 2, 60000, 2));
+  meta.push_back(meta_raw("t.i16", 3, 0xFFFF, 2));
+  meta.push_back(meta_raw("t.u32", 4, 4000000000u, 4));
+  meta.push_back(meta_raw("t.i32", 5, 0xFFFFFFFFu, 4));
+  meta.push_back(meta_raw("t.u64", 10, 123456789012ull, 8));
+  meta.push_back(meta_raw("t.i64", 11, ~0ull, 8));
+  meta.push_back(meta_f32("t.f32", 0.5f));
+  meta.push_back(meta_raw("t.f64", 12, 0x3FF8000000000000ull, 8));  // 1.5
+  meta.push_back(meta_raw("t.bool", 7, 1, 1));
+  meta.push_back(meta_str("t.text", "привет"));
+  meta.push_back(meta_str_array("t.list", {"a", "bb", ""}));
+  meta.push_back(meta_u32("general.alignment", 64));
+  TensorSpec matrix;
+  matrix.name = "m";
+  matrix.dims = {3, 2};  // три столбца, две строки
+  matrix.type = 0;
+  matrix.data =
+      float_bytes(llm::Tensor::zeros(llm::Shape({2, 3})).contiguous());
+  {
+    llm::Tensor values = llm::Tensor::zeros(llm::Shape({2, 3}));
+    for (int64_t i = 0; i < 6; ++i)
+      values.data()[i] = static_cast<float>(i + 1);
+    matrix.data = float_bytes(values);
+  }
+  TensorSpec vector_tensor;
+  vector_tensor.name = "v";
+  vector_tensor.dims = {4};
+  vector_tensor.type = 0;
+  vector_tensor.data = float_bytes(random_tensor(llm::Shape({4}), 3));
+  write_gguf(path, meta, {matrix, vector_tensor}, 64);
+
+  const GgufFile file = GgufFile::load(path);
+  LLM_CHECK_EQ(file.integer("t.u8"), static_cast<int64_t>(200));
+  LLM_CHECK_EQ(file.integer("t.i8"), static_cast<int64_t>(-2));
+  LLM_CHECK_EQ(file.integer("t.u16"), static_cast<int64_t>(60000));
+  LLM_CHECK_EQ(file.integer("t.i16"), static_cast<int64_t>(-1));
+  LLM_CHECK_EQ(file.integer("t.u32"), static_cast<int64_t>(4000000000ll));
+  LLM_CHECK_EQ(file.integer("t.i32"), static_cast<int64_t>(-1));
+  LLM_CHECK_EQ(file.integer("t.u64"), static_cast<int64_t>(123456789012ll));
+  LLM_CHECK_EQ(file.integer("t.i64"), static_cast<int64_t>(-1));
+  LLM_CHECK(file.number("t.f32") == 0.5);
+  LLM_CHECK(file.number("t.f64") == 1.5);
+  LLM_CHECK(file.value("t.bool").flag);
+  LLM_CHECK(file.text("t.text") == "привет");
+  LLM_CHECK_EQ(file.value("t.list").items.size(), static_cast<std::size_t>(3));
+  LLM_CHECK(file.value("t.list").items[1].text == "bb");
+  LLM_EXPECT_THROWS(file.integer("t.text"));
+  LLM_EXPECT_THROWS(file.text("t.u8"));
+  LLM_EXPECT_THROWS(file.value("нет"));
+  // Матрица: файл хранит (столбцы, строки), читается как (строки, столбцы).
+  const llm::Tensor m = file.read("m");
+  LLM_CHECK(m.shape() == llm::Shape({2, 3}));
+  LLM_CHECK(m(0, 0) == 1.0f && m(0, 2) == 3.0f && m(1, 0) == 4.0f &&
+            m(1, 2) == 6.0f);
+  LLM_CHECK(file.read("v").shape() == llm::Shape({4}));
+  // Объявленные формы тензоров набора в виде HuggingFace совпадают с формой
+  // прочитанного.
+  const llm::Tensor row = file.read_rows("m", 1, 1);
+  LLM_CHECK(row(0, 1) == 5.0f);
+  LLM_EXPECT_THROWS(file.read_rows("m", 1, 2));
+  LLM_EXPECT_THROWS(file.read("нет"));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Gguf, ContainerRefusesBrokenFiles) {
+  const std::string path = "/tmp/llm_gguf_bad.gguf";
+  TensorSpec t;
+  t.name = "x";
+  t.dims = {2};
+  t.type = 0;
+  t.data = float_bytes(random_tensor(llm::Shape({2}), 4));
+  // Версия: читаются 2 и 3.
+  write_gguf(path, {meta_str("general.architecture", "llama")}, {t}, 32, 2);
+  GgufFile::load(path);
+  write_gguf(path, {meta_str("general.architecture", "llama")}, {t}, 32, 1);
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  write_gguf(path, {meta_str("general.architecture", "llama")}, {t}, 32, 3);
+  GgufFile::load(path);
+  // Дубль ключа.
+  write_gguf(path, {meta_u32("a", 1), meta_u32("a", 2)}, {t}, 32);
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  // Дубль тензора.
+  write_gguf(path, {}, {t, t}, 32);
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  // Выравнивание не степень двойки.
+  write_gguf(path, {meta_u32("general.alignment", 24)}, {t}, 32);
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  // Данные тензора за концом файла: обрезка хвоста.
+  // Логическое значение, не равное нулю и единице.
+  {
+    Meta bad = meta_raw("t.bool", 7, 2, 1);
+    write_gguf(path, {bad}, {t}, 32);
+    LLM_EXPECT_THROWS(GgufFile::load(path));
+  }
+  write_gguf(path, {}, {t}, 32);
+  {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    content.resize(content.size() - 30);
+    std::ofstream out(path.c_str(), std::ios::binary);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  }
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  // Не GGUF.
+  {
+    std::ofstream out(path.c_str(), std::ios::binary);
+    out << "GGML\x03\x00\x00\x00 ничего";
+  }
+  LLM_EXPECT_THROWS(GgufFile::load(path));
+  LLM_EXPECT_THROWS(GgufFile::load("/tmp/llm_gguf_нет_такого.gguf"));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Gguf, QuantizedMatrixRowsMatchWholeReadAndUnsupportedTypesAreRefused) {
+  const std::string path = "/tmp/llm_gguf_rows.gguf";
+  const llm::Tensor source = random_tensor(llm::Shape({5, 64}), 8, -3.0f, 3.0f);
+  llm::Tensor dequantized;
+  TensorSpec q8;
+  q8.name = "q";
+  q8.dims = {64, 5};
+  q8.type = 8;
+  q8.data = q8_0_bytes(source, &dequantized);
+  TensorSpec iq;
+  iq.name = "iq";
+  iq.dims = {256, 1};
+  iq.type = 16;  // IQ2_XXS: блок 66 байт, мы такого не читаем
+  iq.data = Bytes(66, 0);
+  write_gguf(path, {}, {q8, iq}, 32);
+  const GgufFile file = GgufFile::load(path);
+  const llm::Tensor whole = file.read("q");
+  for (int64_t i = 0; i < whole.numel(); ++i) {
+    LLM_CHECK(whole.contiguous().data()[i] ==
+              dequantized.contiguous().data()[i]);
+  }
+  const llm::Tensor part = file.read_rows("q", 2, 2);
+  for (int64_t r = 0; r < 2; ++r) {
+    for (int64_t c = 0; c < 64; ++c) {
+      LLM_CHECK(part(r, c) == dequantized(2 + r, c));
+    }
+  }
+  LLM_EXPECT_THROWS(file.read("iq"));
+  // Число значений не кратно блоку — отказ и у самого разворачивания.
+  {
+    std::vector<float> out(40, 0.0f);
+    const Bytes block(18 * 2, 0);
+    LLM_EXPECT_THROWS(llm::serialize::ggml_dequantize(
+        llm::serialize::GgmlType::kQ4_0, block.data(), 33, out.data()));
+  }
+  std::remove(path.c_str());
+}
+
+namespace {
+
+struct Built {
+  llm::nn::Model* source;
+};
+
+// Файл GGUF из HF-тензоров модели; quantize выбирает, какие матрицы идут в
+// Q8_0 (и подменяются в близнеце на развёрнутые значения).
+void build_gguf_from(const std::string& arch,
+                     const std::vector<NamedTensor>& hf_tensors,
+                     bool quantize_matrices, const std::string& path,
+                     uint64_t alignment, std::vector<NamedTensor>* twin,
+                     const std::vector<Meta>& meta) {
+  std::vector<TensorSpec> specs;
+  for (std::size_t i = 0; i < hf_tensors.size(); ++i) {
+    const NamedTensor& t = hf_tensors[i];
+    NamedTensor twin_tensor = t;
+    llm::Tensor value = t.value.contiguous();
+    const bool is_q = t.name.find(".q_proj.") != std::string::npos;
+    const bool is_k = t.name.find(".k_proj.") != std::string::npos;
+    if (arch == "llama" && (is_q || is_k)) {
+      // Файл хранит то, что получилось после permute() конвертера.
+      value = convert_permute(value, is_q ? 4 : 2);
+    }
+    TensorSpec spec;
+    spec.name = gguf_name(t.name);
+    for (int axis = value.rank() - 1; axis >= 0; --axis) {
+      spec.dims.push_back(value.dim(axis));
+    }
+    const bool matrix = value.rank() == 2 && value.dim(1) % 32 == 0 &&
+                        t.name.find("embed") == std::string::npos;
+    if (quantize_matrices && matrix) {
+      llm::Tensor dequantized;
+      spec.type = 8;
+      spec.data = q8_0_bytes(value, &dequantized);
+      // Близнец хранит развёрнутое в раскладке HuggingFace: развёрнутое
+      // зеркалит записанное, а записанное — после permute(), поэтому для q и k
+      // у llama близнец строится из развёрнутого обратной перестановкой.
+      if (arch == "llama" && (is_q || is_k)) {
+        // обратная перестановка: найти исходный порядок строк
+        llm::Tensor restored = llm::Tensor::zeros(dequantized.shape());
+        const int64_t n_head = is_q ? 4 : 2;
+        const int64_t half = dequantized.dim(0) / n_head / 2;
+        for (int64_t h = 0; h < n_head; ++h) {
+          for (int64_t a = 0; a < 2; ++a) {
+            for (int64_t j = 0; j < half; ++j) {
+              const int64_t from = (h * 2 + a) * half + j;
+              const int64_t to = (h * half + j) * 2 + a;
+              for (int64_t c = 0; c < dequantized.dim(1); ++c) {
+                restored(from, c) = dequantized(to, c);
+              }
+            }
+          }
+        }
+        twin_tensor.value = restored;
+      } else {
+        twin_tensor.value = dequantized;
+      }
+    } else {
+      spec.type = 0;
+      spec.data = float_bytes(value);
+    }
+    specs.push_back(spec);
+    twin->push_back(twin_tensor);
+  }
+  std::vector<Meta> all = meta;
+  if (alignment != 32) {
+    // Писатель обязан записать нестандартное выравнивание: читатель берёт
+    // тридцать два, если ключа нет.
+    all.push_back(
+        meta_u32("general.alignment", static_cast<uint32_t>(alignment)));
+  }
+  write_gguf(path, all, specs, alignment);
+}
+
+}  // namespace
+
+LLM_TEST(Gguf, FileReadsAsTheSameModelForEveryArchitecture) {
+  struct Case {
+    const char* arch;
+    bool tied;
+    bool key_length;
+    const char* extra;
+  };
+  const Case cases[] = {{"llama", false, false, ""},
+                        {"qwen2", true, false, ""},
+                        {"qwen3", false, true, ""}};
+  for (std::size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+    const std::string arch = cases[c].arch;
+    const HfConfig hf = llm::serialize::parse_hf_config(
+        hf_json(arch, cases[c].tied, cases[c].extra), "hf", 64);
+    llm::nn::Model source(hf.model, 7777 + c);
+    std::vector<llm::nn::NamedParameter> weights = source.parameters();
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+      llm::Tensor& t = weights[i].value->value();
+      if (weights[i].name.find("norm") != std::string::npos) {
+        continue;
+      }
+      const llm::Tensor values = random_tensor(t.shape(), 300 + i);
+      for (int64_t k = 0; k < t.numel(); ++k)
+        t.data()[k] = values.data()[k] * 0.9f;
+    }
+    const std::vector<NamedTensor> plain =
+        llm::serialize::export_hf_weights(&source);
+    const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8, 6};
+    const llm::Tensor want = source.forward(ids, 1, 9).value().contiguous();
+
+    for (int variant = 0; variant < 2; ++variant) {
+      const std::string path = "/tmp/llm_gguf_model.gguf";
+      std::vector<NamedTensor> twin;
+      build_gguf_from(arch, plain, variant == 1, path, variant == 1 ? 64 : 32,
+                      &twin, model_metadata(arch, hf, cases[c].key_length));
+      const GgufFile file = GgufFile::load(path);
+      const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+      // Описание из метаданных — то же, что из config.json (с точностью до
+      // поля architecture).
+      LLM_CHECK_MSG(config.model == hf.model, arch << ": описания различаются: "
+                                                   << config.model.to_string()
+                                                   << " и "
+                                                   << hf.model.to_string());
+      LLM_CHECK_EQ(config.tie_embeddings, cases[c].tied);
+      LLM_CHECK_EQ(config.bos_token_id, static_cast<int64_t>(1));
+      LLM_CHECK_EQ(config.eos_token_id, static_cast<int64_t>(2));
+      llm::nn::Model restored(config.model, 1);
+      const llm::serialize::SafeTensors view =
+          llm::serialize::gguf_tensors(file, config);
+      // Формы, под которыми набор показывает тензоры, — формы HuggingFace.
+      for (std::size_t i = 0; i < plain.size(); ++i) {
+        bool found = false;
+        for (std::size_t k = 0; k < view.entries().size(); ++k) {
+          if (view.entries()[k].name == plain[i].name) {
+            found = true;
+            std::vector<int64_t> want_shape;
+            for (int axis = 0; axis < plain[i].value.rank(); ++axis) {
+              want_shape.push_back(plain[i].value.dim(axis));
+            }
+            LLM_CHECK_MSG(view.entries()[k].shape == want_shape,
+                          arch << ": форма " << plain[i].name);
+          }
+        }
+        LLM_CHECK_MSG(found, arch << ": нет тензора " << plain[i].name);
+      }
+      const llm::serialize::HfImportReport report =
+          llm::serialize::import_hf_weights(view, config, &restored);
+      LLM_CHECK_MSG(report.unused.empty(),
+                    arch << ": не прочитано " << report.unused.size() << ": "
+                         << (report.unused.empty() ? "" : report.unused[0]));
+      const llm::Tensor got = restored.forward(ids, 1, 9).value().contiguous();
+      if (variant == 0) {
+        for (int64_t i = 0; i < want.numel(); ++i) {
+          LLM_CHECK_MSG(got.data()[i] == want.data()[i],
+                        arch << ", F32, логит " << i);
+        }
+      } else {
+        // Близнец: тот же HF-файл с развёрнутыми значениями Q8_0, прочитанный
+        // обычным путём.
+        const std::string twin_path = "/tmp/llm_gguf_twin.safetensors";
+        llm::serialize::write_safetensors(twin_path, twin);
+        const llm::serialize::SafeTensors twin_file =
+            llm::serialize::SafeTensors::load(twin_path);
+        llm::nn::Model reference(hf.model, 2);
+        llm::serialize::import_hf_weights(twin_file, hf, &reference);
+        const llm::Tensor ref =
+            reference.forward(ids, 1, 9).value().contiguous();
+        bool differs = false;
+        for (int64_t i = 0; i < ref.numel(); ++i) {
+          LLM_CHECK_MSG(got.data()[i] == ref.data()[i],
+                        arch << ", Q8_0, логит " << i);
+          differs = differs || got.data()[i] != want.data()[i];
+        }
+        LLM_CHECK_MSG(differs, "Q8_0 не отличается от исходной модели");
+        std::remove(twin_path.c_str());
+      }
+      std::remove(path.c_str());
+    }
+  }
+}
+
+LLM_TEST(Gguf, ConfigRefusesWhatItCannotRead) {
+  const std::string path = "/tmp/llm_gguf_cfg.gguf";
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("llama", false, ""), "hf", 64);
+  TensorSpec embedding;
+  embedding.name = "token_embd.weight";
+  embedding.dims = {32, 16};
+  embedding.type = 0;
+  embedding.data = float_bytes(llm::Tensor::zeros(llm::Shape({16, 32})));
+  const auto load = [&](std::vector<Meta> meta,
+                        std::vector<TensorSpec> tensors = {}) {
+    if (tensors.empty()) {
+      tensors.push_back(embedding);
+    }
+    write_gguf(path, meta, tensors, 32);
+    return llm::serialize::read_gguf_config(GgufFile::load(path), 64);
+  };
+  // Исходный набор читается.
+  load(model_metadata("llama", hf, false));
+  const auto with = [&](const Meta& extra, const std::string& arch = "llama") {
+    std::vector<Meta> meta = model_metadata(arch, hf, false);
+    meta.push_back(extra);
+    return meta;
+  };
+  LLM_EXPECT_THROWS(load(model_metadata("gpt2", hf, false)));
+  LLM_EXPECT_THROWS(load(with(meta_u32("llama.expert_count", 8))));
+  LLM_EXPECT_THROWS(
+      load(with(meta_u32("llama.attention.sliding_window", 4096))));
+  LLM_EXPECT_THROWS(load(with(meta_u32("split.count", 2))));
+  LLM_EXPECT_THROWS(load(with(meta_str("llama.rope.scaling.type", "yarn"))));
+  // Линейное растяжение читается.
+  {
+    std::vector<Meta> meta = model_metadata("llama", hf, false);
+    meta.push_back(meta_str("llama.rope.scaling.type", "linear"));
+    meta.push_back(meta_f32("llama.rope.scaling.factor", 4.0f));
+    const HfConfig scaled = load(meta);
+    LLM_CHECK(scaled.model.rope_scaling_factor == 4.0f);
+    LLM_CHECK(scaled.model.rope_scaling == llm::ops::RopeScaling::kLinear);
+  }
+  // Готовые множители частот (llama3) — отказ.
+  TensorSpec freqs;
+  freqs.name = "rope_freqs.weight";
+  freqs.dims = {4};
+  freqs.type = 0;
+  freqs.data = float_bytes(llm::Tensor::full(llm::Shape({4}), 1.0f));
+  LLM_EXPECT_THROWS(
+      load(model_metadata("llama", hf, false), {embedding, freqs}));
+  // Нет матрицы эмбеддингов.
+  TensorSpec other;
+  other.name = "x";
+  other.dims = {2};
+  other.type = 0;
+  other.data = float_bytes(llm::Tensor::zeros(llm::Shape({2})));
+  LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false), {other}));
+  // Поворот части головы у llama: перестановка конвертера идёт по всей голове.
+  {
+    std::vector<Meta> meta = model_metadata("llama", hf, false);
+    for (std::size_t i = 0; i < meta.size(); ++i) {
+      if (meta[i].key == "llama.rope.dimension_count") {
+        meta[i] = meta_u32("llama.rope.dimension_count", 4);
+      }
+    }
+    LLM_EXPECT_THROWS(load(meta));
+  }
+  // Ширина эмбеддинга не равна embedding_length.
+  {
+    TensorSpec wrong = embedding;
+    wrong.dims = {16, 16};
+    wrong.data = float_bytes(llm::Tensor::zeros(llm::Shape({16, 16})));
+    LLM_EXPECT_THROWS(load(model_metadata("llama", hf, false), {wrong}));
+  }
+  std::remove(path.c_str());
+}

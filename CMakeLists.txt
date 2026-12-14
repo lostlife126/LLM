@@ -119,6 +119,8 @@ add_library(llm_core
   src/serialize/json.cpp
   src/serialize/safetensors.cpp
   src/serialize/quant_formats.cpp
+  src/serialize/ggml_quants.cpp
+  src/serialize/gguf.cpp
   src/train/optimizer.cpp
   src/train/schedule.cpp
   src/train/resume.cpp
@@ -223,6 +225,7 @@ add_executable(llm_tests
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp
   tests/test_quant_formats.cpp
+  tests/test_gguf.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
   tests/test_int8.cpp

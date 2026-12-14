@@ -1,6 +1,7 @@
 // Перенос модели HuggingFace в наш формат.
 //
-// Запуск: import_hf <каталог модели> <выход.llmw | выход.llmq> [окно]
+// Запуск: import_hf <каталог модели | файл.gguf> <выход.llmw | выход.llmq>
+//                   [окно]
 //                   [int8-table] [mtp=<глубина>] [mtp-loss=<вес>]
 //
 // Расширение выхода выбирает формат:
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,7 @@
 #include "nn/model.h"
 #include "peak.h"
 #include "serialize/checkpoint.h"
+#include "serialize/gguf.h"
 #include "serialize/hf_config.h"
 #include "serialize/hf_import.h"
 #include "serialize/safetensors.h"
@@ -88,7 +91,7 @@ namespace {
 
 int run(int argc, char** argv) {
   const char* const usage =
-      "<каталог модели> <выход.llmw|выход.llmq> [окно] [int8-table] "
+      "<каталог модели|файл.gguf> <выход.llmw|выход.llmq> [окно] [int8-table] "
       "[mtp=<глубина>] [mtp-loss=<вес>]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
@@ -100,11 +103,13 @@ int run(int argc, char** argv) {
   const int64_t max_seq_len =
       argc > 3 ? bench::parse_positive_int64(argv[3], "длина контекста") : 512;
 
+  // Файл GGUF (llama.cpp): описание и веса в одном файле. Читаются llama,
+  // qwen2 и qwen3; веса разворачиваются из блочных форматов ggml при чтении.
+  const bool from_gguf = ends_with(directory, ".gguf");
   const std::string config_path = join(directory, "config.json");
-  LLM_CHECK_MSG(exists(config_path), "в "
-                                         << directory
-                                         << " нет config.json — это не каталог "
-                                            "модели HuggingFace");
+  LLM_CHECK_MSG(from_gguf || exists(config_path),
+                "в " << directory
+                     << " нет config.json — это не каталог модели HuggingFace");
 
   // Веса лежат либо одним файлом, либо несколькими с индексом рядом. Если
   // есть и то и другое, берётся одиночный файл: он полон сам по себе, а
@@ -112,11 +117,12 @@ int run(int argc, char** argv) {
   const std::string weights_path = join(directory, "model.safetensors");
   const std::string index_path =
       join(directory, "model.safetensors.index.json");
-  const bool single = exists(weights_path);
-  const bool sharded = !single && exists(index_path);
-  LLM_CHECK_MSG(single || sharded, "в " << directory
-                                        << " нет ни model.safetensors, ни "
-                                           "model.safetensors.index.json");
+  const bool single = !from_gguf && exists(weights_path);
+  const bool sharded = !from_gguf && !single && exists(index_path);
+  LLM_CHECK_MSG(from_gguf || single || sharded,
+                "в " << directory
+                     << " нет ни model.safetensors, ни "
+                        "model.safetensors.index.json");
 
   // Необязательные аргументы после окна — по приставке, в любом порядке:
   // int8-table, mtp=<глубина>, mtp-loss=<вес>. Модули MTP включаются только по
@@ -145,8 +151,14 @@ int run(int argc, char** argv) {
                 "mtp= и mtp-loss= задаются вместе: вес потери нужен, чтобы "
                 "модель с модулем вообще собралась");
 
+  std::unique_ptr<llm::serialize::GgufFile> gguf;
+  if (from_gguf) {
+    gguf.reset(new llm::serialize::GgufFile(
+        llm::serialize::GgufFile::load(directory)));
+  }
   llm::serialize::HfConfig config =
-      llm::serialize::read_hf_config(config_path, max_seq_len);
+      from_gguf ? llm::serialize::read_gguf_config(*gguf, max_seq_len)
+                : llm::serialize::read_hf_config(config_path, max_seq_len);
   if (mtp_depth > 0) {
     llm::serialize::request_mtp(&config, mtp_depth,
                                 static_cast<float>(mtp_loss));
@@ -165,8 +177,10 @@ int run(int argc, char** argv) {
   std::fflush(stdout);
 
   const llm::serialize::SafeTensors file =
-      single ? llm::serialize::SafeTensors::load(weights_path)
-             : llm::serialize::SafeTensors::load_sharded(index_path);
+      from_gguf
+          ? llm::serialize::gguf_tensors(*gguf, config)
+          : (single ? llm::serialize::SafeTensors::load(weights_path)
+                    : llm::serialize::SafeTensors::load_sharded(index_path));
   if (file.files().size() > 1) {
     std::printf("файлов весов: %zu\n", file.files().size());
   }

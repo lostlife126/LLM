@@ -377,12 +377,19 @@ SafeTensors SafeTensors::with_names(
     const std::function<std::string(const std::string&)>& rename) const {
   SafeTensors copy = *this;
   copy.makers_.clear();
+  copy.row_makers_.clear();
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
     copy.entries_[i].name = rename(entries_[i].name);
     const std::map<std::string, std::function<Tensor()>>::const_iterator made =
         makers_.find(entries_[i].name);
     if (made != makers_.end()) {
       copy.makers_[copy.entries_[i].name] = made->second;
+    }
+    const std::map<std::string,
+                   std::function<Tensor(int64_t, int64_t)>>::const_iterator
+        rows_made = row_makers_.find(entries_[i].name);
+    if (rows_made != row_makers_.end()) {
+      copy.row_makers_[copy.entries_[i].name] = rows_made->second;
     }
   }
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
@@ -578,8 +585,18 @@ SafeTensors SafeTensors::with_replaced(
     made.synthetic = true;
     copy.entries_.push_back(made);
     copy.makers_[added[i].name] = added[i].make;
+    if (added[i].make_rows) {
+      copy.row_makers_[added[i].name] = added[i].make_rows;
+    }
   }
   return copy;
+}
+
+SafeTensors SafeTensors::from_synthetic(const std::string& label,
+                                        const std::vector<Synthetic>& added) {
+  SafeTensors empty;
+  empty.label_ = label;
+  return empty.with_replaced({}, added);
 }
 
 Tensor SafeTensors::read(const std::string& name) const {
@@ -598,6 +615,15 @@ Tensor SafeTensors::read_rows(const std::string& name, int64_t first_row,
                               int64_t count) const {
   const SafeTensorEntry& found = entry(name);
   if (found.synthetic) {
+    const std::map<std::string,
+                   std::function<Tensor(int64_t, int64_t)>>::const_iterator
+        rows_maker = row_makers_.find(name);
+    if (rows_maker != row_makers_.end()) {
+      LLM_CHECK_MSG(found.shape.size() == 2 && first_row >= 0 && count >= 0 &&
+                        first_row + count <= found.shape[0],
+                    "тензор " << name << ": строки вне матрицы");
+      return rows_maker->second(first_row, count);
+    }
     // Вычисляемый тензор целиком, затем нужные строки: порционного пути у него
     // нет, и память, в которую он целиком уложился бы, тратится ровно на одну
     // матрицу.
