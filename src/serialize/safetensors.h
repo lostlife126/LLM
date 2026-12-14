@@ -45,6 +45,11 @@ enum class SafeDtype {
   kF32,
   kF16,
   kBf16,
+  // float8_e4m3fn: один байт на значение, формат E4M3 без бесконечности (см.
+  // core/fp8.h). Сам по себе число без масштаба; блочные масштабы лежат в
+  // отдельных тензорах (у DeepSeek — <имя>_scale_inv), и применять их — дело
+  // читателя модели, а не этого файла.
+  kF8E4M3,
 };
 
 struct SafeTensorEntry {
@@ -90,6 +95,10 @@ class SafeTensors {
   std::size_t size() const { return entries_.size(); }
 
   bool has(const std::string& name) const;
+
+  // Тип тензора в файле. Нужен читателю модели, которому от него зависит,
+  // применять ли блочные масштабы.
+  SafeDtype dtype(const std::string& name) const;
 
   // Имена всех тензоров — для сообщения об ошибке, когда нужного нет.
   std::vector<std::string> names() const;

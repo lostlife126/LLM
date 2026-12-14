@@ -40,6 +40,13 @@ struct HfConfig {
   int64_t eos_token_id = -1;
 
   std::string architecture;
+
+  // Блочное квантование весов (quantization_config у DeepSeek в FP8): размер
+  // блока масштаба по строкам и по столбцам матрицы «выход × вход». Нули —
+  // файл не квантован. Сами веса разворачивает импорт, а здесь только то, что
+  // для этого нужно знать.
+  int64_t fp8_block_rows = 0;
+  int64_t fp8_block_cols = 0;
 };
 
 // max_seq_len берётся не из файла: max_position_embeddings у современных

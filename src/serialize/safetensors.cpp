@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "core/check.h"
+#include "core/fp8.h"
 #include "serialize/json.h"
 
 namespace llm {
@@ -45,18 +46,24 @@ SafeDtype parse_dtype(const std::string& name, const std::string& tensor) {
   if (name == "BF16") {
     return SafeDtype::kBf16;
   }
+  if (name == "F8_E4M3") {
+    return SafeDtype::kF8E4M3;
+  }
   // Отдельным сообщением, а не общим «не поддерживается»: увидеть, что веса
-  // лежат в I8 или F8, — это сразу понять, что модель квантованная, а не
-  // гадать, почему файл не читается.
+  // лежат в I8 или F8_E5M2, — это сразу понять, что модель квантованная иначе,
+  // а не гадать, почему файл не читается.
   LLM_CHECK_MSG(false, "тензор " << tensor << ": тип " << name
-                                 << " не поддерживается, нужен F32, F16 "
-                                    "или BF16");
+                                 << " не поддерживается, нужен F32, F16, "
+                                    "BF16 или F8_E4M3");
   return SafeDtype::kF32;
 }
 
 }  // namespace
 
 std::size_t dtype_size(SafeDtype dtype) {
+  if (dtype == SafeDtype::kF8E4M3) {
+    return 1u;
+  }
   return dtype == SafeDtype::kF32 ? 4u : 2u;
 }
 
@@ -68,6 +75,8 @@ const char* dtype_name(SafeDtype dtype) {
       return "F16";
     case SafeDtype::kBf16:
       return "BF16";
+    case SafeDtype::kF8E4M3:
+      return "F8_E4M3";
   }
   return "?";
 }
@@ -355,6 +364,10 @@ SafeTensors SafeTensors::load_sharded(const std::string& index_path) {
   return result;
 }
 
+SafeDtype SafeTensors::dtype(const std::string& name) const {
+  return entry(name).dtype;
+}
+
 bool SafeTensors::has(const std::string& name) const {
   for (std::size_t i = 0; i < entries_.size(); ++i) {
     if (entries_[i].name == name) {
@@ -407,7 +420,7 @@ void SafeTensors::fill(const SafeTensorEntry& found, int64_t first,
   const Source& source = sources_[found.file];
   std::ifstream file(path.c_str(), std::ios::binary);
   LLM_CHECK_MSG(file.good(), "не удалось открыть " << path);
-  const int64_t element_bytes = found.dtype == SafeDtype::kF32 ? 4 : 2;
+  const int64_t element_bytes = static_cast<int64_t>(dtype_size(found.dtype));
   file.seekg(static_cast<std::streamoff>(source.data_begin + found.begin +
                                          first * element_bytes));
   LLM_CHECK_MSG(file.good(),
@@ -424,6 +437,27 @@ void SafeTensors::fill(const SafeTensorEntry& found, int64_t first,
               static_cast<std::streamsize>(bytes));
     LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
                   path << ": файл оборвался на тензоре " << found.name);
+    return;
+  }
+
+  if (found.dtype == SafeDtype::kF8E4M3) {
+    // По байту на значение, кусками по той же причине, что и половинная
+    // точность ниже. Преобразование точное: каждое значение E4M3 есть float.
+    const int64_t kChunkBytes = 1 << 16;
+    std::vector<unsigned char> raw(static_cast<std::size_t>(kChunkBytes));
+    int64_t done = 0;
+    while (done < count) {
+      const int64_t take = std::min(kChunkBytes, count - done);
+      file.read(reinterpret_cast<char*>(raw.data()),
+                static_cast<std::streamsize>(take));
+      LLM_CHECK_MSG(file.gcount() == take,
+                    path << ": файл оборвался на тензоре " << found.name);
+      for (int64_t i = 0; i < take; ++i) {
+        destination[done + i] =
+            from_fp8(raw[static_cast<std::size_t>(i)], kFp8E4M3);
+      }
+      done += take;
+    }
     return;
   }
 

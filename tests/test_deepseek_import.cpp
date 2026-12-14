@@ -14,11 +14,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "autograd/node.h"
 #include "nn/model.h"
 #include "serialize/hf_config.h"
 #include "serialize/hf_import.h"
@@ -58,6 +61,10 @@ struct Spec {
   double mscale = 0.8;
   double mscale_all = 0.6;
   double theta = 10000.0;
+  // Веса в FP8 с блочными масштабами: размер блока по строкам и столбцам.
+  // Нули — файл не квантован.
+  int64_t block_rows = 0;
+  int64_t block_cols = 0;
 };
 
 std::string number(double value) {
@@ -120,6 +127,12 @@ std::string config_json(const Spec& s) {
         << number(s.mscale) << ", \"mscale_all_dim\": " << number(s.mscale_all)
         << "},\n";
   }
+  if (s.block_rows > 0) {
+    out << "  \"quantization_config\": {\"activation_scheme\": \"dynamic\", "
+           "\"fmt\": \"e4m3\", \"quant_method\": \"fp8\", "
+           "\"weight_block_size\": ["
+        << s.block_rows << ", " << s.block_cols << "]},\n";
+  }
   out << "  \"rope_theta\": " << number(s.theta) << ",\n";
   out << "  \"bos_token_id\": 0,\n";
   out << "  \"eos_token_id\": 1\n";
@@ -167,6 +180,7 @@ class Weights {
     return it->second;
   }
   const std::map<std::string, Raw>& all() const { return all_; }
+  void replace(const std::string& name, const Raw& raw) { all_[name] = raw; }
 
  private:
   uint32_t state_;
@@ -1000,5 +1014,397 @@ LLM_TEST(DeepSeekImport, ImportRefusesModelOfAnotherShape) {
   }
   llm::nn::Model right(read.model, 1);
   llm::serialize::import_hf_weights(file, read, &right);
+  std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// FP8 с блочными масштабами.
+
+namespace {
+
+// Независимое от core/fp8.h разбор E4M3 (знак, 4 бита порядка со смещением 7,
+// 3 бита мантиссы, субнормальные при нулевом порядке; код 0x7F/0xFF — NaN).
+double decode_e4m3(int code) {
+  const int sign = (code >> 7) & 1;
+  const int exponent = (code >> 3) & 15;
+  const int mantissa = code & 7;
+  double value;
+  if (exponent == 0) {
+    value = std::ldexp(static_cast<double>(mantissa), -9);  // m/8 * 2^-6
+  } else {
+    value = std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+  }
+  return sign != 0 ? -value : value;
+}
+
+int encode_e4m3(double value) {
+  int best = 0;
+  double best_distance = 1e300;
+  for (int code = 0; code < 256; ++code) {
+    if ((code & 0x7F) == 0x7F) {
+      continue;  // NaN
+    }
+    const double distance = std::fabs(decode_e4m3(code) - value);
+    if (distance < best_distance) {
+      best_distance = distance;
+      best = code;
+    }
+  }
+  return best;
+}
+
+struct RawEntry {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<unsigned char> bytes;
+};
+
+void write_raw(const std::string& path, const std::vector<RawEntry>& entries) {
+  std::string header = "{";
+  uint64_t offset = 0;
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    header += std::string(i ? "," : "") + "\"" + entries[i].name +
+              "\":{\"dtype\":\"" + entries[i].dtype + "\",\"shape\":[";
+    for (std::size_t a = 0; a < entries[i].shape.size(); ++a) {
+      header += std::string(a ? "," : "") + std::to_string(entries[i].shape[a]);
+    }
+    header += "],\"data_offsets\":[" + std::to_string(offset) + "," +
+              std::to_string(offset + entries[i].bytes.size()) + "]}";
+    offset += entries[i].bytes.size();
+  }
+  header += "}";
+  while (header.size() % 8 != 0) {
+    header.push_back(' ');
+  }
+  std::ofstream out(path.c_str(), std::ios::binary);
+  uint64_t length = header.size();
+  for (int i = 0; i < 8; ++i) {
+    out.put(static_cast<char>((length >> (8 * i)) & 0xFF));
+  }
+  out << header;
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    out.write(reinterpret_cast<const char*>(entries[i].bytes.data()),
+              static_cast<std::streamsize>(entries[i].bytes.size()));
+  }
+}
+
+RawEntry f32_entry(const std::string& name, const Raw& raw) {
+  RawEntry e;
+  e.name = name;
+  e.dtype = "F32";
+  e.shape = raw.shape;
+  for (std::size_t i = 0; i < raw.values.size(); ++i) {
+    const float value = static_cast<float>(raw.values[i]);
+    unsigned char bytes[4];
+    std::memcpy(bytes, &value, 4);
+    e.bytes.insert(e.bytes.end(), bytes, bytes + 4);
+  }
+  return e;
+}
+
+bool is_linear_of_layer(const std::string& name) {
+  const std::string tail = "_proj.weight";
+  return name.find("model.layers.") == 0 && name.size() > tail.size() &&
+         name.compare(name.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// Квантует матрицы слоёв блоками и возвращает те же веса, какими их увидит
+// эталон: значение кода, умноженное на масштаб блока.
+Weights quantize_weights(const Spec& s, const Weights& source,
+                         std::vector<RawEntry>* entries) {
+  Weights seen = source;
+  (void)s;
+  for (std::map<std::string, Raw>::const_iterator it = source.all().begin();
+       it != source.all().end(); ++it) {
+    if (!is_linear_of_layer(it->first)) {
+      entries->push_back(f32_entry(it->first, it->second));
+      continue;
+    }
+    const int64_t rows = it->second.shape[0];
+    const int64_t columns = it->second.shape[1];
+    const int64_t grid_rows = (rows + s.block_rows - 1) / s.block_rows;
+    const int64_t grid_columns = (columns + s.block_cols - 1) / s.block_cols;
+    Raw scales;
+    scales.shape = {grid_rows, grid_columns};
+    RawEntry codes;
+    codes.name = it->first;
+    codes.dtype = "F8_E4M3";
+    codes.shape = it->second.shape;
+    codes.bytes.assign(static_cast<std::size_t>(rows * columns), 0);
+    Raw dequantized = it->second;
+    for (int64_t gr = 0; gr < grid_rows; ++gr) {
+      for (int64_t gc = 0; gc < grid_columns; ++gc) {
+        double amax = 0.0;
+        for (int64_t r = gr * s.block_rows;
+             r < std::min(rows, (gr + 1) * s.block_rows); ++r) {
+          for (int64_t c = gc * s.block_cols;
+               c < std::min(columns, (gc + 1) * s.block_cols); ++c) {
+            amax = std::max(
+                amax, std::fabs(it->second.values[static_cast<std::size_t>(
+                          r * columns + c)]));
+          }
+        }
+        // Масштаб — float, как в файле: эталон обязан видеть то же число.
+        const float scale = static_cast<float>(amax / 448.0 + 1e-30);
+        scales.values.push_back(scale);
+        for (int64_t r = gr * s.block_rows;
+             r < std::min(rows, (gr + 1) * s.block_rows); ++r) {
+          for (int64_t c = gc * s.block_cols;
+               c < std::min(columns, (gc + 1) * s.block_cols); ++c) {
+            const std::size_t at = static_cast<std::size_t>(r * columns + c);
+            const int code = encode_e4m3(it->second.values[at] / scale);
+            codes.bytes[at] = static_cast<unsigned char>(code);
+            dequantized.values[at] =
+                decode_e4m3(code) * static_cast<double>(scale);
+          }
+        }
+      }
+    }
+    entries->push_back(codes);
+    entries->push_back(f32_entry(it->first + "_scale_inv", scales));
+    // Подменяем в копии: Weights не даёт записи, поэтому через get/all нельзя —
+    // воспользуемся отдельной картой.
+    seen.replace(it->first, dequantized);
+  }
+  return seen;
+}
+
+}  // namespace
+
+LLM_TEST(DeepSeekImport, ReadsFp8ValuesAsTheFormatDefines) {
+  // Значения выписаны вручную по определению E4M3: знак, 4 бита порядка со
+  // смещением 7, 3 бита мантиссы.
+  //   0x38 = 0 0111 000 -> 1.0        0x40 = 0 1000 000 -> 2.0
+  //   0x3C = 0 0111 100 -> 1.5        0x30 = 0 0110 000 -> 0.5
+  //   0x7E = 0 1111 110 -> 1.75 * 2^8 = 448 (наибольшее конечное)
+  //   0x01 = 0 0000 001 -> 2^-9       0x08 = 0 0001 000 -> 2^-6
+  //   0xB8 = -1.0                     0x80 = -0
+  //   0x7F — NaN (бесконечности у формата нет)
+  RawEntry e;
+  e.name = "x";
+  e.dtype = "F8_E4M3";
+  e.shape = {2, 6};
+  e.bytes = {0x38, 0x40, 0x3C, 0x30, 0x7E, 0x01,
+             0x08, 0xB8, 0x80, 0x00, 0x7F, 0xFE};
+  const std::string path = "/tmp/llm_fp8_values.safetensors";
+  write_raw(path, {e});
+  const llm::serialize::SafeTensors file =
+      llm::serialize::SafeTensors::load(path);
+  LLM_CHECK(file.dtype("x") == llm::serialize::SafeDtype::kF8E4M3);
+  const llm::Tensor v = file.read("x");
+  const double expect[] = {1.0,      2.0,  1.5,  0.5, 448.0,       0.001953125,
+                           0.015625, -1.0, -0.0, 0.0, 0.0 /*NaN*/, -448.0};
+  for (int i = 0; i < 12; ++i) {
+    if (i == 10) {
+      LLM_CHECK(std::isnan(v.data()[i]));
+    } else {
+      LLM_CHECK_MSG(v.data()[i] == expect[i],
+                    "значение " << i << ": " << v.data()[i]);
+    }
+  }
+  // Минус ноль остаётся минус нулём.
+  LLM_CHECK(std::signbit(v.data()[8]));
+  // Чтение строкой даёт те же значения.
+  const llm::Tensor row = file.read_rows("x", 1, 1);
+  LLM_CHECK(row.data()[1] == -1.0f && row.data()[5] == -448.0f);
+  std::remove(path.c_str());
+}
+
+LLM_TEST(DeepSeekImport, Fp8WeightsWithBlockScalesMatchDequantizedReference) {
+  // Блок несквадратный (4 строки, 8 столбцов) и не делит матрицы: у q_a_proj
+  // 6 строк, у down_proj эксперта 6 столбцов, то есть крайние блоки неполные, и
+  // перепутанные оси блока дали бы другие числа.
+  const uint32_t seeds[] = {21, 22};
+  for (int variant = 0; variant < 2; ++variant) {
+    Spec s;
+    s.block_rows = 4;
+    s.block_cols = 8;
+    if (variant == 1) {
+      s.v3 = false;
+      s.q_rank = 0;
+      s.scale = 1.0;
+      s.shared = 2;
+      s.first_dense = 0;
+    }
+    const Weights w = make_weights(s, seeds[variant]);
+    std::vector<RawEntry> entries;
+    const Weights seen = quantize_weights(s, w, &entries);
+    const std::string path = "/tmp/llm_deepseek_fp8.safetensors";
+    write_raw(path, entries);
+
+    const HfConfig read =
+        llm::serialize::parse_hf_config(config_json(s), "fp8", 16);
+    LLM_CHECK(read.fp8_block_rows == 4 && read.fp8_block_cols == 8);
+    llm::nn::Model model(read.model, 1);
+    const llm::serialize::SafeTensors file =
+        llm::serialize::SafeTensors::load(path);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(file, read, &model);
+    LLM_CHECK_MSG(report.unused.empty(),
+                  "не прочитано " << report.unused.size()
+                                  << ", первый: " << report.unused[0]);
+
+    const llm::Tensor ours =
+        model.forward(kIds, 1, static_cast<int64_t>(kIds.size()))
+            .value()
+            .contiguous();
+    const std::vector<Vec> dequantized =
+        reference_logits(s, seen, kIds, nullptr);
+    const std::vector<Vec> original = reference_logits(s, w, kIds, nullptr);
+    double largest = 0.0;
+    double error = 0.0;
+    double quantization = 0.0;
+    for (std::size_t t = 0; t < dequantized.size(); ++t) {
+      for (std::size_t v = 0; v < dequantized[t].size(); ++v) {
+        largest = std::max(largest, std::fabs(dequantized[t][v]));
+      }
+    }
+    for (std::size_t t = 0; t < dequantized.size(); ++t) {
+      for (std::size_t v = 0; v < dequantized[t].size(); ++v) {
+        error = std::max(error,
+                         std::fabs(ours.data()[t * dequantized[t].size() + v] -
+                                   dequantized[t][v]) /
+                             largest);
+        quantization =
+            std::max(quantization,
+                     std::fabs(original[t][v] - dequantized[t][v]) / largest);
+      }
+    }
+    std::fprintf(stderr,
+                 "  FP8, вариант %d: ошибка против развёрнутого эталона %.2e, "
+                 "сдвиг от квантования %.2e\n",
+                 variant, error, quantization);
+    LLM_CHECK_MSG(error < kTolerance, "ошибка " << error);
+    // Сторож: квантование заметно меняет логиты, то есть сверка выше не
+    // совпала бы случайно с чтением не квантованных весов.
+    LLM_CHECK_MSG(quantization > 50 * kTolerance,
+                  "квантование почти ничего не изменило: " << quantization);
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(DeepSeekImport, Fp8ConfigIsReadAndWhatIsUnknownIsRefused) {
+  Spec s;
+  s.block_rows = 128;
+  s.block_cols = 128;
+  const std::string base = config_json(s);
+  const HfConfig read = llm::serialize::parse_hf_config(base, "fp8", 16);
+  LLM_CHECK(read.fp8_block_rows == 128 && read.fp8_block_cols == 128);
+  // Сторож: без поля файл читается как не квантованный.
+  const HfConfig plain =
+      llm::serialize::parse_hf_config(config_json(Spec()), "p", 16);
+  LLM_CHECK(plain.fp8_block_rows == 0 && plain.fp8_block_cols == 0);
+
+  const struct {
+    const char* what;
+    std::string text;
+  } cases[] = {
+      {"fmt=e5m2", replaced(base, "\"e4m3\"", "\"e5m2\"")},
+      {"другой метод", replaced(base, "\"fp8\"", "\"gptq\"")},
+      {"статические активации", replaced(base, "\"dynamic\"", "\"static\"")},
+      {"масштаб на строку", replaced(base, "[128, 128]", "[128]")},
+      {"нулевой блок", replaced(base, "[128, 128]", "[0, 128]")},
+      {"неизвестное поле", replaced(base, "\"fmt\"", "\"extra\": 1, \"fmt\"")},
+      {"без блока", replaced(base, ", \"weight_block_size\": [128, 128]", "")},
+  };
+  for (std::size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    bool refused = false;
+    try {
+      llm::serialize::parse_hf_config(cases[i].text, "fp8", 16);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    LLM_CHECK_MSG(refused, "не отказано: " << cases[i].what);
+  }
+}
+
+LLM_TEST(DeepSeekImport, Fp8ImportRefusesMissingOrMisshapenScales) {
+  Spec s;
+  s.block_rows = 4;
+  s.block_cols = 8;
+  const Weights w = make_weights(s, 5);
+  std::vector<RawEntry> entries;
+  quantize_weights(s, w, &entries);
+  const HfConfig read =
+      llm::serialize::parse_hf_config(config_json(s), "fp8", 16);
+  const std::string path = "/tmp/llm_deepseek_fp8_bad.safetensors";
+
+  const auto imports = [&](const std::vector<RawEntry>& tensors,
+                           const HfConfig& config) {
+    write_raw(path, tensors);
+    llm::nn::Model model(config.model, 1);
+    const llm::serialize::SafeTensors file =
+        llm::serialize::SafeTensors::load(path);
+    llm::serialize::import_hf_weights(file, config, &model);
+  };
+
+  // Без правок читается.
+  imports(entries, read);
+
+  // Масштабы одной матрицы пропали.
+  std::vector<RawEntry> missing;
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].name != "model.layers.0.self_attn.o_proj.weight_scale_inv") {
+      missing.push_back(entries[i]);
+    }
+  }
+  LLM_CHECK(missing.size() + 1 == entries.size());
+  LLM_EXPECT_THROWS(imports(missing, read));
+
+  // Масштабов на один столбец блоков меньше.
+  std::vector<RawEntry> narrow = entries;
+  for (std::size_t i = 0; i < narrow.size(); ++i) {
+    if (narrow[i].name == "model.layers.0.self_attn.o_proj.weight_scale_inv") {
+      narrow[i].shape[1] -= 1;
+      narrow[i].bytes.resize(narrow[i].bytes.size() -
+                             static_cast<std::size_t>(narrow[i].shape[0]) * 4);
+    }
+  }
+  LLM_EXPECT_THROWS(imports(narrow, read));
+
+  // Файл в FP8, а в описании блока нет.
+  HfConfig unaware = read;
+  unaware.fp8_block_rows = 0;
+  unaware.fp8_block_cols = 0;
+  LLM_EXPECT_THROWS(imports(entries, unaware));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(DeepSeekImport, Fp8GoesIntoInt8OnlyModelThroughScales) {
+  // У модели без float-весов квантованные слоты читаются порциями строк, а
+  // порции масштабов не знают: FP8 обязан идти целым тензором. Если бы он шёл
+  // порциями, в int8 попали бы коды без масштабов — логиты разошлись бы
+  // многократно, а ни падения, ни предупреждения не было бы.
+  Spec s;
+  s.block_rows = 4;
+  s.block_cols = 8;
+  const Weights w = make_weights(s, 31);
+  std::vector<RawEntry> entries;
+  quantize_weights(s, w, &entries);
+  const std::string path = "/tmp/llm_deepseek_fp8_int8.safetensors";
+  write_raw(path, entries);
+  const HfConfig read =
+      llm::serialize::parse_hf_config(config_json(s), "fp8", 16);
+  const llm::serialize::SafeTensors file =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model floating(read.model, 1);
+  llm::serialize::import_hf_weights(file, read, &floating);
+  llm::nn::Model narrow(read.model, 1, llm::nn::WeightStorage::kInt8Only);
+  llm::serialize::import_hf_weights(file, read, &narrow);
+  const int64_t n = static_cast<int64_t>(kIds.size());
+  const llm::Tensor a = floating.forward(kIds, 1, n).value().contiguous();
+  llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor b = narrow.forward(kIds, 1, n).value().contiguous();
+  double largest = 0.0;
+  double worst = 0.0;
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    largest = std::max(largest, static_cast<double>(std::fabs(a.data()[i])));
+  }
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    worst = std::max(worst, std::fabs(a.data()[i] - b.data()[i]) / largest);
+  }
+  std::fprintf(stderr, "  int8-only против float, оба из FP8: %.3e\n", worst);
+  LLM_CHECK_MSG(worst < 6e-2, "разошлись на " << worst);
   std::remove(path.c_str());
 }

@@ -78,6 +78,39 @@ void stream_rows_into(const SafeTensors& file, const std::string& from,
   *values_copied += slot->width * slot->depth;
 }
 
+// Разворачивает FP8: значение, умноженное на масштаб своего блока. Блок —
+// block_rows × block_cols элементов матрицы «выход × вход», крайние блоки
+// могут быть неполными, поэтому число масштабов считается округлением вверх.
+// Форма тензора масштабов сверяется точно: лишняя или недостающая строка
+// масштабов означала бы, что блок взят не тот.
+Tensor dequantize_blocks(const Tensor& values, const Tensor& scales,
+                         int64_t block_rows, int64_t block_cols,
+                         const std::string& name) {
+  LLM_CHECK_MSG(values.rank() == 2,
+                name << ": FP8 с блочными масштабами ожидается у матрицы");
+  const int64_t rows = values.dim(0);
+  const int64_t columns = values.dim(1);
+  const int64_t grid_rows = (rows + block_rows - 1) / block_rows;
+  const int64_t grid_columns = (columns + block_cols - 1) / block_cols;
+  LLM_CHECK_MSG(scales.rank() == 2 && scales.dim(0) == grid_rows &&
+                    scales.dim(1) == grid_columns,
+                name << "_scale_inv: форма в файле не (" << grid_rows << ", "
+                     << grid_columns << ") для матрицы " << rows << "x"
+                     << columns << " и блока " << block_rows << "x"
+                     << block_cols);
+  Tensor out = Tensor::uninitialized(Shape({rows, columns}));
+  const Tensor dense_values = values.contiguous();
+  const Tensor dense_scales = scales.contiguous();
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t c = 0; c < columns; ++c) {
+      out.data()[r * columns + c] =
+          dense_values.data()[r * columns + c] *
+          dense_scales.data()[(r / block_rows) * grid_columns + c / block_cols];
+    }
+  }
+  return out;
+}
+
 // Ищет параметр модели по имени. Имена у нас складываются из префиксов, и
 // опечатка в префиксе дала бы «параметр не найден» на ровном месте, поэтому
 // сообщение показывает, что вообще есть.
@@ -705,6 +738,16 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         "размерности линейного внимания в модели и в config.json расходятся");
   }
 
+  // Блочные масштабы FP8. Тензор в файле, помеченный F8_E4M3, — это значения
+  // без масштаба, и настоящий вес — значение, умноженное на масштаб своего
+  // блока из тензора <имя>_scale_inv формы (ceil(строк / B0), ceil(столбцов /
+  // B1)). Раскладка известна по памяти о файлах DeepSeek, исходник их
+  // собственного разворачивания (weight_dequant) мы не читали. Масштаб лежит
+  // тем же именем с суффиксом, а не рядом по номеру, поэтому его отсутствие —
+  // отказ с именем, а не чтение чужого тензора.
+  const bool blocks_known =
+      config.fp8_block_rows > 0 && config.fp8_block_cols > 0;
+
   // Слоты, а не parameters(): у модели kInt8Only float-весов нет, и каждая
   // линейная матрица, прочитанная ниже, квантуется сразу, не успев стать
   // float-копией модели.
@@ -717,25 +760,49 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 
   // Два способа переноса, которыми описывается почти всё: с
   // транспонированием (линейный слой) и как есть (вектор или таблица строк).
+  // Тензор в float, с развёрнутыми блочными масштабами, если он в FP8. Масштабы
+  // отмечаются использованными, чтобы не попасть в report.unused.
+  const auto is_fp8 = [&](const std::string& name) {
+    return file.dtype(name) == SafeDtype::kF8E4M3;
+  };
+  const auto read_float = [&](const std::string& name) -> Tensor {
+    const Tensor value = file.read(name);
+    if (!is_fp8(name)) {
+      return value;
+    }
+    LLM_CHECK_MSG(blocks_known,
+                  name << ": тензор в F8_E4M3, а в config.json нет "
+                          "quantization_config с weight_block_size — чем "
+                          "умножать, неизвестно");
+    const std::string scale_name = name + "_scale_inv";
+    LLM_CHECK_MSG(file.has(scale_name),
+                  name << ": тензор в F8_E4M3, а масштабов " << scale_name
+                       << " в файле нет");
+    used.push_back(scale_name);
+    return dequantize_blocks(value, file.read(scale_name),
+                             config.fp8_block_rows, config.fp8_block_cols,
+                             name);
+  };
   const auto transposed = [&](const std::string& from, const std::string& to) {
     const nn::NamedParameter* slot = find_parameter(&parameters, to);
-    if (slot->quantized != nullptr && !slot->rows) {
+    // Порционное чтение строк масштабов не знает, поэтому FP8 идёт целиком.
+    if (slot->quantized != nullptr && !slot->rows && !is_fp8(from)) {
       stream_rows_into(file, from, slot, &report.values_copied);
       used.push_back(from);
       return;
     }
-    const Tensor value = file.read(from);
+    const Tensor value = read_float(from);
     copy_into(transpose_matrix(value), slot, from, &report.values_copied);
     used.push_back(from);
   };
   const auto plain = [&](const std::string& from, const std::string& to) {
     const nn::NamedParameter* slot = find_parameter(&parameters, to);
-    if (slot->quantized != nullptr && slot->rows) {
+    if (slot->quantized != nullptr && slot->rows && !is_fp8(from)) {
       stream_rows_into(file, from, slot, &report.values_copied);
       used.push_back(from);
       return;
     }
-    const Tensor value = file.read(from);
+    const Tensor value = read_float(from);
     copy_into(value, slot, from, &report.values_copied);
     used.push_back(from);
   };

@@ -439,9 +439,49 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
     }
   }
 
-  LLM_CHECK_MSG(!root.find("quantization_config").defined(),
-                origin << ": quantization_config. Веса в FP8 с блочными "
-                          "масштабами этим импортом пока не читаются");
+  // Квантование весов FP8. Формат выложенных файлов V3 известен по памяти, а
+  // не по исходнику: веса E4M3, к каждой матрице — тензор <имя>_scale_inv
+  // формы (ceil(строк / B0), ceil(столбцов / B1)), и значение равно
+  // fp8 * scale_inv. Незнакомое в описании — отказ, а не догадка.
+  //
+  // activation_scheme="dynamic" говорит о том, что при выводе у них
+  // квантуются и активации. Мы считаем активации в float, и расхождение с
+  // настоящим выводом будет порядка шага решётки E4M3 на активациях; оно в
+  // README названо, а не скрыто.
+  const JsonValue quantization = take("quantization_config");
+  if (given(quantization)) {
+    LLM_CHECK_MSG(quantization.is_object(),
+                  origin << ": quantization_config не объект");
+    for (std::size_t i = 0; i < quantization.size(); ++i) {
+      const std::string name = quantization.key_at(i);
+      LLM_CHECK_MSG(name == "quant_method" || name == "fmt" ||
+                        name == "activation_scheme" ||
+                        name == "weight_block_size",
+                    origin << ": в quantization_config поле \"" << name
+                           << "\", которого мы не разбираем");
+    }
+    LLM_CHECK_MSG(quantization.field("quant_method").text() == "fp8",
+                  origin << ": quant_method=\""
+                         << quantization.field("quant_method").text()
+                         << "\", а читается только fp8");
+    const JsonValue format = quantization.find("fmt");
+    LLM_CHECK_MSG(
+        !given(format) || format.text() == "e4m3",
+        origin << ": fmt=\"" << format.text() << "\", а читается только e4m3");
+    const JsonValue scheme = quantization.find("activation_scheme");
+    LLM_CHECK_MSG(!given(scheme) || scheme.text() == "dynamic",
+                  origin << ": activation_scheme=\"" << scheme.text()
+                         << "\", а известен только dynamic");
+    const JsonValue block = quantization.find("weight_block_size");
+    LLM_CHECK_MSG(
+        given(block) && block.is_array() && block.size() == 2 &&
+            block.at(0).integer() > 0 && block.at(1).integer() > 0,
+        origin << ": weight_block_size должен быть парой положительных "
+                  "чисел; масштаб на тензор целиком или на строку мы не "
+                  "читаем");
+    result.fp8_block_rows = block.at(0).integer();
+    result.fp8_block_cols = block.at(1).integer();
+  }
 
   for (std::size_t i = 0; i < root.size(); ++i) {
     const std::string name = root.key_at(i);
