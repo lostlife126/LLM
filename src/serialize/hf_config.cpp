@@ -103,6 +103,365 @@ JsonValue rope_parameter(const JsonValue& nested, const JsonValue& root,
   return root.find(name);
 }
 
+// --- DeepSeek ---
+//
+// Читается отдельной функцией, а не ещё одним значением Family. Причина та же,
+// что у Gemma, только резче: у DeepSeek другое внимание (со скрытым
+// представлением), другие имена полей (kv_lora_rank, n_routed_experts,
+// first_k_dense_replace), и общий разбор Llama-подобных семейств, весь
+// построенный на развилках по семейству, пришлось бы пересекать на каждом шагу.
+// Отдельная функция читает только то, что у DeepSeek есть, а всё остальное
+// останавливает загрузку по тому же правилу «неизвестное поле — отказ».
+//
+// Источники: configuration_deepseek_v2.py, configuration_deepseek_v3.py,
+// modeling_deepseek_v2.py, modeling_deepseek_v3.py (transformers),
+// modeling_rope_utils.py. Поля, которые встречаются в выложенных
+// config.json, но в этих классах не объявлены (moe_layer_freq, ep_size,
+// aux_loss_alpha, seq_aux, scoring_func, topk_method у V3,
+// num_nextn_predict_layers, quantization_config), названы здесь по памяти о
+// выложенных файлах, самих файлов у нас нет; ошибка в памяти даст отказ с
+// именем поля, а не молчаливую подмену.
+double yarn_mscale(double scale, double mscale) {
+  // yarn_get_mscale, modeling_rope_utils.py:344-348.
+  return scale <= 1.0 ? 1.0 : 0.1 * mscale * std::log(scale) + 1.0;
+}
+
+HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
+                        int64_t max_seq_len, bool v3) {
+  HfConfig result;
+  nn::ModelConfig& model = result.model;
+  std::vector<std::string> consumed;
+  consumed.push_back("model_type");
+  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.find(name);
+  };
+  const auto require = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.field(name);
+  };
+  const auto integer_or = [&take](const char* name,
+                                  int64_t fallback) -> int64_t {
+    const JsonValue value = take(name);
+    return given(value) ? value.integer() : fallback;
+  };
+
+  const JsonValue architectures = take("architectures");
+  if (architectures.defined() && architectures.is_array() &&
+      architectures.size() > 0) {
+    result.architecture = architectures.at(0).text();
+  }
+
+  model.vocab_size = require("vocab_size").integer();
+  model.d_model = require("hidden_size").integer();
+  model.n_layers = require("num_hidden_layers").integer();
+  model.n_heads = require("num_attention_heads").integer();
+  model.ffn_hidden = require("intermediate_size").integer();
+  const JsonValue eps = take("rms_norm_eps");
+  model.norm_eps = given(eps) ? static_cast<float>(eps.number()) : 1e-6f;
+  // Нормировки сжатого запроса и скрытого ключа у них создаются без eps и
+  // потому всегда с 1e-6 (DeepseekV3RMSNorm(self.q_lora_rank),
+  // modeling_deepseek_v3.py), а у остальных нормировок eps берётся из файла. У
+  // нас eps один на модель, и расходятся они только если файл просит иное.
+  LLM_CHECK_MSG(model.norm_eps == 1e-6f,
+                origin << ": rms_norm_eps=" << model.norm_eps
+                       << ", а нормировки q_a_layernorm и kv_a_layernorm у "
+                          "них всегда с 1e-6, и один eps на модель этого не "
+                          "выражает");
+
+  // Голов ключей и значений у MLA столько же, сколько голов запросов: сжатие
+  // идёт по скрытому представлению, а не по числу голов. Поле есть в файле, и
+  // иное значение означало бы групповое внимание поверх MLA, которого нет ни
+  // в одном их выпуске.
+  const JsonValue kv_heads = take("num_key_value_heads");
+  LLM_CHECK_MSG(!given(kv_heads) || kv_heads.integer() == model.n_heads,
+                origin << ": num_key_value_heads=" << kv_heads.integer()
+                       << " при " << model.n_heads
+                       << " головах запросов. MLA с меньшим числом голов "
+                          "ключей у нас не выражается");
+  model.n_kv_heads = model.n_heads;
+
+  const JsonValue tied = take("tie_word_embeddings");
+  result.tie_embeddings = truthy(tied);
+  model.tie_embeddings = result.tie_embeddings;
+  const JsonValue bos = take("bos_token_id");
+  if (bos.defined() && bos.is_number()) {
+    result.bos_token_id = bos.integer();
+  }
+  const JsonValue eos = take("eos_token_id");
+  if (eos.defined() && eos.is_number()) {
+    result.eos_token_id = eos.integer();
+  }
+
+  model.norm = nn::NormKind::kRmsNorm;
+  model.position = nn::PositionKind::kRope;
+  model.ffn = nn::FfnKind::kSwiGlu;
+  model.post_norm = false;
+  model.z_loss_coef = 0.0f;
+  LLM_CHECK_MSG(max_seq_len > 0, "окно должно быть положительным");
+  model.max_seq_len = max_seq_len;
+
+  const JsonValue activation = take("hidden_act");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "silu" ||
+                    activation.text() == "swish",
+                origin << ": hidden_act=\"" << activation.text()
+                       << "\", а у нас SwiGLU с silu");
+  LLM_CHECK_MSG(!truthy(take("attention_bias")),
+                origin << ": attention_bias=true. У MLA свободные члены "
+                          "стоят у q_a_proj, kv_a_proj_with_mqa и o_proj "
+                          "(modeling_deepseek_v3.py), а у нас у MLA их нет");
+  LLM_CHECK_MSG(!truthy(take("mlp_bias")),
+                origin << ": mlp_bias=true, а у нас линейные слои без "
+                          "свободных членов");
+
+  // --- MLA ---
+
+  model.mla_kv_rank = integer_or("kv_lora_rank", 512);
+  const JsonValue q_rank = take("q_lora_rank");
+  // Явный null — «запрос без сжатия»; отсутствие поля — значение по умолчанию
+  // класса (1536), и различать их нужно: configuration_deepseek_v3.py объявляет
+  // int | None = 1536.
+  model.mla_q_rank = root.find("q_lora_rank").defined()
+                         ? (given(q_rank) ? q_rank.integer() : 0)
+                         : 1536;
+  model.mla_nope_dim = integer_or("qk_nope_head_dim", 128);
+  model.mla_rope_dim = integer_or("qk_rope_head_dim", 64);
+  model.mla_value_dim = integer_or("v_head_dim", 128);
+  const JsonValue head_dim = take("head_dim");
+  LLM_CHECK_MSG(!given(head_dim) || head_dim.integer() == model.mla_rope_dim,
+                origin << ": head_dim=" << head_dim.integer()
+                       << ", а в их классе он равен qk_rope_head_dim="
+                       << model.mla_rope_dim
+                       << " (configuration_deepseek_v3.py, __post_init__)");
+  if (v3) {
+    const JsonValue interleave = take("rope_interleave");
+    LLM_CHECK_MSG(!given(interleave) || truthy(interleave),
+                  origin << ": rope_interleave=false. Каналы поворота лежат "
+                            "половинками, и перестановка весов при чтении "
+                            "для MLA не написана");
+  }
+
+  // --- разреженный FFN ---
+
+  const int64_t experts = integer_or("n_routed_experts", v3 ? 256 : 64);
+  const int64_t shared = integer_or("n_shared_experts", v3 ? 1 : 2);
+  const int64_t expert_width =
+      integer_or("moe_intermediate_size", v3 ? 2048 : 1407);
+  const int64_t first_dense = integer_or("first_k_dense_replace", v3 ? 3 : 0);
+  const JsonValue per_token = take("num_experts_per_tok");
+  LLM_CHECK_MSG(v3 || given(per_token),
+                origin << ": нет num_experts_per_tok (у DeepseekV2Config "
+                          "значения по умолчанию нет)");
+  const int64_t chosen = given(per_token) ? per_token.integer() : 8;
+  const JsonValue scale = take("routed_scaling_factor");
+  const double routed_scale = given(scale) ? scale.number() : (v3 ? 2.5 : 1.0);
+  const JsonValue layer_freq = take("moe_layer_freq");
+  LLM_CHECK_MSG(!given(layer_freq) || layer_freq.integer() == 1,
+                origin << ": moe_layer_freq=" << layer_freq.integer()
+                       << ", а у нас разреженные все слои после плотных");
+  LLM_CHECK_MSG(experts > 0 && first_dense < model.n_layers,
+                origin << ": " << experts << " экспертов и " << first_dense
+                       << " плотных слоёв из " << model.n_layers
+                       << " — разреженных слоёв нет, а «эксперты есть, но ни "
+                          "в одном слое» у нас не выражается");
+
+  const JsonValue method = take("topk_method");
+  const JsonValue scoring = take("scoring_func");
+  const JsonValue n_group = take("n_group");
+  const JsonValue top_group = take("topk_group");
+  if (v3) {
+    // noaux_tc — их единственный способ у V3 (DeepseekV3TopkRouter не читает
+    // поле вовсе); сигмоида — функция оценки.
+    LLM_CHECK_MSG(!given(method) || method.text() == "noaux_tc",
+                  origin << ": topk_method=\"" << method.text()
+                         << "\", а у V3 один способ — noaux_tc");
+    LLM_CHECK_MSG(!given(scoring) || scoring.text() == "sigmoid",
+                  origin << ": scoring_func=\"" << scoring.text()
+                         << "\", а у V3 оценки — сигмоиды");
+    model.moe_sigmoid_router = true;
+    const JsonValue normalize = take("norm_topk_prob");
+    model.moe_normalize_weights = given(normalize) ? truthy(normalize) : true;
+    const int64_t groups = given(n_group) ? n_group.integer() : 8;
+    const int64_t kept = given(top_group) ? top_group.integer() : 4;
+    LLM_CHECK_MSG(groups >= 1 && kept >= 1 && kept <= groups,
+                  origin << ": n_group=" << groups << ", topk_group=" << kept);
+    if (groups > 1) {
+      model.moe_groups = groups;
+      model.moe_top_groups = kept;
+    } else {
+      LLM_CHECK_MSG(kept == 1,
+                    origin << ": topk_group=" << kept << " при одной группе");
+    }
+  } else {
+    // V2: softmax по всем экспертам и просто top-k, без групп и без деления
+    // на сумму (DeepseekV2TopkRouter, ветка greedy). Групповой выбор V2 —
+    // максимум в группе, а не сумма двух лучших, и у нас его нет.
+    LLM_CHECK_MSG(!given(method) || method.text() == "greedy",
+                  origin << ": topk_method=\"" << method.text()
+                         << "\". Групповой выбор V2 (оценка группы — её "
+                            "максимум) у нас не реализован, только greedy");
+    LLM_CHECK_MSG(!given(scoring) || scoring.text() == "softmax",
+                  origin << ": scoring_func=\"" << scoring.text() << "\"");
+    // n_group, topk_group и norm_topk_prob у greedy ничего не значат: код V2
+    // их при greedy не читает (modeling_deepseek_v2.py:98-103, 116).
+    take("norm_topk_prob");
+    model.moe_normalize_weights = false;
+  }
+  // Общий эксперт у DeepSeek складывается без вентиля (V2 и V3). Если общих
+  // экспертов нет, вентилю не к чему относиться, и остаётся значение по
+  // умолчанию.
+  model.moe_shared_gate = shared == 0;
+  model.moe_experts = experts;
+  model.moe_experts_per_token = chosen;
+  model.moe_hidden = expert_width;
+  model.moe_shared_hidden = shared * expert_width;
+  model.moe_period = 1;
+  model.moe_first_dense = first_dense;
+  model.moe_routed_scale = static_cast<float>(routed_scale);
+
+  // Поля, которые у выложенных файлов есть, а вычисления не меняют: обучение
+  // роутера (aux_loss_alpha, seq_aux) и разнесение по устройствам (ep_size).
+  // Число модулей MTP тоже здесь: слой MTP лежит в файле после основных (у V3 —
+  // номер 61), и этим импортом он не читается; он попадёт в report.unused.
+  take("output_router_logits");
+  take("aux_loss_alpha");
+  take("seq_aux");
+  take("ep_size");
+  take("num_nextn_predict_layers");
+  take("num_mtp_layers");
+
+  // --- поворот и растяжение (YaRN) ---
+
+  const JsonValue parameters = take("rope_parameters");
+  const JsonValue scaling_object = take("rope_scaling");
+  LLM_CHECK_MSG(!(given(parameters) && given(scaling_object)),
+                origin << ": заданы и rope_parameters, и rope_scaling");
+  const JsonValue rope = given(parameters) ? parameters : scaling_object;
+  const JsonValue window = take("max_position_embeddings");
+  consumed.push_back("rope_theta");
+
+  std::string rope_type = "default";
+  if (given(rope)) {
+    LLM_CHECK_MSG(rope.is_object(), origin << ": описание поворота не объект");
+    for (std::size_t i = 0; i < rope.size(); ++i) {
+      const std::string name = rope.key_at(i);
+      const bool known =
+          name == "rope_theta" || name == "rope_type" || name == "type" ||
+          name == "factor" || name == "original_max_position_embeddings" ||
+          name == "beta_fast" || name == "beta_slow" || name == "mscale" ||
+          name == "mscale_all_dim" || name == "attention_factor" ||
+          name == "truncate" || name == "partial_rotary_factor";
+      LLM_CHECK_MSG(known, origin << ": в описании поворота поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+    const JsonValue kind = rope.find("rope_type");
+    const JsonValue old_kind = rope.find("type");
+    if (given(kind)) {
+      rope_type = kind.text();
+    } else if (given(old_kind)) {
+      rope_type = old_kind.text();
+    }
+    const JsonValue partial = rope.find("partial_rotary_factor");
+    LLM_CHECK_MSG(!given(partial) || partial.number() == 1.0,
+                  origin << ": partial_rotary_factor у MLA: поворачивается "
+                            "вся часть qk_rope_head_dim");
+  }
+  const JsonValue theta = rope_parameter(rope, root, "rope_theta");
+  model.rope_theta =
+      given(theta) ? static_cast<float>(theta.number()) : 10000.0f;
+
+  if (rope_type != "default") {
+    LLM_CHECK_MSG(rope_type == "yarn",
+                  origin << ": rope_type=\"" << rope_type
+                         << "\", а у DeepSeek мы читаем только yarn");
+    const JsonValue factor = rope.find("factor");
+    LLM_CHECK_MSG(given(factor), origin << ": при yarn не задан factor");
+    model.rope_scaling = ops::RopeScaling::kYarn;
+    model.rope_scaling_factor = static_cast<float>(factor.number());
+    LLM_CHECK_MSG(model.rope_scaling_factor > 0.0f,
+                  origin << ": factor=" << model.rope_scaling_factor);
+    const JsonValue trained = rope.find("original_max_position_embeddings");
+    if (given(trained)) {
+      model.rope_original_max_position = trained.integer();
+    } else {
+      LLM_CHECK_MSG(given(window),
+                    origin << ": нет ни original_max_position_embeddings, ни "
+                              "max_position_embeddings");
+      model.rope_original_max_position = window.integer();
+    }
+    LLM_CHECK_MSG(
+        model.rope_original_max_position > 0,
+        origin << ": обученное окно " << model.rope_original_max_position);
+    const JsonValue truncate = rope.find("truncate");
+    LLM_CHECK_MSG(!given(truncate) || truncate.boolean(),
+                  origin << ": truncate=false");
+    const JsonValue beta_fast = rope.find("beta_fast");
+    const JsonValue beta_slow = rope.find("beta_slow");
+    if (given(beta_fast)) {
+      model.rope_beta_fast = static_cast<float>(beta_fast.number());
+    }
+    if (given(beta_slow)) {
+      model.rope_beta_slow = static_cast<float>(beta_slow.number());
+    }
+
+    // Множитель на cos и sin повёрнутой части. Свой attention_factor, если он
+    // задан; иначе, когда заданы оба mscale и mscale_all_dim, — отношение их
+    // yarn_get_mscale (modeling_rope_utils.py:437-447); иначе нуль, то есть
+    // наш вывод по умолчанию из factor, он же yarn_get_mscale(factor).
+    const JsonValue attention = rope.find("attention_factor");
+    const JsonValue mscale = rope.find("mscale");
+    const JsonValue mscale_all = rope.find("mscale_all_dim");
+    const double f = factor.number();
+    if (given(attention)) {
+      model.rope_attention_factor = static_cast<float>(attention.number());
+    } else if (truthy(mscale) && truthy(mscale_all)) {
+      model.rope_attention_factor =
+          static_cast<float>(yarn_mscale(f, mscale.number()) /
+                             yarn_mscale(f, mscale_all.number()));
+    }
+    // Отдельный множитель на масштаб внимания по ВСЕМ каналам запроса и ключа,
+    // а не только повёрнутым: yarn_apply_mscale,
+    // modeling_rope_utils.py:353-365.
+    if (truthy(mscale_all)) {
+      const double m = yarn_mscale(f, mscale_all.number());
+      model.mla_score_multiplier = static_cast<float>(m * m);
+    }
+  } else if (given(rope)) {
+    const char* const stretch_fields[] = {
+        "factor",           "original_max_position_embeddings",
+        "beta_fast",        "beta_slow",
+        "mscale",           "mscale_all_dim",
+        "attention_factor", "truncate"};
+    for (std::size_t i = 0; i < sizeof(stretch_fields) / sizeof(char*); ++i) {
+      LLM_CHECK_MSG(!given(rope.find(stretch_fields[i])),
+                    origin << ": задано поле \"" << stretch_fields[i]
+                           << "\", но растяжение не выбрано");
+    }
+  }
+
+  LLM_CHECK_MSG(!root.find("quantization_config").defined(),
+                origin << ": quantization_config. Веса в FP8 с блочными "
+                          "масштабами этим импортом пока не читаются");
+
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    if (std::find(consumed.begin(), consumed.end(), name) != consumed.end()) {
+      continue;
+    }
+    if (is_harmless(name)) {
+      result.ignored.push_back(name);
+      continue;
+    }
+    LLM_CHECK_MSG(false,
+                  origin << ": в config.json поле \"" << name
+                         << "\", смысл которого нам неизвестен. Пропустить "
+                            "его молча нельзя: если оно меняет вычисление, "
+                            "модель загрузится и будет выдавать связный мусор");
+  }
+  model.validate();
+  return result;
+}
+
 }  // namespace
 
 HfConfig parse_hf_config(const std::string& text, const std::string& origin,
@@ -161,6 +520,17 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 "(SigLIP), которой у нас нет; у текстового выпуска (например, "
                 "1B) model_type=\"gemma3_text\"");
 
+  LLM_CHECK_MSG(
+      model_type != "deepseek_v32" && model_type != "deepseek_v3_2",
+      origin << ": DeepSeek-V3.2 (model_type=\"" << model_type
+             << "\"). У него разреженное внимание DSA (индексатор и выбор "
+                "top-k позиций), которого у нас нет: без него модель "
+                "считала бы полное внимание там, где обучена на разреженном");
+  if (model_type == "deepseek_v2" || model_type == "deepseek_v3") {
+    return parse_deepseek(root, origin, max_seq_len,
+                          model_type == "deepseek_v3");
+  }
+
   Family family = Family::kLlama;
   // Разреженный ли FFN. Признак отдельный; разбор у объявления Family.
   bool moe = false;
@@ -190,16 +560,17 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   } else if (model_type == "gemma3_text") {
     family = Family::kGemma3;
   } else {
-    LLM_CHECK_MSG(false, origin
-                             << ": model_type=\"" << model_type
-                             << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
-                                "(это же и Qwen2.5), \"qwen3\", "
-                                "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
-                                "\"qwen3_moe\", \"qwen3_5_moe_text\", а также "
-                                "\"gemma\", \"gemma2\" и \"gemma3_text\". "
-                                "Другие семейства отличаются не только именами "
-                                "весов, и принять их по имени значило бы "
-                                "собрать не ту модель");
+    LLM_CHECK_MSG(false,
+                  origin << ": model_type=\"" << model_type
+                         << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
+                            "(это же и Qwen2.5), \"qwen3\", "
+                            "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
+                            "\"qwen3_moe\", \"qwen3_5_moe_text\", а также "
+                            "\"gemma\", \"gemma2\" и \"gemma3_text\", а также "
+                            "\"deepseek_v2\" и \"deepseek_v3\". "
+                            "Другие семейства отличаются не только именами "
+                            "весов, и принять их по имени значило бы "
+                            "собрать не ту модель");
   }
 
   const JsonValue architectures = take("architectures");

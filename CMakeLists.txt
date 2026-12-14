@@ -214,6 +214,7 @@ add_executable(llm_tests
   tests/test_half.cpp
   tests/test_hf.cpp
   tests/test_char_bpe.cpp
+  tests/test_deepseek_import.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
   tests/test_int8.cpp

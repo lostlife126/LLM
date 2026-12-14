@@ -649,7 +649,12 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                                  const HfConfig& config, nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
-  check_layout(shape, "чтение весов");
+  // У DeepSeek своя раскладка имён (внимание со скрытым представлением), и
+  // общая проверка семейств её отвергает: она описывает только выразимое в
+  // обе стороны, а запись DeepSeek не написана. Чтение — отдельно.
+  if (!shape.mla()) {
+    check_layout(shape, "чтение весов");
+  }
   LLM_CHECK_MSG(shape.vocab_size == config.model.vocab_size &&
                     shape.d_model == config.model.d_model &&
                     shape.n_layers == config.model.n_layers &&
@@ -675,7 +680,19 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.moe_hidden == config.model.moe_hidden &&
           shape.moe_shared_hidden == config.model.moe_shared_hidden &&
           shape.moe_period == config.model.moe_period &&
-          shape.moe_normalize_weights == config.model.moe_normalize_weights,
+          shape.moe_normalize_weights == config.model.moe_normalize_weights &&
+          shape.moe_first_dense == config.model.moe_first_dense &&
+          shape.moe_sigmoid_router == config.model.moe_sigmoid_router &&
+          shape.moe_groups == config.model.moe_groups &&
+          shape.moe_top_groups == config.model.moe_top_groups &&
+          shape.moe_routed_scale == config.model.moe_routed_scale &&
+          shape.moe_shared_gate == config.model.moe_shared_gate &&
+          shape.mla_kv_rank == config.model.mla_kv_rank &&
+          shape.mla_q_rank == config.model.mla_q_rank &&
+          shape.mla_nope_dim == config.model.mla_nope_dim &&
+          shape.mla_rope_dim == config.model.mla_rope_dim &&
+          shape.mla_value_dim == config.model.mla_value_dim &&
+          shape.mla_score_multiplier == config.model.mla_score_multiplier,
       "модель собрана с другими развилками, чем описано в "
       "config.json");
   if (shape.full_attention_period != 0) {
@@ -765,6 +782,26 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                 find_parameter(&parameters, to + "conv"), conv,
                 &report.values_copied);
       used.push_back(conv);
+    } else if (shape.mla()) {
+      // Имена и порядок — modeling_deepseek_v3.py:~330-370
+      // (DeepseekV3Attention). Перестановки каналов поворота не нужно:
+      // чередование пар у них то же, что у нас (см. mla_* в ModelConfig), а
+      // оценка зависит только от скалярного произведения, которое не меняется
+      // от того, как переложены каналы поворота, пока они переложены у запроса
+      // и ключа одинаково.
+      const std::string from = source + "self_attn.";
+      const std::string to = target + "attention.";
+      if (shape.mla_q_rank > 0) {
+        transposed(from + "q_a_proj.weight", to + "q_down.weight");
+        plain(from + "q_a_layernorm.weight", to + "q_norm");
+        transposed(from + "q_b_proj.weight", to + "q_up.weight");
+      } else {
+        transposed(from + "q_proj.weight", to + "query.weight");
+      }
+      transposed(from + "kv_a_proj_with_mqa.weight", to + "kv_down.weight");
+      plain(from + "kv_a_layernorm.weight", to + "kv_norm");
+      transposed(from + "kv_b_proj.weight", to + "kv_up.weight");
+      transposed(from + "o_proj.weight", to + "output.weight");
     } else {
       const std::string from = source + "self_attn.";
       const std::string to = target + "attention.";
@@ -846,17 +883,29 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           transposed(from + kFfnMatrices[i].theirs, to + kFfnMatrices[i].ours);
         }
       }
+      if (shape.moe_sigmoid_router) {
+        // Сдвиг выбора экспертов (e_score_correction_bias): вектор длины
+        // «экспертов», лежит рядом с весом роутера, у нас — router_bias.
+        plain(mlp_from + "gate.e_score_correction_bias",
+              mlp_to + "router_bias");
+      }
       if (shape.moe_shared_hidden != 0) {
+        // У DeepSeek общий эксперт во множественном числе (shared_experts) и
+        // без вентиля; у Qwen — в единственном и с сигмоидным вентилем.
+        const std::string shared_name =
+            shape.mla() ? "shared_experts." : "shared_expert.";
         for (std::size_t i = 0;
              i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
-          transposed(mlp_from + "shared_expert." + kFfnMatrices[i].theirs,
+          transposed(mlp_from + shared_name + kFfnMatrices[i].theirs,
                      mlp_to + "shared." + kFfnMatrices[i].ours);
         }
-        // Сигмоидный вентиль общего эксперта: одно число на токен, матрица
-        // (1, d_model) у них. Имя отличается от общего эксперта одной точкой,
-        // и перепутать их легко — у нас разбор этого стоит у MoeMlp::collect.
-        transposed(mlp_from + "shared_expert_gate.weight",
-                   mlp_to + "shared_gate.weight");
+        if (shape.moe_shared_gate) {
+          // Сигмоидный вентиль общего эксперта: одно число на токен, матрица
+          // (1, d_model) у них. Имя отличается от общего эксперта одной точкой,
+          // и перепутать их легко — у нас разбор этого стоит у MoeMlp::collect.
+          transposed(mlp_from + "shared_expert_gate.weight",
+                     mlp_to + "shared_gate.weight");
+        }
       }
     } else {
       for (std::size_t i = 0;
