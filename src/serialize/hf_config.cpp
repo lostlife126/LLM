@@ -596,10 +596,45 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
 HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                          int64_t max_seq_len) {
   const JsonDocument document = JsonDocument::parse(text);
-  const JsonValue root = document.root();
-  LLM_CHECK_MSG(root.is_object(), origin << ": config.json не объект");
+  const JsonValue file_root = document.root();
+  LLM_CHECK_MSG(file_root.is_object(), origin << ": config.json не объект");
+
+  // Модели с изображениями (Qwen2-VL, Qwen2.5-VL, Qwen3-VL): читается только
+  // текстовая часть. Её поля лежат либо в поле text_config (нынешняя выкладка
+  // и Qwen3-VL), либо прямо на верхнем уровне рядом с vision_config (файлы
+  // Qwen2-VL и Qwen2.5-VL прежней выкладки): Qwen2VLConfig при text_config
+  // отсутствующем сам собирает его из плоских полей
+  // (configuration_qwen2_vl.py:169-177). Дальше root — это описание ТЕКСТА.
+  const JsonValue outer_type = file_root.find("model_type");
+  const std::string outer_name =
+      (outer_type.defined() && outer_type.is_string()) ? outer_type.text()
+                                                       : std::string();
+  const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
+                  outer_name == "qwen3_vl";
+  JsonValue root = file_root;
+  bool nested_text = false;
+  if (vl && given(file_root.find("text_config"))) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(root.is_object(), origin << ": text_config не объект");
+    nested_text = true;
+    // Рядом с text_config допустимо только известное: незнакомое поле верхнего
+    // уровня могло бы менять вычисление, и пропустить его молча нельзя.
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known = name == "model_type" || name == "architectures" ||
+                         name == "text_config" || name == "vision_config" ||
+                         name == "image_token_id" || name == "video_token_id" ||
+                         name == "vision_start_token_id" ||
+                         name == "vision_end_token_id" ||
+                         name == "vision_token_id" ||
+                         name == "tie_word_embeddings" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+  }
 
   HfConfig result;
+  result.vision_wrapper = vl;
   nn::ModelConfig& model = result.model;
 
   // Прочитанные поля собираются по ходу, а не выписаны списком в конце:
@@ -623,7 +658,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
 
   const JsonValue type_field = take("model_type");
   const std::string model_type =
-      type_field.defined() ? type_field.text() : std::string();
+      vl ? outer_name
+         : (type_field.defined() ? type_field.text() : std::string());
 
   LLM_CHECK_MSG(
       model_type != "qwen3_5",
@@ -678,6 +714,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   } else if (model_type == "qwen3_5_moe_text") {
     family = Family::kQwen35;
     moe = true;
+  } else if (model_type == "qwen2_vl" || model_type == "qwen2_5_vl") {
+    // Текст Qwen2-VL и Qwen2.5-VL — те же классы, что у Qwen2
+    // (Qwen2VLTextConfig: свободные члены у проекций, окно по
+    // max_window_layers).
+    family = Family::kQwen2;
+  } else if (model_type == "qwen3_vl") {
+    family = Family::kQwen3;
   } else if (model_type == "gemma") {
     family = Family::kGemma;
   } else if (model_type == "gemma2") {
@@ -698,10 +741,25 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                             "собрать не ту модель");
   }
 
-  const JsonValue architectures = take("architectures");
+  const JsonValue architectures =
+      nested_text ? file_root.find("architectures") : take("architectures");
   if (architectures.defined() && architectures.is_array() &&
       architectures.size() > 0) {
     result.architecture = architectures.at(0).text();
+  }
+  if (vl) {
+    // Поля изображений на верхнем уровне плоской выкладки: к тексту они не
+    // относятся, и записываются как пропущенные.
+    const char* const vision_fields[] = {
+        "vision_config",         "image_token_id",      "video_token_id",
+        "vision_start_token_id", "vision_end_token_id", "vision_token_id"};
+    for (std::size_t i = 0;
+         i < sizeof(vision_fields) / sizeof(vision_fields[0]); ++i) {
+      consumed.push_back(vision_fields[i]);
+      if (given(root.find(vision_fields[i]))) {
+        result.ignored.push_back(vision_fields[i]);
+      }
+    }
   }
 
   // --- общая форма ---
@@ -731,7 +789,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // файле весов нет.
   const bool gemma = family == Family::kGemma || family == Family::kGemma2 ||
                      family == Family::kGemma3;
+  // У моделей с изображениями поле бывает и снаружи text_config (там его ищет
+  // нынешний transformers), и внутри (прежние сохранения): связаны, если так
+  // сказано хотя бы в одном из мест (configuration_qwen2_vl.py:184-188).
+  const JsonValue outer_tied =
+      nested_text ? file_root.find("tie_word_embeddings") : JsonValue();
   result.tie_embeddings = given(tied) ? truthy(tied) : gemma;
+  if (given(outer_tied) && truthy(outer_tied)) {
+    result.tie_embeddings = true;
+  }
   model.tie_embeddings = result.tie_embeddings;
 
   // Модули MTP у Qwen3.5: их число задаёт поле mtp_num_hidden_layers, а в
@@ -1395,7 +1461,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
           name == "original_max_position_embeddings" || name == "beta_fast" ||
           name == "beta_slow" || name == "attention_factor" ||
           name == "low_freq_factor" || name == "high_freq_factor" ||
-          name == "truncate";
+          name == "truncate" ||
+          (vl && (name == "mrope_section" || name == "mrope_interleaved"));
       LLM_CHECK_MSG(known, origin << ": в описании поворота поле \"" << name
                                   << "\", которого мы не разбираем. Если это "
                                      "растяжение позиций, то без него модель "
@@ -1410,6 +1477,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       rope_type = kind.text();
     } else if (given(old_kind)) {
       rope_type = old_kind.text();
+    }
+    // «mrope» у Qwen2-VL — прежнее имя обычного приёма с тремя осями позиции
+    // (configuration_qwen2_vl.py:130-131: mrope превращается в default).
+    if (vl && rope_type == "mrope") {
+      rope_type = "default";
     }
 
     // Числа растяжения при обычном повороте ни на что не влияют: их код их
@@ -1443,9 +1515,46 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // Значение по умолчанию у Gemma 3 — миллион для глобальных слоёв
   // (configuration_gemma3.py, default_theta), у остальных семейств — десять
   // тысяч.
-  model.rope_theta = given(theta)
-                         ? static_cast<float>(theta.number())
-                         : (family == Family::kGemma3 ? 1000000.0f : 10000.0f);
+  // Значения по умолчанию, когда в файле основания нет: Gemma 3 и текст
+  // Qwen2-VL / Qwen2.5-VL — миллион (default_theta в их конфигурациях), текст
+  // Qwen3-VL — пятьсот тысяч, остальные — десять тысяч.
+  float default_theta = 10000.0f;
+  if (family == Family::kGemma3 || (vl && family == Family::kQwen2)) {
+    default_theta = 1000000.0f;
+  } else if (vl) {
+    default_theta = 500000.0f;
+  }
+  model.rope_theta =
+      given(theta) ? static_cast<float>(theta.number()) : default_theta;
+
+  // M-RoPE: куски пар координат по осям времени, высоты и ширины. Без
+  // mrope_section в файле действует умолчание кода: [16, 24, 24] у Qwen2-VL и
+  // Qwen2.5-VL, [24, 20, 20] у Qwen3-VL (modeling_*_vl.py: rotary_embedding,
+  // config.rope_parameters.get("mrope_section", ...)). Перемежение — свойство
+  // кода Qwen3-VL, а не поля: recomposition_frequencies там не читает
+  // mrope_interleaved, поэтому у семейства оно включено всегда, у прочих
+  // выключено, и значение в файле на это не влияет.
+  if (vl) {
+    int64_t section[3] = {16, 24, 24};
+    if (outer_name == "qwen3_vl") {
+      section[0] = 24;
+      section[1] = 20;
+      section[2] = 20;
+    }
+    const JsonValue given_section =
+        given(rope_object) ? rope_object.find("mrope_section") : JsonValue();
+    if (given(given_section)) {
+      LLM_CHECK_MSG(given_section.is_array() && given_section.size() == 3,
+                    origin << ": mrope_section должен быть тремя числами");
+      for (std::size_t i = 0; i < 3; ++i) {
+        section[i] = given_section.at(i).integer();
+      }
+    }
+    model.mrope_time = section[0];
+    model.mrope_height = section[1];
+    model.mrope_width = section[2];
+    model.mrope_interleaved = outer_name == "qwen3_vl";
+  }
 
   // Основание слоёв со скользящим окном (Gemma 3). Значение по умолчанию —
   // десять тысяч (rope_local_base_freq, configuration_gemma3.py:154). Если окна

@@ -368,6 +368,24 @@ SafeDtype SafeTensors::dtype(const std::string& name) const {
   return entry(name).dtype;
 }
 
+SafeTensors SafeTensors::with_names(
+    const std::function<std::string(const std::string&)>& rename) const {
+  SafeTensors copy = *this;
+  for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
+    copy.entries_[i].name = rename(entries_[i].name);
+  }
+  for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
+    for (std::size_t j = i + 1; j < copy.entries_.size(); ++j) {
+      LLM_CHECK_MSG(copy.entries_[i].name != copy.entries_[j].name,
+                    label_ << ": после переименования тензоры \""
+                           << entries_[i].name << "\" и \"" << entries_[j].name
+                           << "\" названы одинаково \"" << copy.entries_[i].name
+                           << "\"");
+    }
+  }
+  return copy;
+}
+
 bool SafeTensors::has(const std::string& name) const {
   for (std::size_t i = 0; i < entries_.size(); ++i) {
     if (entries_[i].name == name) {

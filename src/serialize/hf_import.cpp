@@ -690,9 +690,52 @@ std::string our_expert_prefix(int64_t expert) {
 
 }  // namespace
 
+namespace {
+
+bool starts_with(const std::string& text, const char* prefix) {
+  return text.compare(0, std::string(prefix).size(), prefix) == 0;
+}
+
+bool is_vision_tensor(const std::string& name) {
+  return starts_with(name, "visual.") || starts_with(name, "model.visual.");
+}
+
+}  // namespace
+
 HfImportReport import_hf_weights(const SafeTensors& file,
                                  const HfConfig& config, nn::Model* model) {
   LLM_CHECK(model != nullptr);
+  if (config.vision_wrapper) {
+    // Файл модели с изображениями. Текстовая часть названа
+    // model.language_model.X (выкладка нынешнего transformers: Qwen2VLModel
+    // держит visual и language_model, modeling_qwen2_vl.py:835-836) либо
+    // model.X (прежние файлы; их приводит к новому виду правило
+    // Qwen2VLForConditionalGeneration в conversion_mapping.py: «^model(?!\.(
+    // language_model|visual))» -> model.language_model). Рядом лежат visual.* /
+    // model.visual.* — зрительная башня, которой у нас нет. Головы lm_head
+    // имя в обеих выкладках одно.
+    const SafeTensors view =
+        file.with_names([](const std::string& name) -> std::string {
+          if (starts_with(name, "model.language_model.")) {
+            return "model." +
+                   name.substr(std::string("model.language_model.").size());
+          }
+          return name;
+        });
+    HfConfig plain = config;
+    plain.vision_wrapper = false;
+    HfImportReport report = import_hf_weights(view, plain, model);
+    std::vector<std::string> rest;
+    for (std::size_t i = 0; i < report.unused.size(); ++i) {
+      if (is_vision_tensor(report.unused[i])) {
+        ++report.vision_skipped;
+      } else {
+        rest.push_back(report.unused[i]);
+      }
+    }
+    report.unused = rest;
+    return report;
+  }
   const nn::ModelConfig& shape = model->config();
   // У DeepSeek своя раскладка имён (внимание со скрытым представлением), и
   // общая проверка семейств её отвергает: она описывает только выразимое в
@@ -729,6 +772,10 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.mtp_depth == config.model.mtp_depth &&
           shape.dca_chunk_size == config.model.dca_chunk_size &&
           shape.dca_local_size == config.model.dca_local_size &&
+          shape.mrope_time == config.model.mrope_time &&
+          shape.mrope_height == config.model.mrope_height &&
+          shape.mrope_width == config.model.mrope_width &&
+          shape.mrope_interleaved == config.model.mrope_interleaved &&
           shape.moe_first_dense == config.model.moe_first_dense &&
           shape.moe_sigmoid_router == config.model.moe_sigmoid_router &&
           shape.moe_groups == config.model.moe_groups &&
@@ -1521,6 +1568,11 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
+  LLM_CHECK_MSG(!config.mrope(),
+                "описание модели: M-RoPE записывается в config.json моделей "
+                "с изображениями (qwen2_vl, qwen3_vl), а их описания мы не "
+                "пишем — только читаем; писать его в описание qwen2 или qwen3 "
+                "значило бы потерять разведённые оси позиций");
   LLM_CHECK_MSG(config.mtp_depth <= 1,
                 "описание модели: модулей MTP "
                     << config.mtp_depth

@@ -29,6 +29,7 @@
 #define LLM_SERIALIZE_SAFETENSORS_H_
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -87,6 +88,14 @@ class SafeTensors {
   // заставило бы нас открыть файл вне каталога модели, а весь смысл этого
   // формата в том, что чужому файлу не нужно доверять.
   static SafeTensors load_sharded(const std::string& index_path);
+
+  // Копия набора с переименованными тензорами: данные остаются в тех же
+  // файлах, меняются только имена. Нужна читателю файлов, где текстовая
+  // часть лежит под приставкой (model.language_model. у моделей с
+  // изображениями). Два тензора, получивших одно имя, — отказ: какой из двух
+  // настоящий, решать не нам.
+  SafeTensors with_names(
+      const std::function<std::string(const std::string&)>& rename) const;
 
   // Файлы, из которых собран набор, в том порядке, в каком они открывались.
   const std::vector<std::string>& files() const { return paths_; }

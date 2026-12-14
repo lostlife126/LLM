@@ -18,6 +18,9 @@
 #include "nn/mrope.h"
 #include "ops/rope.h"
 #include "serialize/checkpoint.h"
+#include "serialize/hf_config.h"
+#include "serialize/hf_import.h"
+#include "serialize/safetensors.h"
 #include "testing.h"
 
 namespace {
@@ -539,6 +542,282 @@ LLM_TEST(Mrope, CheckpointKeepsConfigAndLogits) {
     for (int64_t i = 0; i < a.numel(); ++i) {
       LLM_CHECK_MSG(a.data()[i] == b.data()[i], "логит " << i);
     }
+    std::remove(path.c_str());
+  }
+}
+
+// --- чтение текстовой части файлов моделей с изображениями ---
+
+namespace {
+
+// Плоская выкладка Qwen2-VL / Qwen2.5-VL: поля текста на верхнем уровне рядом
+// с vision_config и номерами служебных токенов. Размеры малые; head_dim = 12,
+// то есть шесть пар.
+std::string flat_vl_config(const std::string& kind, const std::string& rope,
+                           const std::string& extra) {
+  return std::string(
+             "{\"architectures\":[\"Qwen2VLForConditionalGeneration\"],"
+             "\"model_type\":\"") +
+         kind +
+         "\",\"vocab_size\":16,\"hidden_size\":48,"
+         "\"intermediate_size\":24,\"num_hidden_layers\":2,"
+         "\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+         "\"hidden_act\":\"silu\",\"rms_norm_eps\":1e-06,"
+         "\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,"
+         "\"use_sliding_window\":false,\"max_window_layers\":2,"
+         "\"tie_word_embeddings\":false," +
+         rope +
+         ",\"vision_config\":{\"depth\":2,\"hidden_size\":16},"
+         "\"image_token_id\":15,\"video_token_id\":14,"
+         "\"vision_start_token_id\":13,\"vision_end_token_id\":12" +
+         extra + "}";
+}
+
+const char* kRopeQwen2 =
+    "\"rope_scaling\":{\"type\":\"mrope\",\"mrope_section\":[1,2,3]}";
+
+// Вложенная выкладка Qwen3-VL: текст в text_config.
+std::string nested_vl_config(const std::string& outer_extra) {
+  return std::string(
+             "{\"architectures\":[\"Qwen3VLForConditionalGeneration\"],"
+             "\"model_type\":\"qwen3_vl\",\"image_token_id\":15,"
+             "\"video_token_id\":14,\"vision_start_token_id\":13,"
+             "\"vision_end_token_id\":12,\"tie_word_embeddings\":true,"
+             "\"vision_config\":{\"depth\":2},"
+             "\"text_config\":{\"model_type\":\"qwen3_vl_text\","
+             "\"vocab_size\":16,\"hidden_size\":48,\"intermediate_size\":24,"
+             "\"num_hidden_layers\":2,\"num_attention_heads\":4,"
+             "\"num_key_value_heads\":2,\"head_dim\":12,"
+             "\"hidden_act\":\"silu\",\"rms_norm_eps\":1e-06,"
+             "\"attention_bias\":false,\"max_position_embeddings\":32768,"
+             "\"rope_parameters\":{\"rope_type\":\"default\","
+             "\"rope_theta\":5000000.0,\"mrope_interleaved\":true,"
+             "\"mrope_section\":[3,2,1]}}") +
+         outer_extra + "}";
+}
+
+}  // namespace
+
+LLM_TEST(MropeFiles, FlatLayoutIsReadAsTextWithSections) {
+  for (const char* kind : {"qwen2_vl", "qwen2_5_vl"}) {
+    const llm::serialize::HfConfig config = llm::serialize::parse_hf_config(
+        flat_vl_config(kind, kRopeQwen2, ""), "vl", 16);
+    LLM_CHECK(config.vision_wrapper);
+    LLM_CHECK_EQ(config.model.mrope_time, static_cast<int64_t>(1));
+    LLM_CHECK_EQ(config.model.mrope_height, static_cast<int64_t>(2));
+    LLM_CHECK_EQ(config.model.mrope_width, static_cast<int64_t>(3));
+    LLM_CHECK(!config.model.mrope_interleaved);
+    LLM_CHECK(config.model.attention_qkv_bias);
+    LLM_CHECK(!config.model.qk_norm);
+    LLM_CHECK(config.model.rope_theta == 1000000.0f);
+    LLM_CHECK(!config.tie_embeddings);
+    LLM_CHECK_EQ(config.architecture,
+                 std::string("Qwen2VLForConditionalGeneration"));
+    // Поля изображений записаны как пропущенные, а не потеряны молча.
+    LLM_CHECK(std::find(config.ignored.begin(), config.ignored.end(),
+                        "vision_config") != config.ignored.end());
+  }
+}
+
+LLM_TEST(MropeFiles, NestedLayoutIsReadWithInterleavingAndOuterTie) {
+  const llm::serialize::HfConfig config =
+      llm::serialize::parse_hf_config(nested_vl_config(""), "vl3", 16);
+  LLM_CHECK(config.vision_wrapper);
+  LLM_CHECK_EQ(config.model.mrope_time, static_cast<int64_t>(3));
+  LLM_CHECK_EQ(config.model.mrope_height, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.model.mrope_width, static_cast<int64_t>(1));
+  // Перемежение — свойство кода Qwen3-VL и поля mrope_interleaved не требует.
+  LLM_CHECK(config.model.mrope_interleaved);
+  LLM_CHECK(config.model.qk_norm);
+  LLM_CHECK(!config.model.attention_qkv_bias);
+  LLM_CHECK(config.model.rope_theta == 5000000.0f);
+  // tie_word_embeddings стоит снаружи text_config.
+  LLM_CHECK(config.tie_embeddings);
+  LLM_CHECK(config.model.tie_embeddings);
+  LLM_CHECK_EQ(config.architecture,
+               std::string("Qwen3VLForConditionalGeneration"));
+}
+
+LLM_TEST(MropeFiles, DefaultsRefusalsAndPlainFamilies) {
+  // Без mrope_section и без rope_theta: умолчания кода. Голова 128 (1024/8),
+  // 64 пары — ровно 16+24+24.
+  const std::string tiny_head =
+      "{\"model_type\":\"qwen2_5_vl\",\"vocab_size\":16,\"hidden_size\":1024,"
+      "\"intermediate_size\":24,\"num_hidden_layers\":1,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":2,"
+      "\"rms_norm_eps\":1e-06,\"vision_config\":{}}";
+  const llm::serialize::HfConfig defaults =
+      llm::serialize::parse_hf_config(tiny_head, "vl", 16);
+  LLM_CHECK_EQ(defaults.model.mrope_time, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(defaults.model.mrope_height, static_cast<int64_t>(24));
+  LLM_CHECK_EQ(defaults.model.mrope_width, static_cast<int64_t>(24));
+  LLM_CHECK(defaults.model.rope_theta == 1000000.0f);
+
+  const auto parse = [](const std::string& text) {
+    return llm::serialize::parse_hf_config(text, "vl", 16);
+  };
+  // Умолчания Qwen3-VL: [24, 20, 20], основание пятьсот тысяч, перемежение.
+  const std::string qwen3_default =
+      "{\"model_type\":\"qwen3_vl\",\"text_config\":{\"vocab_size\":16,"
+      "\"hidden_size\":1024,\"intermediate_size\":24,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":8,"
+      "\"num_key_value_heads\":2,\"head_dim\":128,"
+      "\"rms_norm_eps\":1e-06},\"vision_config\":{}}";
+  const llm::serialize::HfConfig q3 =
+      llm::serialize::parse_hf_config(qwen3_default, "vl3", 16);
+  LLM_CHECK_EQ(q3.model.mrope_time, static_cast<int64_t>(24));
+  LLM_CHECK_EQ(q3.model.mrope_height, static_cast<int64_t>(20));
+  LLM_CHECK_EQ(q3.model.mrope_width, static_cast<int64_t>(20));
+  LLM_CHECK(q3.model.mrope_interleaved);
+  LLM_CHECK(q3.model.rope_theta == 500000.0f);
+
+  // Сумма кусков не равна числу пар (по умолчанию 64 против шести).
+  LLM_EXPECT_THROWS(parse(flat_vl_config("qwen2_vl", "\"x\":1", "")));
+  // Три числа обязательны.
+  LLM_EXPECT_THROWS(parse(flat_vl_config(
+      "qwen2_vl", "\"rope_scaling\":{\"mrope_section\":[3,3]}", "")));
+  LLM_EXPECT_THROWS(parse(flat_vl_config(
+      "qwen2_vl", "\"rope_scaling\":{\"mrope_section\":[1,2,1,2]}", "")));
+  // Незнакомое поле верхнего уровня плоской выкладки и рядом с text_config.
+  LLM_EXPECT_THROWS(
+      parse(flat_vl_config("qwen2_vl", kRopeQwen2, ",\"mystery\":1")));
+  LLM_EXPECT_THROWS(parse(nested_vl_config(",\"mystery\":1")));
+  // Родственные типы, которых мы не читаем.
+  LLM_EXPECT_THROWS(
+      parse("{\"model_type\":\"qwen3_vl_moe\",\"vocab_size\":16,\"hidden_"
+            "size\":48}"));
+  // mrope_section у обычного qwen2 по-прежнему не принимается: поле осмысленно
+  // только вместе с позициями изображений.
+  const std::string plain =
+      "{\"model_type\":\"qwen2\",\"vocab_size\":16,\"hidden_size\":48,"
+      "\"intermediate_size\":24,\"num_hidden_layers\":2,"
+      "\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+      "\"rms_norm_eps\":1e-06,\"rope_scaling\":{\"mrope_section\":[1,2,3]}}";
+  LLM_EXPECT_THROWS(parse(plain));
+  // Записать описание M-RoPE в config.json qwen2/qwen3 нельзя: ось позиции
+  // потерялась бы.
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(mrope_config(false)));
+}
+
+LLM_TEST(MropeFiles, WeightsAreReadFromBothPrefixesAndVisionIsSkipped) {
+  for (int kind = 0; kind < 2; ++kind) {
+    const llm::serialize::HfConfig config =
+        kind == 0
+            ? llm::serialize::parse_hf_config(
+                  flat_vl_config("qwen2_vl", kRopeQwen2, ""), "vl", 16)
+            : llm::serialize::parse_hf_config(nested_vl_config(""), "vl3", 16);
+    llm::nn::Model source(config.model, 9191);
+    std::vector<llm::nn::NamedParameter> weights = source.parameters();
+    fill_all(&weights, 5000, 1.5f);
+    const MropeLayout layout = llm::nn::mrope_layout(sample_segments());
+    const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8, 6};
+    const llm::Tensor before =
+        source
+            .forward(ids, 1, 9, 0, nullptr, nullptr, nullptr, &layout.positions)
+            .value()
+            .contiguous();
+    const std::vector<llm::serialize::NamedTensor> plain =
+        llm::serialize::export_hf_weights(&source);
+
+    // Три вида одного файла: прежняя выкладка, нынешняя и их смесь не нужна —
+    // смесь должна отвергаться.
+    for (int layout_kind = 0; layout_kind < 3; ++layout_kind) {
+      std::vector<llm::serialize::NamedTensor> file;
+      for (std::size_t i = 0; i < plain.size(); ++i) {
+        llm::serialize::NamedTensor tensor = plain[i];
+        const bool inner = tensor.name.compare(0, 6, "model.") == 0;
+        if (inner && layout_kind >= 1) {
+          tensor.name = "model.language_model." + tensor.name.substr(6);
+        }
+        file.push_back(tensor);
+      }
+      const char* vision_names[2] = {
+          layout_kind == 0 ? "visual.blocks.0.attn.qkv.weight"
+                           : "model.visual.blocks.0.attn.qkv.weight",
+          layout_kind == 0 ? "visual.merger.mlp.0.bias"
+                           : "model.visual.merger.mlp.0.bias"};
+      for (int v = 0; v < 2; ++v) {
+        llm::serialize::NamedTensor tower;
+        tower.name = vision_names[v];
+        tower.value = llm::Tensor::zeros(llm::Shape({2, 3}));
+        file.push_back(tower);
+      }
+      if (layout_kind == 2) {
+        // Тот же тензор под обоими именами: какой настоящий — неизвестно.
+        llm::serialize::NamedTensor twin = plain[0];
+        file.push_back(twin);
+      }
+      const std::string path = "/tmp/llm_mrope_vl.safetensors";
+      llm::serialize::write_safetensors(path, file);
+      const llm::serialize::SafeTensors loaded =
+          llm::serialize::SafeTensors::load(path);
+      llm::nn::Model restored(config.model, 1);
+      if (layout_kind == 2) {
+        LLM_EXPECT_THROWS(
+            llm::serialize::import_hf_weights(loaded, config, &restored));
+        std::remove(path.c_str());
+        continue;
+      }
+      const llm::serialize::HfImportReport report =
+          llm::serialize::import_hf_weights(loaded, config, &restored);
+      LLM_CHECK_EQ(report.vision_skipped, static_cast<int64_t>(2));
+      LLM_CHECK_MSG(
+          report.unused.empty(),
+          "не прочитано: " << report.unused.size() << " тензоров, "
+                           << (report.unused.empty() ? std::string()
+                                                     : report.unused[0]));
+      const llm::Tensor after = restored
+                                    .forward(ids, 1, 9, 0, nullptr, nullptr,
+                                             nullptr, &layout.positions)
+                                    .value()
+                                    .contiguous();
+      for (int64_t i = 0; i < before.numel(); ++i) {
+        LLM_CHECK_MSG(before.data()[i] == after.data()[i],
+                      "логит " << i << ", выкладка " << layout_kind);
+      }
+      std::remove(path.c_str());
+    }
+
+    // Модели, расходящиеся с описанием только разметкой осей, тоже не
+    // подходят: размеры весов те же, и молча загрузилось бы.
+    for (int skew = 0; skew < 4; ++skew) {
+      llm::nn::ModelConfig other = config.model;
+      if (skew == 0) {
+        other.mrope_interleaved = !other.mrope_interleaved;
+      } else if (skew == 1) {
+        std::swap(other.mrope_time, other.mrope_height);
+      } else if (skew == 2) {
+        std::swap(other.mrope_height, other.mrope_width);
+      } else {
+        std::swap(other.mrope_time, other.mrope_width);
+      }
+      if (skew > 0 && other == config.model) {
+        continue;  // куски равны, перестановка ничего не меняет
+      }
+      other.validate();
+      llm::nn::Model skewed(other, 1);
+      const std::string skew_path = "/tmp/llm_mrope_vl3.safetensors";
+      llm::serialize::write_safetensors(skew_path, plain);
+      const llm::serialize::SafeTensors skew_file =
+          llm::serialize::SafeTensors::load(skew_path);
+      LLM_EXPECT_THROWS(
+          llm::serialize::import_hf_weights(skew_file, config, &skewed));
+      std::remove(skew_path.c_str());
+    }
+
+    // Модель, собранная без M-RoPE, к такому описанию не подходит.
+    llm::nn::ModelConfig wrong = config.model;
+    wrong.mrope_time = 0;
+    wrong.mrope_height = 0;
+    wrong.mrope_width = 0;
+    wrong.mrope_interleaved = false;
+    llm::nn::Model plain_model(wrong, 1);
+    const std::string path = "/tmp/llm_mrope_vl2.safetensors";
+    llm::serialize::write_safetensors(path, plain);
+    const llm::serialize::SafeTensors loaded =
+        llm::serialize::SafeTensors::load(path);
+    LLM_EXPECT_THROWS(
+        llm::serialize::import_hf_weights(loaded, config, &plain_model));
     std::remove(path.c_str());
   }
 }
