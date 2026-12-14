@@ -450,7 +450,7 @@ Layout check_gemma(const nn::ModelConfig& shape, const char* what) {
   return Layout::kGemma3;
 }
 
-Layout check_layout(const nn::ModelConfig& shape, const char* what) {
+Layout check_layout_core(const nn::ModelConfig& shape, const char* what) {
   // GeGLU — признак Gemma; все остальные раскладки читают только SwiGLU.
   if (shape.ffn == nn::FfnKind::kGeGlu) {
     return check_gemma(shape, what);
@@ -460,12 +460,6 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
                     shape.ffn == nn::FfnKind::kSwiGlu && !shape.post_norm,
                 what << ": чужая раскладка описывает только RMS-нормировку, "
                         "поворот позиций, SwiGLU и нормировку ПЕРЕД подслоем");
-  // Модули MTP в описаниях выразимых семейств не живут: у Qwen3-Next и Qwen3.5
-  // их веса лежат под префиксом mtp и при загрузке пропускаются, у DeepSeek —
-  // слоем после основных. Записать их нечем, а молча выбросить значило бы
-  // отдать модель без того, что она обучала.
-  LLM_CHECK_MSG(shape.mtp_depth == 0,
-                what << ": модули MTP в чужой раскладке пока не выражаются");
   // Внимание со скрытым представлением — DeepSeek, а чтения и записи его
   // описания у нас пока нет: имена тензоров и раскладка отличаются от всех
   // выразимых семейств, и притвориться Llama значило бы описать другую
@@ -562,6 +556,19 @@ Layout check_layout(const nn::ModelConfig& shape, const char* what) {
               "прочитав такой файл, мы получили бы не ту модель, которую "
               "записывали");
   return Layout::kLlama;
+}
+
+// Раскладка модели и допустимость модулей MTP в ней. Модули MTP читаются и
+// пишутся только у Qwen3.5 (под префиксом mtp, как у vLLM: qwen3_5_mtp.py) и у
+// DeepSeek в отдельной раскладке MLA; у остальных семейств им негде лежать, а
+// молча выбросить их значило бы отдать модель без того, что она обучала.
+Layout check_layout(const nn::ModelConfig& shape, const char* what) {
+  const Layout layout = check_layout_core(shape, what);
+  LLM_CHECK_MSG(shape.mtp_depth == 0 || layout == Layout::kQwen35,
+                what << ": модули MTP в чужой раскладке выражаются только у "
+                        "Qwen3.5 (и у DeepSeek, отдельно): у прочих "
+                        "семейств для них нет ни поля, ни тензоров");
+  return layout;
 }
 
 // Сколько первых координат головы поворачивается. Ноль в поле означает всю
@@ -1027,23 +1034,37 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                  shape.layer_is_sparse(layer));
   }
 
-  // Модули MTP (DeepSeek-V3): слой с номером n_layers + глубина - 1, и весь он
+  // Модули MTP (DeepSeek-V3 и Qwen3.5): у DeepSeek слой с номером n_layers +
+  // глубина - 1, и весь он
   // лежит в файле под этим номером. Состав — по vLLM (deepseek_mtp.py:71-139 и
   // _rewrite_spec_layer_name): enorm, hnorm, eh_proj (d x 2d, эмбеддинг
   // первым), блок слоя, shared_head.norm. Сам исходник DeepSeek мы не читали.
   for (int64_t depth = 1; depth <= shape.mtp_depth; ++depth) {
+    // Две раскладки. DeepSeek: слой с номером n_layers + глубина - 1 несёт и
+    // блок, и свои нормировки со склейкой. Qwen3.5 (qwen3_5_mtp.py): блок лежит
+    // под mtp.layers.<глубина - 1>, а склейка fc и три нормировки у модулей
+    // ОБЩИЕ — один набор на все глубины; у нас у каждого модуля свой, и общий
+    // набор читается в каждый.
+    const bool deepseek = shape.mla();
     const int64_t source_layer = shape.n_layers + depth - 1;
-    const std::string source = layer_prefix(source_layer);
+    const std::string source =
+        deepseek ? layer_prefix(source_layer)
+                 : "mtp.layers." + std::to_string(depth - 1) + ".";
+    const std::string head = deepseek ? source : std::string("mtp.");
     const std::string target = "mtp" + std::to_string(depth) + ".";
-    plain(source + "enorm.weight", target + "embed_norm.weight");
-    plain(source + "hnorm.weight", target + "hidden_norm.weight");
-    plain(source + "shared_head.norm.weight", target + "out_norm.weight");
+    plain(head + (deepseek ? "enorm.weight" : "pre_fc_norm_embedding.weight"),
+          target + "embed_norm.weight");
+    plain(head + (deepseek ? "hnorm.weight" : "pre_fc_norm_hidden.weight"),
+          target + "hidden_norm.weight");
+    plain(head + (deepseek ? "shared_head.norm.weight" : "norm.weight"),
+          target + "out_norm.weight");
 
     // eh_proj — одна матрица (d, 2d) на склейке [эмбеддинг, состояние]. У нас
     // две матрицы d x d, сумма результатов которых равна ей (см. MtpModule), и
     // хранятся они (вход, выход): каждая половина столбцов файла — это
     // транспонированная наша.
-    const std::string joined_name = source + "eh_proj.weight";
+    const std::string joined_name =
+        head + (deepseek ? "eh_proj.weight" : "fc.weight");
     const Tensor joined = read_float(joined_name).contiguous();
     const int64_t d = shape.d_model;
     LLM_CHECK_MSG(
@@ -1072,6 +1093,9 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // Совпадение проверяется, а не предполагается: расходящаяся копия значила
     // бы, что модуль обучен на другой голове, и подмена её общей — тихая
     // потеря.
+    if (!deepseek) {
+      continue;  // у Qwen своей таблицы и головы у модуля нет
+    }
     const auto must_equal_main = [&](const std::string& copy,
                                      const std::string& main_name) {
       if (!file.has(copy)) {
@@ -1122,6 +1146,12 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
   check_layout(shape, "запись весов");
+  LLM_CHECK_MSG(shape.mtp_depth <= 1, "запись весов: модулей MTP "
+                                          << shape.mtp_depth
+                                          << ", а у Qwen3.5 склейка fc и "
+                                             "нормировки общие на все модули, "
+                                             "и у нас у каждого свои — "
+                                             "записать несколько нечем");
 
   std::vector<nn::NamedParameter> parameters = model->parameters();
   const int64_t head_dim = shape.head_dim();
@@ -1163,16 +1193,15 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
 
   plain("token_embedding", "model.embed_tokens.weight");
 
-  for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
-    const std::string destination = layer_prefix(layer);
-    std::ostringstream ours;
-    ours << "block." << layer << ".";
-    const std::string source = ours.str();
-
+  // Блок слоя; тот же набор тензоров лежит и у основных слоёв, и у блока модуля
+  // MTP (см. одноимённую функцию при чтении).
+  const auto export_block = [&](const std::string& destination,
+                                const std::string& source, nn::LayerKind kind,
+                                bool sparse) {
     plain(source + "attention_norm.weight",
           destination + "input_layernorm.weight");
 
-    if (shape.layer_kind(layer) == nn::LayerKind::kLinearAttention) {
+    if (kind == nn::LayerKind::kLinearAttention) {
       const std::string from = source + "linear_attention.";
       const std::string to = destination + "linear_attn.";
       for (std::size_t i = 0;
@@ -1240,7 +1269,7 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     }
 
     const std::string mlp_to = destination + "mlp.";
-    if (shape.layer_is_sparse(layer)) {
+    if (sparse) {
       const std::string mlp_from = source + "moe.";
       transposed(mlp_from + "router.weight", mlp_to + "gate.weight");
       for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
@@ -1267,6 +1296,40 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
                    mlp_to + kFfnMatrices[i].theirs);
       }
     }
+  };
+
+  for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
+    std::ostringstream ours;
+    ours << "block." << layer << ".";
+    export_block(layer_prefix(layer), ours.str(), shape.layer_kind(layer),
+                 shape.layer_is_sparse(layer));
+  }
+
+  // Модуль MTP Qwen3.5 (qwen3_5_mtp.py): fc (d, 2d) на склейке [эмбеддинг,
+  // состояние], три нормировки и один блок полного внимания под
+  // mtp.layers.0. Обратное тому, что делает чтение.
+  if (shape.mtp_depth == 1) {
+    const std::string target = "mtp1.";
+    plain(target + "embed_norm.weight", "mtp.pre_fc_norm_embedding.weight");
+    plain(target + "hidden_norm.weight", "mtp.pre_fc_norm_hidden.weight");
+    plain(target + "out_norm.weight", "mtp.norm.weight");
+    const int64_t d = shape.d_model;
+    const Tensor from_embedding = take(target + "from_embedding.weight");
+    const Tensor from_hidden = take(target + "from_hidden.weight");
+    NamedTensor joined;
+    joined.name = "mtp.fc.weight";
+    joined.value = Tensor::uninitialized(Shape({d, 2 * d}));
+    for (int64_t out_channel = 0; out_channel < d; ++out_channel) {
+      for (int64_t in_channel = 0; in_channel < d; ++in_channel) {
+        joined.value.data()[out_channel * 2 * d + in_channel] =
+            from_embedding.contiguous().data()[in_channel * d + out_channel];
+        joined.value.data()[out_channel * 2 * d + d + in_channel] =
+            from_hidden.contiguous().data()[in_channel * d + out_channel];
+      }
+    }
+    out.push_back(joined);
+    export_block("mtp.layers.0.", target + "block.", nn::LayerKind::kAttention,
+                 shape.layer_is_sparse(shape.n_layers));
   }
 
   plain("final_norm.weight", "model.norm.weight");
@@ -1451,6 +1514,10 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
+  LLM_CHECK_MSG(config.mtp_depth <= 1,
+                "описание модели: модулей MTP "
+                    << config.mtp_depth
+                    << ", а записать можно один (см. export_hf_weights)");
   if (is_gemma(layout)) {
     return gemma_config_json(config, layout);
   }
@@ -1574,6 +1641,12 @@ std::string hf_config_json(const nn::ModelConfig& config) {
     out << "],\n";
   }
   out << "  \"model_type\": \"" << type_name << "\",\n";
+  if (layout == Layout::kQwen35 && config.mtp_depth > 0) {
+    // Число модулей: поле зовётся так у vLLM (qwen3_5_mtp.py:
+    // getattr(config, "mtp_num_hidden_layers", 1)); в классе transformers его
+    // нет вовсе, и этого вида записи мы исходником класса не подтвердили.
+    out << "  \"mtp_num_hidden_layers\": " << config.mtp_depth << ",\n";
+  }
   if (moe && !hybrid) {
     out << "  \"norm_topk_prob\": "
         << (config.moe_normalize_weights ? "true" : "false") << ",\n";

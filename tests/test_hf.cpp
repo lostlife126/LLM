@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "autograd/node.h"
+#include "autograd/ops.h"
 #include "nn/kv_cache.h"
 #include "nn/model.h"
 #include "ops/rope.h"
@@ -4035,4 +4036,297 @@ LLM_TEST(Hf, RouterFieldsOfDeepSeekAreRefusedByQwenLayouts) {
   ungated.moe_shared_gate = false;
   ungated.validate();
   LLM_EXPECT_THROWS(llm::serialize::hf_config_json(ungated));
+}
+
+// ---------------------------------------------------------------------------
+// Модули MTP у Qwen3.5.
+
+namespace {
+
+llm::nn::ModelConfig small_qwen_mtp(bool moe, int64_t depth = 1) {
+  llm::nn::ModelConfig config = moe ? small_qwen35_moe() : small_qwen();
+  config.mtp_depth = depth;
+  config.mtp_loss_coef = 0.3f;
+  config.validate();
+  return config;
+}
+
+const llm::Tensor* find_parameter_value(llm::nn::Model* model,
+                                        const std::string& name) {
+  static std::vector<llm::nn::NamedParameter> keep;
+  keep = model->parameters();
+  for (std::size_t i = 0; i < keep.size(); ++i) {
+    if (keep[i].name == name) {
+      return &keep[i].value->value();
+    }
+  }
+  return nullptr;
+}
+
+// Состояние модуля номер depth после его нормировки и логиты: по тому же
+// выравниванию, что и в обучении (в позиции i токен i + depth).
+std::vector<float> mtp_logits(const llm::nn::Model& model,
+                              const std::vector<int32_t>& ids) {
+  const int64_t length = static_cast<int64_t>(ids.size());
+  llm::autograd::Var previous = model.hidden_states(ids, 1, length);
+  std::vector<float> out;
+  for (int64_t depth = 1; depth <= model.config().mtp_depth; ++depth) {
+    const int64_t cut = length - depth;
+    const std::vector<int32_t> shifted(ids.begin() + depth, ids.end());
+    previous = model.mtp_hidden(
+        depth, llm::autograd::slice(previous, 1, 0, cut), shifted, 1, cut);
+    const llm::Tensor logits =
+        model.output_logits(previous).value().contiguous();
+    out.insert(out.end(), logits.data(), logits.data() + logits.numel());
+  }
+  return out;
+}
+
+}  // namespace
+
+LLM_TEST(Hf, Qwen35MtpSurvivesRoundTripThroughForeignLayout) {
+  for (int variant = 0; variant < 2; ++variant) {
+    const llm::nn::ModelConfig config = small_qwen_mtp(variant == 1);
+    llm::nn::Model source(config, 4242);
+    scatter_parameters(&source, 90210 + static_cast<std::uint32_t>(variant));
+    const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+    const llm::autograd::NoGradGuard no_grad;
+    const std::vector<float> before = mtp_logits(source, ids);
+
+    const std::string path = "/tmp/llm_hf_qwen_mtp.safetensors";
+    llm::serialize::write_safetensors(
+        path, llm::serialize::export_hf_weights(&source));
+    HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+    // Описание объявляет модуль, но не включает его.
+    LLM_CHECK(read.mtp_modules_in_file == 1 && read.model.mtp_depth == 0);
+    llm::serialize::request_mtp(&read, 1, 0.3f);
+    LLM_CHECK(read.model == config);
+
+    llm::nn::Model restored(read.model, 1);
+    const SafeTensors file = SafeTensors::load(path);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(file, read, &restored);
+    LLM_CHECK(report.unused.empty());
+    LLM_CHECK_EQ(report.values_copied, source.parameter_count());
+    const std::vector<float> after = mtp_logits(restored, ids);
+    LLM_CHECK(before.size() == after.size() && !before.empty());
+    float spread = 0.0f;
+    for (std::size_t i = 0; i < before.size(); ++i) {
+      LLM_CHECK_MSG(before[i] == after[i], "логит модуля " << i);
+      spread = std::max(spread, std::fabs(before[i] - before[0]));
+    }
+    LLM_CHECK_MSG(spread > 1e-3f, "логиты модуля почти одинаковы");
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Hf, Qwen35MtpNamesAndFcHalvesAreAsInTheirLoader) {
+  // Имена и порядок половин fc — по vLLM (qwen3_5_mtp.py:70-165): mtp.fc
+  // (d, 2d) на склейке [эмбеддинг, состояние], mtp.pre_fc_norm_embedding,
+  // mtp.pre_fc_norm_hidden, mtp.norm и блок полного внимания под
+  // mtp.layers.0. Ожидание выписано вручную.
+  const llm::nn::ModelConfig config = small_qwen_mtp(false);
+  llm::nn::Model source(config, 4243);
+  scatter_parameters(&source, 77);
+  std::vector<NamedTensor> exported =
+      llm::serialize::export_hf_weights(&source);
+  std::vector<std::string> mtp;
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    if (exported[i].name.compare(0, 4, "mtp.") == 0) {
+      mtp.push_back(exported[i].name);
+    }
+  }
+  const char* const expected[] = {
+      "mtp.fc.weight",
+      "mtp.pre_fc_norm_embedding.weight",
+      "mtp.pre_fc_norm_hidden.weight",
+      "mtp.norm.weight",
+      "mtp.layers.0.input_layernorm.weight",
+      "mtp.layers.0.post_attention_layernorm.weight",
+      "mtp.layers.0.self_attn.q_proj.weight",
+      "mtp.layers.0.self_attn.k_proj.weight",
+      "mtp.layers.0.self_attn.v_proj.weight",
+      "mtp.layers.0.self_attn.o_proj.weight",
+      "mtp.layers.0.self_attn.q_norm.weight",
+      "mtp.layers.0.self_attn.k_norm.weight",
+      "mtp.layers.0.mlp.gate_proj.weight",
+      "mtp.layers.0.mlp.up_proj.weight",
+      "mtp.layers.0.mlp.down_proj.weight",
+  };
+  LLM_CHECK_EQ(mtp.size(), sizeof(expected) / sizeof(expected[0]));
+  for (std::size_t i = 0; i < mtp.size(); ++i) {
+    LLM_CHECK_MSG(std::find(mtp.begin(), mtp.end(), expected[i]) != mtp.end(),
+                  "нет " << expected[i]);
+  }
+  // Блок модуля не прячется под номером основного слоя.
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    LLM_CHECK(exported[i].name.find("model.layers.4.") == std::string::npos);
+  }
+
+  // Порядок половин: fc[o][c] = 1000 * o + c, и первые d столбцов — эмбеддинг.
+  const int64_t d = config.d_model;
+  for (std::size_t i = 0; i < exported.size(); ++i) {
+    if (exported[i].name == "mtp.fc.weight") {
+      LLM_CHECK(exported[i].value.shape() == llm::Shape({d, 2 * d}));
+      for (int64_t o = 0; o < d; ++o) {
+        for (int64_t c = 0; c < 2 * d; ++c) {
+          exported[i].value.data()[o * 2 * d + c] =
+              static_cast<float>(1000 * o + c);
+        }
+      }
+    }
+  }
+  const std::string path = "/tmp/llm_hf_qwen_mtp_fc.safetensors";
+  llm::serialize::write_safetensors(path, exported);
+  HfConfig read = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(config), "своё", config.max_seq_len);
+  llm::serialize::request_mtp(&read, 1, 0.3f);
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  llm::serialize::import_hf_weights(file, read, &restored);
+  const llm::Tensor* from_embedding =
+      find_parameter_value(&restored, "mtp1.from_embedding.weight");
+  LLM_CHECK(from_embedding != nullptr);
+  const llm::Tensor embedding = from_embedding->contiguous();
+  const llm::Tensor* from_hidden =
+      find_parameter_value(&restored, "mtp1.from_hidden.weight");
+  LLM_CHECK(from_hidden != nullptr);
+  const llm::Tensor state = from_hidden->contiguous();
+  // Наш вес — (вход, выход): элемент (i, o) — это fc[o][i] для эмбеддинга и
+  // fc[o][d + i] для состояния.
+  for (int64_t i = 0; i < d; ++i) {
+    for (int64_t o = 0; o < d; ++o) {
+      LLM_CHECK(embedding.data()[i * d + o] ==
+                static_cast<float>(1000 * o + i));
+      LLM_CHECK(state.data()[i * d + o] ==
+                static_cast<float>(1000 * o + d + i));
+    }
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, Qwen35MtpWithSeveralLayersSharesFcAndNorms) {
+  // У vLLM один fc, три нормировки и несколько блоков под mtp.layers.<n>; у нас
+  // у каждого модуля свой набор, и общий читается в каждый. Файл на два модуля
+  // собирается из записанного одного: второй блок — копия первого со сдвигом.
+  const llm::nn::ModelConfig one = small_qwen_mtp(false, 1);
+  llm::nn::Model source(one, 4244);
+  scatter_parameters(&source, 78);
+  std::vector<NamedTensor> tensors = llm::serialize::export_hf_weights(&source);
+  const std::size_t original = tensors.size();
+  for (std::size_t i = 0; i < original; ++i) {
+    const std::string from = "mtp.layers.0.";
+    if (tensors[i].name.compare(0, from.size(), from) == 0) {
+      NamedTensor copy = tensors[i];
+      copy.name = "mtp.layers.1." + tensors[i].name.substr(from.size());
+      copy.value = copy.value.contiguous();
+      llm::Tensor shifted = llm::Tensor::uninitialized(copy.value.shape());
+      for (int64_t k = 0; k < shifted.numel(); ++k) {
+        shifted.data()[k] = copy.value.data()[k] + 0.125f;
+      }
+      copy.value = shifted;
+      tensors.push_back(copy);
+    }
+  }
+  const std::string path = "/tmp/llm_hf_qwen_mtp_two.safetensors";
+  llm::serialize::write_safetensors(path, tensors);
+  std::string text = llm::serialize::hf_config_json(one);
+  const std::string field = "\"mtp_num_hidden_layers\": 1";
+  const std::size_t at = text.find(field);
+  LLM_CHECK(at != std::string::npos);
+  text.replace(at, field.size(), "\"mtp_num_hidden_layers\": 2");
+  HfConfig read = llm::serialize::parse_hf_config(text, "два", 8);
+  LLM_CHECK(read.mtp_modules_in_file == 2);
+  llm::serialize::request_mtp(&read, 2, 0.3f);
+  llm::nn::Model restored(read.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, restored.parameter_count());
+
+  const char* const shared[] = {"from_embedding.weight", "from_hidden.weight",
+                                "embed_norm.weight", "hidden_norm.weight",
+                                "out_norm.weight"};
+  for (std::size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); ++i) {
+    const llm::Tensor a =
+        find_parameter_value(&restored, std::string("mtp1.") + shared[i])
+            ->contiguous();
+    const llm::Tensor b =
+        find_parameter_value(&restored, std::string("mtp2.") + shared[i])
+            ->contiguous();
+    for (int64_t k = 0; k < a.numel(); ++k) {
+      LLM_CHECK_MSG(a.data()[k] == b.data()[k], shared[i] << " " << k);
+    }
+  }
+  // Блоки разные: у второго все числа сдвинуты на 0.125 (нормировка слоя —
+  // вектор, он переносится как есть).
+  const llm::Tensor n1 =
+      find_parameter_value(&restored, "mtp1.block.mlp_norm.weight")
+          ->contiguous();
+  const llm::Tensor n2 =
+      find_parameter_value(&restored, "mtp2.block.mlp_norm.weight")
+          ->contiguous();
+  for (int64_t k = 0; k < n1.numel(); ++k) {
+    LLM_CHECK(n2.data()[k] == n1.data()[k] + 0.125f);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, Qwen35MtpRefusalsAreSpecific) {
+  const llm::nn::ModelConfig config = small_qwen_mtp(false);
+  const std::string text = llm::serialize::hf_config_json(config);
+  HfConfig read = llm::serialize::parse_hf_config(text, "x", 8);
+  LLM_CHECK(read.mtp_modules_in_file == 1);
+  // Больше модулей, чем объявлено; ноль; вес потери не положителен.
+  HfConfig too_deep = read;
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&too_deep, 2, 0.3f));
+  // Поле опущено — один модуль, как у vLLM; отрицательное — отказ.
+  std::string without = text;
+  const std::string field = "  \"mtp_num_hidden_layers\": 1,\n";
+  const std::size_t at = without.find(field);
+  LLM_CHECK(at != std::string::npos);
+  without.erase(at, field.size());
+  LLM_CHECK(
+      llm::serialize::parse_hf_config(without, "x", 8).mtp_modules_in_file ==
+      1);
+  std::string negative = text;
+  negative.replace(negative.find("\"mtp_num_hidden_layers\": 1"),
+                   std::string("\"mtp_num_hidden_layers\": 1").size(),
+                   "\"mtp_num_hidden_layers\": -1");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(negative, "x", 8));
+
+  // У Qwen3 поля нет, и оно отвергается как незнакомое.
+  std::string qwen3 = llm::serialize::hf_config_json(small_qwen3());
+  qwen3.replace(qwen3.find("\"model_type\""), 0,
+                "\"mtp_num_hidden_layers\": 1,\n  ");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(qwen3, "q3", 8));
+
+  // Запись: несколько модулей и чужие раскладки не выражаются.
+  llm::nn::ModelConfig two = small_qwen_mtp(false, 2);
+  llm::nn::Model many(two, 1);
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&many));
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(two));
+  llm::nn::ModelConfig plain = small_qwen3();
+  plain.mtp_depth = 1;
+  plain.mtp_loss_coef = 0.3f;
+  plain.validate();
+  llm::nn::Model qwen3_model(plain, 1);
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&qwen3_model));
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(plain));
+
+  // Модель с модулем, файл без него.
+  llm::nn::Model without_module(small_qwen(), 4245);
+  const std::string path = "/tmp/llm_hf_qwen_mtp_missing.safetensors";
+  llm::serialize::write_safetensors(
+      path, llm::serialize::export_hf_weights(&without_module));
+  HfConfig wanted = llm::serialize::parse_hf_config(
+      llm::serialize::hf_config_json(small_qwen()), "x", 8);
+  LLM_CHECK(wanted.mtp_modules_in_file == 1);
+  llm::serialize::request_mtp(&wanted, 1, 0.3f);
+  llm::nn::Model target(wanted.model, 1);
+  const SafeTensors file = SafeTensors::load(path);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(file, wanted, &target));
+  std::remove(path.c_str());
 }

@@ -734,6 +734,20 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   result.tie_embeddings = given(tied) ? truthy(tied) : gemma;
   model.tie_embeddings = result.tie_embeddings;
 
+  // Модули MTP у Qwen3.5: их число задаёт поле mtp_num_hidden_layers, а в
+  // transformers его нет вовсе (оба класса пропускают ключи mtp.* при загрузке:
+  // modeling_qwen3_5.py:998, 1739). Поле и умолчание — по vLLM
+  // (qwen3_5_mtp.py: getattr(config, "mtp_num_hidden_layers", 1)); сами файлы
+  // Qwen3.5 мы не видели. Без поля считается один модуль, и есть ли он в файле
+  // на самом деле, выясняет чтение весов по тензорам. Включаются модули не
+  // здесь, а по просьбе — request_mtp.
+  if (family == Family::kQwen35) {
+    const JsonValue mtp_layers = take("mtp_num_hidden_layers");
+    result.mtp_modules_in_file = given(mtp_layers) ? mtp_layers.integer() : 1;
+    LLM_CHECK_MSG(result.mtp_modules_in_file >= 0,
+                  origin << ": mtp_num_hidden_layers отрицательно");
+  }
+
   const JsonValue bos = take("bos_token_id");
   if (bos.defined() && bos.is_number()) {
     result.bos_token_id = bos.integer();
