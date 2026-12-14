@@ -17,6 +17,16 @@
 // номер в списке. Применяются они не по одному разу слева направо, а всегда
 // самая ранняя из возможных, пока возможные не кончатся.
 //
+// Второе устройство — SentencePiece-подобное (Gemma, Llama 1/2). Там нет
+// байтового алфавита: текст делится на символы Unicode, пробел заменяется на
+// «▁», слияния идут по всему тексту целиком, а символ, которого нет в словаре,
+// раскладывается на байты-токены «<0xXX>» (byte_fallback). Режим включается
+// признаком byte_fallback в файле, и всё, что в нём не распознано, — отказ,
+// как и в байтовом режиме. Исходник Rust-библиотеки tokenizers (на ней и
+// получены эти файлы) мы не читали: поведение выведено из описания полей в
+// tokenization_gemma.py и из самих файлов, а места, где оно угадано, помечены
+// в hf_tokenizer.cpp.
+//
 // Особые токены. <|endoftext|> и подобные не участвуют в слияниях вовсе: текст
 // сначала режется по ним, и только промежутки идут через обычный разбор.
 // Иначе «<|endoftext|>» в тексте превратилось бы в десяток обычных токенов.
@@ -30,6 +40,7 @@
 #include <vector>
 
 #include "core/str_view.h"
+#include "serialize/json.h"
 #include "tokenizer/pretokenize.h"
 
 namespace llm {
@@ -70,8 +81,37 @@ class HfTokenizer {
     return added_tokens_;
   }
 
+  // Символьный (SentencePiece-подобный) режим, а не байтовый.
+  bool sentencepiece() const { return sentencepiece_; }
+
+  // Номера, которые шаблон post_processor ставит перед одной
+  // последовательностью (у Gemma — <bos>). encode() их не добавляет, но
+  // вызывающий должен знать, что модель ждёт их на входе.
+  const std::vector<int32_t>& template_prefix() const {
+    return template_prefix_;
+  }
+
  private:
   void build_byte_alphabet();
+
+  // Всё, что в tokenizer.json лежит вокруг модели, для символьного режима:
+  // нормализатор, предтокенизатор, декодер. Незнакомое — отказ.
+  void read_sentencepiece_stages(const serialize::JsonValue& root,
+                                 const std::string& origin);
+
+  // Шаблон post_processor. В строгом режиме незнакомая форма — отказ, в
+  // нестрогом (байтовый режим, где это поле раньше не читалось вовсе)
+  // просто остаётся пустой префикс.
+  void read_post_processor(const serialize::JsonValue& root,
+                           const std::string& origin, bool strict);
+
+  void encode_sentencepiece(const std::string& piece,
+                            std::vector<int32_t>* out) const;
+  std::string decode_sentencepiece(const std::vector<int32_t>& ids) const;
+
+  // Слияния по очереди приоритетов: кусок здесь — весь текст, и квадратичный
+  // перебор байтового режима на нём не годится.
+  void apply_merges_queue(std::vector<std::string>* symbols) const;
 
   // Применяет слияния к одному куску, уже переведённому в байтовый алфавит.
   void apply_merges(std::vector<std::string>* symbols) const;
@@ -86,6 +126,13 @@ class HfTokenizer {
   // byte -> кодовая точка и обратно.
   uint32_t byte_to_code_[256];
   std::unordered_map<uint32_t, int> code_to_byte_;
+
+  bool sentencepiece_ = false;
+  bool fuse_unk_ = false;
+  std::string unk_token_;
+  // «<0xXX>» для каждого байта; пусто, если такого токена в словаре нет.
+  std::string byte_token_[256];
+  std::vector<int32_t> template_prefix_;
 
   PretokenizeRule rule_ = PretokenizeRule::kGpt2;
   bool add_prefix_space_ = false;

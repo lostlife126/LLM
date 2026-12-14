@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <sstream>
 
 #include "core/check.h"
@@ -30,6 +31,67 @@ bool field_is_empty(const JsonValue& parent, StrView name) {
     return true;
   }
   return value.is_string() && value.text().empty();
+}
+
+// «▁» (U+2581) — то, во что нормализатор превращает пробел.
+const char* const kSpaceMark = "\xE2\x96\x81";
+
+// Строка шаблона вида {"String": "x"} или просто "x".
+bool pattern_string(const JsonValue& pattern, std::string* out) {
+  if (!pattern.defined() || !pattern.is_object() || !pattern.has("String")) {
+    return false;
+  }
+  const JsonValue value = pattern.field("String");
+  if (!value.is_string()) {
+    return false;
+  }
+  *out = value.text();
+  return true;
+}
+
+// Нормализатор Replace(" " -> "▁"), и только он.
+bool is_space_replace(const JsonValue& item) {
+  if (!item.defined() || !item.is_object() ||
+      item.field("type").text() != "Replace") {
+    return false;
+  }
+  std::string from;
+  return pattern_string(item.field("pattern"), &from) && from == " " &&
+         item.field("content").text() == kSpaceMark;
+}
+
+// Декодерный Replace("▁" -> " ").
+bool is_mark_replace(const JsonValue& item) {
+  if (!item.defined() || !item.is_object() ||
+      item.field("type").text() != "Replace") {
+    return false;
+  }
+  std::string from;
+  return pattern_string(item.field("pattern"), &from) && from == kSpaceMark &&
+         item.field("content").text() == " ";
+}
+
+int hex_digit(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+// «<0xXX>» -> байт, иначе -1.
+int byte_of_token(const std::string& token) {
+  if (token.size() != 6 || token.compare(0, 3, "<0x") != 0 || token[5] != '>') {
+    return -1;
+  }
+  const int high = hex_digit(token[3]);
+  const int low = hex_digit(token[4]);
+  return high < 0 || low < 0 ? -1 : high * 16 + low;
 }
 
 }  // namespace
@@ -78,7 +140,10 @@ HfTokenizer HfTokenizer::parse(const std::string& text,
   // Всё, что меняет разбор и чего у нас нет, — отказ. Молча пропустить
   // byte_fallback или суффикс конца слова значит разбить текст иначе, чем
   // разбивал автор модели.
-  LLM_CHECK_MSG(field_is_empty(model, "unk_token"),
+  out.sentencepiece_ = model.has("byte_fallback") &&
+                       model.field("byte_fallback").is_bool() &&
+                       model.field("byte_fallback").boolean();
+  LLM_CHECK_MSG(out.sentencepiece_ || field_is_empty(model, "unk_token"),
                 origin << ": задан unk_token; при байтовом алфавите он не "
                           "нужен, и его наличие означает другой разбор");
   LLM_CHECK_MSG(field_is_empty(model, "continuing_subword_prefix"),
@@ -87,9 +152,16 @@ HfTokenizer HfTokenizer::parse(const std::string& text,
                 origin << ": задан end_of_word_suffix");
   LLM_CHECK_MSG(!model.has("dropout") || model.field("dropout").is_null(),
                 origin << ": задан dropout — он вносит случайность в разбор");
-  LLM_CHECK_MSG(
-      !model.has("byte_fallback") || !model.field("byte_fallback").boolean(),
-      origin << ": задан byte_fallback");
+  if (out.sentencepiece_) {
+    LLM_CHECK_MSG(!field_is_empty(model, "unk_token"),
+                  origin << ": byte_fallback без unk_token: символ, для "
+                            "которого нет всех байтовых токенов, некуда "
+                            "отправить");
+    out.unk_token_ = model.field("unk_token").text();
+    out.fuse_unk_ = model.has("fuse_unk") &&
+                    model.field("fuse_unk").is_bool() &&
+                    model.field("fuse_unk").boolean();
+  }
 
   const JsonValue vocab = model.field("vocab");
   LLM_CHECK_MSG(vocab.is_object(), origin << ": model.vocab не объект");
@@ -206,6 +278,25 @@ HfTokenizer HfTokenizer::parse(const std::string& text,
                      });
   }
 
+  if (out.sentencepiece_) {
+    for (int b = 0; b < 256; ++b) {
+      static const char* const kDigits = "0123456789ABCDEF";
+      std::string name = "<0x";
+      name.push_back(kDigits[b / 16]);
+      name.push_back(kDigits[b % 16]);
+      name.push_back('>');
+      if (out.token_to_id_.find(name) != out.token_to_id_.end()) {
+        out.byte_token_[b] = name;
+      }
+    }
+    LLM_CHECK_MSG(
+        out.token_id(out.unk_token_) >= 0,
+        origin << ": unk_token " << out.unk_token_ << " нет в словаре");
+    out.read_sentencepiece_stages(root, origin);
+    out.read_post_processor(root, origin, true);
+    return out;
+  }
+
   // --- нормализация ---
   //
   // Поле normalizer задаёт преобразование текста ДО разбиения. До сих пор оно
@@ -299,7 +390,143 @@ HfTokenizer HfTokenizer::parse(const std::string& text,
                             "ByteLevel");
   }
 
+  out.read_post_processor(root, origin, false);
   return out;
+}
+
+void HfTokenizer::read_sentencepiece_stages(const JsonValue& root,
+                                            const std::string& origin) {
+  // Особые токены вырезаются из СЫРОГО текста, а нормализатор работает уже
+  // на промежутках. Токен, помеченный normalized, в эталоне ищется в
+  // нормализованном тексте; пока в его записи нет ни пробела, ни «▁», оба
+  // поиска совпадают. Остальное — отказ, а не молчаливое расхождение.
+  const JsonValue added = root.find("added_tokens");
+  if (added.defined() && added.is_array()) {
+    for (std::size_t i = 0; i < added.size(); ++i) {
+      const JsonValue item = added.at(i);
+      const char* const flags[] = {"lstrip", "rstrip", "single_word"};
+      for (std::size_t f = 0; f < 3; ++f) {
+        LLM_CHECK_MSG(!item.has(flags[f]) || !item.field(flags[f]).is_bool() ||
+                          !item.field(flags[f]).boolean(),
+                      origin << ": у добавленного токена "
+                             << item.field("content").text() << " задан "
+                             << flags[f] << ", а мы его не разбираем");
+      }
+      const std::string content = item.field("content").text();
+      const bool normalized = item.has("normalized") &&
+                              item.field("normalized").is_bool() &&
+                              item.field("normalized").boolean();
+      LLM_CHECK_MSG(
+          !normalized || (content.find(' ') == std::string::npos &&
+                          content.find(kSpaceMark) == std::string::npos),
+          origin << ": добавленный токен \"" << content
+                 << "\" нормализуемый и содержит пробел или «▁»");
+    }
+  }
+
+  const JsonValue normalizer = root.find("normalizer");
+  bool normalizer_ok = false;
+  if (normalizer.defined() && normalizer.is_object()) {
+    if (is_space_replace(normalizer)) {
+      normalizer_ok = true;
+    } else if (normalizer.field("type").text() == "Sequence") {
+      const JsonValue list = normalizer.field("normalizers");
+      normalizer_ok = list.is_array() && list.size() > 0;
+      for (std::size_t i = 0; normalizer_ok && i < list.size(); ++i) {
+        normalizer_ok = is_space_replace(list.at(i));
+      }
+    }
+  }
+  LLM_CHECK_MSG(normalizer_ok,
+                origin << ": в символьном режиме ожидается нормализатор "
+                          "Replace(\" \" -> \"▁\") и никакой другой; всё "
+                          "иное разбивает текст иначе");
+
+  // Split по пробелу после такого нормализатора — пустая операция: пробелов
+  // в тексте уже нет. Принимается ровно эта форма (или её отсутствие).
+  const JsonValue pre = root.find("pre_tokenizer");
+  if (pre.defined() && !pre.is_null()) {
+    std::string separator;
+    const bool ok = pre.is_object() && pre.field("type").text() == "Split" &&
+                    pattern_string(pre.field("pattern"), &separator) &&
+                    separator == " " &&
+                    pre.field("behavior").text() == "MergedWithPrevious" &&
+                    !(pre.has("invert") && pre.field("invert").is_bool() &&
+                      pre.field("invert").boolean());
+    LLM_CHECK_MSG(ok, origin << ": pre_tokenizer этого вида в символьном "
+                                "режиме не знаком");
+  }
+
+  // Декодер: «▁» -> пробел, затем байтовые токены в текст. Fuse только
+  // склеивает строки, и на результат не влияет.
+  const JsonValue decoder = root.find("decoder");
+  bool saw_replace = false;
+  bool saw_bytes = false;
+  bool decoder_ok = decoder.defined() && decoder.is_object() &&
+                    decoder.field("type").text() == "Sequence";
+  if (decoder_ok) {
+    const JsonValue list = decoder.field("decoders");
+    decoder_ok = list.is_array();
+    for (std::size_t i = 0; decoder_ok && i < list.size(); ++i) {
+      const JsonValue item = list.at(i);
+      const std::string kind = item.field("type").text();
+      if (is_mark_replace(item)) {
+        saw_replace = true;
+      } else if (kind == "ByteFallback") {
+        saw_bytes = true;
+      } else if (kind != "Fuse") {
+        decoder_ok = false;
+      }
+    }
+  }
+  LLM_CHECK_MSG(decoder_ok && saw_replace && saw_bytes,
+                origin << ": в символьном режиме ожидается декодер "
+                          "Sequence[Replace(\"▁\" -> \" \"), ByteFallback, "
+                          "Fuse]");
+}
+
+void HfTokenizer::read_post_processor(const JsonValue& root,
+                                      const std::string& origin, bool strict) {
+  const JsonValue post = root.find("post_processor");
+  if (!post.defined() || post.is_null()) {
+    return;
+  }
+  // Шаблон «особые токены, затем $A» — единственная форма, которую мы
+  // понимаем. Всё остальное (пары последовательностей, суффиксы) модель
+  // получила бы на входе, а мы бы об этом не знали.
+  bool ok = post.is_object() &&
+            post.field("type").text() == "TemplateProcessing" &&
+            post.field("single").is_array();
+  std::vector<int32_t> prefix;
+  if (ok) {
+    const JsonValue single = post.field("single");
+    bool saw_sequence = false;
+    for (std::size_t i = 0; ok && i < single.size(); ++i) {
+      const JsonValue item = single.at(i);
+      if (item.has("Sequence")) {
+        ok = !saw_sequence && item.field("Sequence").field("id").text() == "A";
+        saw_sequence = true;
+      } else if (item.has("SpecialToken") && !saw_sequence) {
+        const std::string name = item.field("SpecialToken").field("id").text();
+        int32_t id = token_id(name);
+        for (std::size_t a = 0; id < 0 && a < added_tokens_.size(); ++a) {
+          if (added_tokens_[a].content == name) {
+            id = added_tokens_[a].id;
+          }
+        }
+        ok = id >= 0;
+        prefix.push_back(id);
+      } else {
+        ok = false;
+      }
+    }
+    ok = ok && saw_sequence;
+  }
+  LLM_CHECK_MSG(ok || !strict,
+                origin << ": post_processor такого вида не знаком");
+  if (ok) {
+    template_prefix_ = prefix;
+  }
 }
 
 HfTokenizer HfTokenizer::load(const std::string& path) {
@@ -432,30 +659,35 @@ std::vector<int32_t> HfTokenizer::encode(StrView text) const {
       // только особый токен стоит не в начале: у «hello<|endoftext|>hello»
       // второе «hello» тоже обязано получить пробел.
       std::string piece(source, position, stop - position);
-      if (add_prefix_space_ && piece[0] != ' ') {
-        piece.insert(piece.begin(), ' ');
-      }
-      const StrView segment(piece.data(), piece.size());
-      const std::vector<StrView> chunks = pretokenize(segment, rule_);
-      for (std::size_t c = 0; c < chunks.size(); ++c) {
-        // Каждый байт куска — отдельный символ байтового алфавита.
-        std::vector<std::string> symbols;
-        symbols.reserve(chunks[c].size());
-        for (std::size_t b = 0; b < chunks[c].size(); ++b) {
-          const unsigned char byte = static_cast<unsigned char>(chunks[c][b]);
-          std::string symbol;
-          append_utf8(byte_to_code_[byte], &symbol);
-          symbols.push_back(symbol);
+      if (sentencepiece_) {
+        encode_sentencepiece(piece, &out);
+      } else {
+        if (add_prefix_space_ && piece[0] != ' ') {
+          piece.insert(piece.begin(), ' ');
         }
-        apply_merges(&symbols);
+        const StrView segment(piece.data(), piece.size());
+        const std::vector<StrView> chunks = pretokenize(segment, rule_);
+        for (std::size_t c = 0; c < chunks.size(); ++c) {
+          // Каждый байт куска — отдельный символ байтового алфавита.
+          std::vector<std::string> symbols;
+          symbols.reserve(chunks[c].size());
+          for (std::size_t b = 0; b < chunks[c].size(); ++b) {
+            const unsigned char byte = static_cast<unsigned char>(chunks[c][b]);
+            std::string symbol;
+            append_utf8(byte_to_code_[byte], &symbol);
+            symbols.push_back(symbol);
+          }
+          apply_merges(&symbols);
 
-        for (std::size_t s = 0; s < symbols.size(); ++s) {
-          const int32_t id = token_id(symbols[s]);
-          // При байтовом алфавите каждый одиночный байт обязан быть в
-          // словаре, поэтому недостижимо. Но если словарь неполный, лучше
-          // сказать об этом, чем подставить произвольный номер.
-          LLM_CHECK_MSG(id >= 0, "в словаре нет токена '" << symbols[s] << "'");
-          out.push_back(id);
+          for (std::size_t s = 0; s < symbols.size(); ++s) {
+            const int32_t id = token_id(symbols[s]);
+            // При байтовом алфавите каждый одиночный байт обязан быть в
+            // словаре, поэтому недостижимо. Но если словарь неполный, лучше
+            // сказать об этом, чем подставить произвольный номер.
+            LLM_CHECK_MSG(id >= 0,
+                          "в словаре нет токена '" << symbols[s] << "'");
+            out.push_back(id);
+          }
         }
       }
     }
@@ -467,7 +699,199 @@ std::vector<int32_t> HfTokenizer::encode(StrView text) const {
   return out;
 }
 
+void HfTokenizer::apply_merges_queue(std::vector<std::string>* symbols) const {
+  const std::size_t n = symbols->size();
+  if (n < 2) {
+    return;
+  }
+  // Односвязный список по индексам и очередь пар. Запись в очереди может
+  // устареть, когда соседи слились; вместо удаления записей каждому узлу
+  // ведётся номер версии, и устаревшая запись при извлечении просто
+  // отбрасывается. Достаточно двух проверок. Левый узел мог умереть,
+  // поглощённый своим левым соседом. У правого мог измениться символ, когда он
+  // сам поглотил следующего. Больше записи устаревать нечем: правый узел
+  // умирает только внутри слияния, которое и извлекло эту запись, а левый
+  // меняет символ, лишь поглотив правого.
+  const std::size_t kNone = std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> next(n);
+  std::vector<std::size_t> prev(n);
+  std::vector<uint32_t> version(n, 0);
+  std::vector<bool> alive(n, true);
+  for (std::size_t i = 0; i < n; ++i) {
+    next[i] = i + 1 < n ? i + 1 : kNone;
+    prev[i] = i > 0 ? i - 1 : kNone;
+  }
+
+  struct Entry {
+    int32_t rank;
+    std::size_t left;
+    std::size_t right;
+    uint32_t right_version;
+  };
+  // Меньший ранг первым; при равных — левее: так «aaa» с парой (a, a)
+  // превращается в «aa»+«a», а не в «a»+«aa».
+  struct Later {
+    bool operator()(const Entry& a, const Entry& b) const {
+      return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+    }
+  };
+  std::priority_queue<Entry, std::vector<Entry>, Later> queue;
+
+  struct Pusher {
+    const HfTokenizer* self;
+    std::vector<std::string>* symbols;
+    std::vector<uint32_t>* version;
+    std::priority_queue<Entry, std::vector<Entry>, Later>* queue;
+    void operator()(std::size_t left, std::size_t right) const {
+      const std::unordered_map<std::string, int32_t>::const_iterator rank =
+          self->merge_rank_.find(pair_key((*symbols)[left], (*symbols)[right]));
+      if (rank != self->merge_rank_.end()) {
+        Entry entry;
+        entry.rank = rank->second;
+        entry.left = left;
+        entry.right = right;
+        entry.right_version = (*version)[right];
+        queue->push(entry);
+      }
+    }
+  };
+  const Pusher push = {this, symbols, &version, &queue};
+  for (std::size_t i = 0; i + 1 < n; ++i) {
+    push(i, i + 1);
+  }
+
+  while (!queue.empty()) {
+    const Entry entry = queue.top();
+    queue.pop();
+    if (!alive[entry.left] || version[entry.right] != entry.right_version) {
+      continue;
+    }
+    (*symbols)[entry.left] += (*symbols)[entry.right];
+    ++version[entry.left];
+    alive[entry.right] = false;
+    next[entry.left] = next[entry.right];
+    if (next[entry.right] != kNone) {
+      prev[next[entry.right]] = entry.left;
+    }
+    if (prev[entry.left] != kNone) {
+      push(prev[entry.left], entry.left);
+    }
+    if (next[entry.left] != kNone) {
+      push(entry.left, next[entry.left]);
+    }
+  }
+
+  std::vector<std::string> result;
+  for (std::size_t i = 0; i != kNone; i = next[i]) {
+    result.push_back((*symbols)[i]);
+  }
+  symbols->swap(result);
+}
+
+void HfTokenizer::encode_sentencepiece(const std::string& piece,
+                                       std::vector<int32_t>* out) const {
+  std::string text;
+  text.reserve(piece.size());
+  for (std::size_t i = 0; i < piece.size(); ++i) {
+    if (piece[i] == ' ') {
+      text += kSpaceMark;
+    } else {
+      text.push_back(piece[i]);
+    }
+  }
+
+  // Начальные символы. Символ из словаря берётся как есть, остальной
+  // раскладывается на байты-токены; если какого-то байтового токена в словаре
+  // нет — на unk, причём подряд идущие unk сливаются в один при fuse_unk.
+  // Порядок «сначала словарь, потом байты, потом unk» и слияние unk взяты из
+  // описания полей, а не из кода tokenizers (он не читался).
+  std::vector<std::string> symbols;
+  bool previous_unknown = false;
+  for (std::size_t at = 0; at < text.size();) {
+    const Utf8Char ch = decode_utf8(text.data() + at, text.size() - at);
+    const std::string glyph(text, at, static_cast<std::size_t>(ch.bytes));
+    at += static_cast<std::size_t>(ch.bytes);
+    if (ch.valid && token_to_id_.find(glyph) != token_to_id_.end()) {
+      symbols.push_back(glyph);
+      previous_unknown = false;
+      continue;
+    }
+    bool all_bytes = true;
+    for (std::size_t b = 0; b < glyph.size(); ++b) {
+      all_bytes = all_bytes &&
+                  !byte_token_[static_cast<unsigned char>(glyph[b])].empty();
+    }
+    if (all_bytes) {
+      for (std::size_t b = 0; b < glyph.size(); ++b) {
+        symbols.push_back(byte_token_[static_cast<unsigned char>(glyph[b])]);
+      }
+      previous_unknown = false;
+    } else if (!(fuse_unk_ && previous_unknown)) {
+      symbols.push_back(unk_token_);
+      previous_unknown = true;
+    }
+  }
+
+  apply_merges_queue(&symbols);
+  for (std::size_t s = 0; s < symbols.size(); ++s) {
+    const int32_t id = token_id(symbols[s]);
+    LLM_CHECK_MSG(id >= 0, "в словаре нет токена '" << symbols[s] << "'");
+    out->push_back(id);
+  }
+}
+
+std::string HfTokenizer::decode_sentencepiece(
+    const std::vector<int32_t>& ids) const {
+  std::string out;
+  std::string run;  // подряд идущие байтовые токены
+  const auto flush = [&out, &run]() {
+    if (run.empty()) {
+      return;
+    }
+    // Байты, составившие верный UTF-8, превращаются в текст. Неверный ряд —
+    // по «�» на каждый байт ряда. Это угадано, а не прочитано: код
+    // ByteFallback в tokenizers не открывался.
+    bool valid = true;
+    for (std::size_t at = 0; valid && at < run.size();) {
+      const Utf8Char ch = decode_utf8(run.data() + at, run.size() - at);
+      valid = ch.valid;
+      at += static_cast<std::size_t>(ch.bytes);
+    }
+    if (valid) {
+      out += run;
+    } else {
+      for (std::size_t i = 0; i < run.size(); ++i) {
+        out += "\xEF\xBF\xBD";
+      }
+    }
+    run.clear();
+  };
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const std::string& token = token_text(ids[i]);
+    const int byte = byte_of_token(token);
+    if (byte >= 0) {
+      run.push_back(static_cast<char>(byte));
+      continue;
+    }
+    flush();
+    for (std::size_t at = 0; at < token.size();) {
+      if (token.compare(at, 3, kSpaceMark) == 0) {
+        out.push_back(' ');
+        at += 3;
+      } else {
+        out.push_back(token[at]);
+        ++at;
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
 std::string HfTokenizer::decode(const std::vector<int32_t>& ids) const {
+  if (sentencepiece_) {
+    return decode_sentencepiece(ids);
+  }
   std::string joined;
   for (std::size_t i = 0; i < ids.size(); ++i) {
     joined += token_text(ids[i]);

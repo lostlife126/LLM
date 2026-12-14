@@ -630,3 +630,374 @@ LLM_TEST(HfTokenizer, ReadsQwenPretokenizerFromTheFile) {
       llm::HfTokenizer::parse(kTinyTokenizer, "образец");
   LLM_CHECK(plain.rule() == llm::PretokenizeRule::kGpt2);
 }
+
+// ---------------------------------------------------------------------------
+// Символьный (SentencePiece-подобный) режим: Gemma.
+//
+// Словарь собирается кодом, а не выписывается: в нём 256 байтовых токенов.
+// Эталон разбора — наивный перебор прямо в тесте, без очереди и без списка:
+// он медленный и очевидный, и с ним сверяется то, что в классе устроено
+// иначе.
+
+namespace {
+
+struct SpTokens {
+  std::vector<std::string> names;
+  int id(const std::string& name) const {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == name) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+};
+
+const char* const kMark = "\xE2\x96\x81";
+
+std::string byte_name(int b) {
+  char buffer[8];
+  std::snprintf(buffer, sizeof(buffer), "<0x%02X>", b);
+  return buffer;
+}
+
+// Слияния: «h i» первым, потом «▁ hi», «a a», «aa aa», а в конце две пары,
+// конкурирующие с «h i» за общий символ: «i a» и «a h».
+const char* const kSpMerges[][2] = {{"h", "i"},   {kMark, "hi"}, {"a", "a"},
+                                    {"aa", "aa"}, {"i", "a"},    {"a", "h"}};
+const int kSpMergeCount = 6;
+
+SpTokens sp_tokens(int dropped_byte) {
+  SpTokens out;
+  out.names = {"<unk>", "<bos>", "<eos>"};
+  for (int b = 0; b < 256; ++b) {
+    if (b != dropped_byte) {
+      out.names.push_back(byte_name(b));
+    }
+  }
+  const std::string more[] = {
+      kMark, "a",    "h",  "i",  "hi",      std::string(kMark) + "hi",
+      "aa",  "aaaa", "ia", "ah", "\xC3\xA9"};  // é — есть в словаре как символ
+  for (std::size_t i = 0; i < sizeof(more) / sizeof(more[0]); ++i) {
+    out.names.push_back(more[i]);
+  }
+  return out;
+}
+
+std::string json_escape(const std::string& s) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '"' || s[i] == '\\') {
+      out.push_back('\\');
+    }
+    out.push_back(s[i]);
+  }
+  return out;
+}
+
+struct SpOptions {
+  int dropped_byte = -1;
+  bool fuse_unk = true;
+  std::string normalizer =
+      "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},"
+      "\"content\":\"\xE2\x96\x81\"}";
+  std::string pre_tokenizer = "null";
+  std::string decoder =
+      "{\"type\":\"Sequence\",\"decoders\":["
+      "{\"type\":\"Replace\",\"pattern\":{\"String\":\"\xE2\x96\x81\"},"
+      "\"content\":\" \"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"}]}";
+  std::string post_processor =
+      "{\"type\":\"TemplateProcessing\",\"single\":["
+      "{\"SpecialToken\":{\"id\":\"<bos>\",\"type_id\":0}},"
+      "{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}],\"special_tokens\":{}}";
+  std::string added_extra = "";
+  std::string unk = "\"<unk>\"";
+};
+
+std::string sp_json(const SpOptions& o) {
+  const SpTokens tokens = sp_tokens(o.dropped_byte);
+  std::string vocab;
+  for (std::size_t i = 0; i < tokens.names.size(); ++i) {
+    vocab += std::string(i ? "," : "") + "\"" + json_escape(tokens.names[i]) +
+             "\":" + std::to_string(i);
+  }
+  std::string merges;
+  for (std::size_t i = 0; i < static_cast<std::size_t>(kSpMergeCount); ++i) {
+    merges += std::string(i ? "," : "") + "[\"" + kSpMerges[i][0] + "\",\"" +
+              kSpMerges[i][1] + "\"]";
+  }
+  return "{\"version\":\"1.0\",\"added_tokens\":[" +
+         std::string(
+             "{\"id\":1,\"content\":\"<bos>\",\"special\":true,"
+             "\"normalized\":false}") +
+         o.added_extra + "],\"normalizer\":" + o.normalizer +
+         ",\"pre_tokenizer\":" + o.pre_tokenizer +
+         ",\"post_processor\":" + o.post_processor +
+         ",\"decoder\":" + o.decoder +
+         ",\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":" +
+         o.unk +
+         ",\"continuing_subword_prefix\":null,"
+         "\"end_of_word_suffix\":null,\"fuse_unk\":" +
+         (o.fuse_unk ? "true" : "false") +
+         ",\"byte_fallback\":true,\"vocab\":{" + vocab + "},\"merges\":[" +
+         merges + "]}}";
+}
+
+// Разбиение на символы Unicode с теми же правилами, что в классе, но без
+// его кода: длина по первому байту, неверный байт — отдельный символ.
+std::vector<std::string> reference_glyphs(const std::string& s) {
+  std::vector<std::string> out;
+  for (std::size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    std::size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 1;
+    bool ok = i + len <= s.size();
+    for (std::size_t k = 1; ok && k < len; ++k) {
+      ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+    }
+    if (!ok) {
+      len = 1;
+    }
+    out.push_back(s.substr(i, len));
+    i += len;
+  }
+  return out;
+}
+
+std::vector<int> reference_encode(const std::string& raw, bool fuse_unk,
+                                  int dropped_byte) {
+  const SpTokens tokens = sp_tokens(dropped_byte);
+  std::string text;
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    text += raw[i] == ' ' ? std::string(kMark) : std::string(1, raw[i]);
+  }
+  std::vector<std::string> symbols;
+  bool unknown = false;
+  const std::vector<std::string> glyphs = reference_glyphs(text);
+  for (std::size_t g = 0; g < glyphs.size(); ++g) {
+    const bool single_valid = glyphs[g].size() == 1 &&
+                              static_cast<unsigned char>(glyphs[g][0]) < 0x80;
+    const bool multi = glyphs[g].size() > 1;
+    if ((single_valid || multi) && tokens.id(glyphs[g]) >= 0) {
+      symbols.push_back(glyphs[g]);
+      unknown = false;
+      continue;
+    }
+    bool all = true;
+    for (std::size_t b = 0; b < glyphs[g].size(); ++b) {
+      all = all &&
+            tokens.id(byte_name(static_cast<unsigned char>(glyphs[g][b]))) >= 0;
+    }
+    if (all) {
+      for (std::size_t b = 0; b < glyphs[g].size(); ++b) {
+        symbols.push_back(byte_name(static_cast<unsigned char>(glyphs[g][b])));
+      }
+      unknown = false;
+    } else if (!(fuse_unk && unknown)) {
+      symbols.push_back("<unk>");
+      unknown = true;
+    }
+  }
+  // Самая ранняя из возможных пар, одна за раз.
+  for (;;) {
+    int best = -1;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
+      for (int r = 0; r < kSpMergeCount; ++r) {
+        if (symbols[i] == kSpMerges[r][0] &&
+            symbols[i + 1] == kSpMerges[r][1] && (best < 0 || r < best)) {
+          best = r;
+          at = i;
+        }
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    symbols[at] += symbols[at + 1];
+    symbols.erase(symbols.begin() + static_cast<long>(at) + 1);
+  }
+  std::vector<int> ids;
+  for (std::size_t i = 0; i < symbols.size(); ++i) {
+    ids.push_back(tokens.id(symbols[i]));
+  }
+  return ids;
+}
+
+std::vector<int> to_ints(const std::vector<int32_t>& v) {
+  return std::vector<int>(v.begin(), v.end());
+}
+
+}  // namespace
+
+LLM_TEST(HfTokenizer, SentencePieceMergesGoByRankNotLeftToRight) {
+  const SpTokens t = sp_tokens(-1);
+  const llm::HfTokenizer tok =
+      llm::HfTokenizer::parse(sp_json(SpOptions()), "sp");
+  LLM_CHECK(tok.sentencepiece());
+  // «hi hi»: h i ▁ h i. Ранг 0 склеивает оба «hi», ранг 1 — «▁»+«hi».
+  const std::vector<int> expect = {t.id("hi"), t.id(std::string(kMark) + "hi")};
+  LLM_CHECK(to_ints(tok.encode("hi hi")) == expect);
+  // Сторож: до слияния символов было пять, то есть слияния что-то делают.
+  LLM_CHECK(reference_glyphs("hi hi").size() == 5);
+}
+
+LLM_TEST(HfTokenizer, SentencePieceMatchesNaiveReferenceOnRandomText) {
+  for (int dropped = -1; dropped <= 0xA8; dropped += 0xA9) {
+    for (int fuse = 0; fuse < 2; ++fuse) {
+      SpOptions o;
+      o.dropped_byte = dropped;
+      o.fuse_unk = fuse != 0;
+      const llm::HfTokenizer tok = llm::HfTokenizer::parse(sp_json(o), "sp");
+      const char* const pieces[] = {
+          "a",    "a",  "h",  "i",       " ", "\xC3\xA9", "\xE2\x98\x83",
+          "\xFF", "hi", "aa", "\xC3\xA8"};
+      uint32_t state = 12345;
+      int checked_unknown = 0;
+      for (int round = 0; round < 300; ++round) {
+        std::string text;
+        const int length = 1 + static_cast<int>(state % 25);
+        for (int k = 0; k < length; ++k) {
+          state = state * 1664525u + 1013904223u;
+          text += pieces[(state >> 16) % 11];
+        }
+        state = state * 1664525u + 1013904223u;
+        const std::vector<int> want =
+            reference_encode(text, fuse != 0, dropped);
+        LLM_CHECK(to_ints(tok.encode(text)) == want);
+        for (std::size_t i = 0; i < want.size(); ++i) {
+          checked_unknown += want[i] == 0 ? 1 : 0;
+        }
+      }
+      // Сторож: в режиме с недостающим байтом unk действительно встречался,
+      // иначе сравнение ничего не говорило бы о его слиянии.
+      LLM_CHECK((dropped < 0) == (checked_unknown == 0));
+    }
+  }
+}
+
+LLM_TEST(HfTokenizer, SentencePieceByteFallbackRoundTrips) {
+  const SpTokens t = sp_tokens(-1);
+  const llm::HfTokenizer tok =
+      llm::HfTokenizer::parse(sp_json(SpOptions()), "sp");
+  // «☃» нет в словаре как символа: три байтовых токена.
+  const std::vector<int> expect = {t.id("<0xE2>"), t.id("<0x98>"),
+                                   t.id("<0x83>")};
+  LLM_CHECK(to_ints(tok.encode("\xE2\x98\x83")) == expect);
+  const char* const texts[] = {"hi hi  a", "\xE2\x98\x83 ok",
+                               "\xC3\xA9\xC3\xA8", " leading", "trailing "};
+  for (std::size_t i = 0; i < 5; ++i) {
+    LLM_CHECK(tok.decode(tok.encode(texts[i])) == texts[i]);
+  }
+  // Неверный UTF-8 в тексте кодируется байтами, а при декодировании ряд из
+  // неверных байтов даёт «�» на каждый: поведение угадано, не прочитано.
+  LLM_CHECK(tok.decode(tok.encode("\xFF")) == "\xEF\xBF\xBD");
+  // Разрозненные байтовые токены, складывающиеся в символ, склеиваются.
+  const std::vector<int32_t> pair = {t.id("<0xC3>"), t.id("<0xA8>")};
+  LLM_CHECK(tok.decode(pair) == "\xC3\xA8");
+}
+
+LLM_TEST(HfTokenizer, SentencePieceFusesUnknownOnlyWhenAsked) {
+  SpOptions o;
+  o.dropped_byte = 0xA8;  // «è» (C3 A8) теперь неразложимо
+  const std::string text = "\xC3\xA8\xC3\xA8";
+  o.fuse_unk = true;
+  LLM_CHECK(llm::HfTokenizer::parse(sp_json(o), "sp").encode(text).size() == 1);
+  o.fuse_unk = false;
+  LLM_CHECK(llm::HfTokenizer::parse(sp_json(o), "sp").encode(text).size() == 2);
+  // Между двумя неизвестными стоит известный символ: слияние не должно
+  // перескакивать через него.
+  o.fuse_unk = true;
+  LLM_CHECK(llm::HfTokenizer::parse(sp_json(o), "sp")
+                .encode("\xC3\xA8"
+                        "a\xC3\xA8")
+                .size() == 3);
+}
+
+LLM_TEST(HfTokenizer, SentencePieceSpecialTokensAndTemplate) {
+  const SpTokens t = sp_tokens(-1);
+  const llm::HfTokenizer tok =
+      llm::HfTokenizer::parse(sp_json(SpOptions()), "sp");
+  LLM_CHECK(tok.template_prefix() == std::vector<int32_t>(1, t.id("<bos>")));
+  // encode сам <bos> не ставит.
+  LLM_CHECK(tok.encode("a")[0] == t.id("a"));
+  const std::vector<int> expect = {t.id("hi"), t.id("<bos>"), t.id("hi")};
+  LLM_CHECK(to_ints(tok.encode("hi<bos>hi")) == expect);
+  // Особый токен не проходит нормализацию: пробела внутри нет, но и
+  // нормализатор не должен дробить его на символы.
+  SpOptions none;
+  none.post_processor = "null";
+  LLM_CHECK(
+      llm::HfTokenizer::parse(sp_json(none), "sp").template_prefix().empty());
+}
+
+LLM_TEST(HfTokenizer, SentencePieceLongTextIsLinear) {
+  const SpTokens t = sp_tokens(-1);
+  const llm::HfTokenizer tok =
+      llm::HfTokenizer::parse(sp_json(SpOptions()), "sp");
+  // 200000 «a»: слияние «a a» даёт 100000 «aa», затем «aa aa» — 50000
+  // «aaaa». Квадратичный перебор на таком куске считал бы минуты.
+  const std::vector<int32_t> ids = tok.encode(std::string(200000, 'a'));
+  LLM_CHECK(ids.size() == 50000);
+  LLM_CHECK(ids[0] == t.id("aaaa") && ids[49999] == t.id("aaaa"));
+}
+
+LLM_TEST(HfTokenizer, SentencePieceRefusesWhatItDoesNotUnderstand) {
+  const struct {
+    const char* name;
+    void (*patch)(SpOptions*);
+  } cases[] = {
+      {"normalizer NFC",
+       [](SpOptions* o) { o->normalizer = "{\"type\":\"NFC\"}"; }},
+      {"нет нормализатора", [](SpOptions* o) { o->normalizer = "null"; }},
+      {"предтокенизатор ByteLevel",
+       [](SpOptions* o) {
+         o->pre_tokenizer =
+             "{\"type\":\"ByteLevel\",\"add_prefix_space\":false}";
+       }},
+      {"нет декодера", [](SpOptions* o) { o->decoder = "null"; }},
+      {"декодер без ByteFallback",
+       [](SpOptions* o) {
+         o->decoder =
+             "{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Fuse\"}]}";
+       }},
+      {"декодер без ByteFallback, но с Replace",
+       [](SpOptions* o) {
+         o->decoder =
+             "{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\","
+             "\"pattern\":{\"String\":\"\xE2\x96\x81\"},\"content\":\" \"}]}";
+       }},
+      {"без unk", [](SpOptions* o) { o->unk = "null"; }},
+      {"unk не в словаре", [](SpOptions* o) { o->unk = "\"<nope>\""; }},
+      {"lstrip",
+       [](SpOptions* o) {
+         o->added_extra =
+             ",{\"id\":2,\"content\":\"<eos>\",\"special\":true,"
+             "\"lstrip\":true}";
+       }},
+      {"post_processor с парой",
+       [](SpOptions* o) {
+         o->post_processor =
+             "{\"type\":\"TemplateProcessing\",\"single\":[{\"Sequence\":{"
+             "\"id\":\"B\"}}]}";
+       }},
+      {"post_processor чужого типа",
+       [](SpOptions* o) { o->post_processor = "{\"type\":\"Other\"}"; }},
+  };
+  for (std::size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    SpOptions o;
+    cases[i].patch(&o);
+    bool refused = false;
+    try {
+      llm::HfTokenizer::parse(sp_json(o), "sp");
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    if (!refused) {
+      std::fprintf(stderr, "не отказано: %s\n", cases[i].name);
+    }
+    LLM_CHECK(refused);
+  }
+  // Сторож: без правок тот же файл читается.
+  LLM_CHECK(
+      llm::HfTokenizer::parse(sp_json(SpOptions()), "sp").sentencepiece());
+}
