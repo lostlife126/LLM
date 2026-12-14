@@ -26,6 +26,7 @@
 #include "nn/diagnostics.h"
 #include "nn/kv_cache.h"
 #include "nn/lora.h"
+#include "nn/mrope.h"
 
 namespace llm {
 namespace nn {
@@ -401,9 +402,14 @@ class Attention {
   // cache задаётся только при генерации: тогда input содержит лишь новые
   // позиции, а ключи и значения всех прошлых берутся из кэша. Градиент через
   // кэш не идёт, поэтому этот путь допустим только с выключенной лентой.
+  //
+  // mrope — позиции трёх осей M-RoPE для позиций этого вызова (см. nn/mrope.h);
+  // без них слой считает обычный поворот, то есть текст. Нужен только при
+  // config.mrope().
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        const MropePositions* mrope = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -687,7 +693,8 @@ class Block {
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
                         ForwardStats* stats = nullptr,
-                        RouterTrace* trace = nullptr) const;
+                        RouterTrace* trace = nullptr,
+                        const MropePositions* mrope = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -706,7 +713,8 @@ class Block {
  private:
   // Смешивание позиций: обычное внимание или линейное, по виду слоя.
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
-                    KvCache* cache, int64_t layer, ForwardStats* stats) const;
+                    KvCache* cache, int64_t layer, ForwardStats* stats,
+                    const MropePositions* mrope) const;
 
   // FFN слоя: плотный или разреженный.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
@@ -784,7 +792,8 @@ class Model {
                               int64_t seq, int64_t position_offset = 0,
                               KvCache* cache = nullptr,
                               ForwardStats* stats = nullptr,
-                              RouterTrace* trace = nullptr) const;
+                              RouterTrace* trace = nullptr,
+                              const MropePositions* mrope = nullptr) const;
 
   // Выходная проекция с мягким пределом логитов, если он задан: то, что стоит
   // между скрытым состоянием и логитами и у основной модели, и у модулей MTP.
@@ -810,13 +819,15 @@ class Model {
   autograd::Var forward(const std::vector<int32_t>& ids, int64_t batch,
                         int64_t seq, int64_t position_offset = 0,
                         KvCache* cache = nullptr, ForwardStats* stats = nullptr,
-                        RouterTrace* trace = nullptr) const;
+                        RouterTrace* trace = nullptr,
+                        const MropePositions* mrope = nullptr) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).
   autograd::Var forward_last(const std::vector<int32_t>& ids, int64_t batch,
                              int64_t seq, int64_t position_offset = 0,
-                             KvCache* cache = nullptr) const;
+                             KvCache* cache = nullptr,
+                             const MropePositions* mrope = nullptr) const;
 
   // Потери на предсказании следующего токена: каждая позиция предсказывает
   // следующую, последняя отбрасывается — ей нечего предсказывать.

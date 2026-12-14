@@ -159,6 +159,32 @@ Tensor rope_backward_at(const Tensor& grad_output,
                         Span<const double> frequencies = Span<const double>(),
                         float magnitude = 1.0f);
 
+// Многомерный поворот M-RoPE (Qwen2-VL, Qwen2.5-VL, Qwen3-VL): у каждой ПАРЫ
+// координат своя позиция, взятая с одной из трёх осей (время, высота, ширина).
+// table — строки * пар значений, table[строка * пар + пара]. Список позиций
+// строк и сдвиг здесь не участвуют.
+Tensor rope_table(const Tensor& input, const std::vector<int64_t>& table,
+                  float theta, int64_t rotary_dim = 0,
+                  Span<const double> frequencies = Span<const double>(),
+                  float magnitude = 1.0f);
+Tensor rope_backward_table(
+    const Tensor& grad_output, const std::vector<int64_t>& table, float theta,
+    int64_t rotary_dim = 0,
+    Span<const double> frequencies = Span<const double>(),
+    float magnitude = 1.0f);
+
+// Какая ось позиций у каждой пары координат. section — три числа (T, H, W),
+// сумма равна числу пар. Подряд идущие куски (Qwen2-VL, Qwen2.5-VL) или
+// перемежающиеся через три (Qwen3-VL, mrope_interleaved). Источники:
+// modeling_qwen2_vl.py (recomposition_frequencies) и modeling_qwen3_vl.py.
+std::vector<int> mrope_pair_axes(const std::vector<int64_t>& section,
+                                 bool interleaved, int64_t pairs);
+
+// Таблица позиций пар из трёх списков позиций строк по осям.
+std::vector<int64_t> mrope_table(
+    const std::vector<int64_t> (&axis_positions)[3],
+    const std::vector<int>& pair_axes);
+
 }  // namespace ops
 }  // namespace llm
 

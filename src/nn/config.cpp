@@ -219,6 +219,31 @@ void ModelConfig::validate() const {
                                               "— оно ни на что не влияет");
   }
 
+  // M-RoPE: три куска пар координат.
+  LLM_CHECK_MSG(mrope_time >= 0 && mrope_height >= 0 && mrope_width >= 0,
+                "куски M-RoPE отрицательны: " << mrope_time << ", "
+                                              << mrope_height << ", "
+                                              << mrope_width);
+  if (mrope()) {
+    LLM_CHECK_MSG(position == PositionKind::kRope,
+                  "M-RoPE — вариант поворота, а способ кодирования позиции "
+                  "другой");
+    LLM_CHECK_MSG(mrope_time + mrope_height + mrope_width == head_dim() / 2,
+                  "куски M-RoPE " << mrope_time << "+" << mrope_height << "+"
+                                  << mrope_width << " дают не "
+                                  << head_dim() / 2 << " пар координат головы");
+    LLM_CHECK_MSG(rope_rotary_dim == 0 || rope_rotary_dim == head_dim(),
+                  "M-RoPE у Qwen-VL вращает всю голову; частичный поворот не "
+                  "проверялся");
+    LLM_CHECK_MSG(
+        !mla() && !dca() && rope_local_theta == 0.0f && mtp_depth == 0,
+        "M-RoPE проверено только на обычном внимании: без MLA, DCA, "
+        "своего основания поворота и модулей MTP");
+  } else {
+    LLM_CHECK_MSG(!mrope_interleaved,
+                  "задана перемежающаяся раскладка M-RoPE, но кусков нет");
+  }
+
   // Скользящее окно. Два написания одного и того же — окно без скользящих
   // слоёв и слои без окна — расходятся молча, поэтому отвергаются оба.
   LLM_CHECK_MSG(sliding_window >= 0,
@@ -676,6 +701,10 @@ std::string ModelConfig::to_string() const {
   if (dca()) {
     oss << " dca=" << dca_chunk_size << "/" << dca_local_size;
   }
+  if (mrope()) {
+    oss << " mrope=" << mrope_time << "/" << mrope_height << "/" << mrope_width
+        << (mrope_interleaved ? "i" : "");
+  }
   if (full_attention_period != 0) {
     oss << " full_every=" << full_attention_period;
     oss << " lin=" << linear_k_heads() << "/" << linear_v_heads() << "x"
@@ -933,6 +962,10 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.mla_score_multiplier == rhs.mla_score_multiplier &&
          lhs.dca_chunk_size == rhs.dca_chunk_size &&
          lhs.dca_local_size == rhs.dca_local_size &&
+         lhs.mrope_time == rhs.mrope_time &&
+         lhs.mrope_height == rhs.mrope_height &&
+         lhs.mrope_width == rhs.mrope_width &&
+         lhs.mrope_interleaved == rhs.mrope_interleaved &&
          lhs.dsa_topk == rhs.dsa_topk && lhs.dsa_heads == rhs.dsa_heads &&
          lhs.dsa_head_dim == rhs.dsa_head_dim &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&

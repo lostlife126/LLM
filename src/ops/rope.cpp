@@ -13,7 +13,8 @@ namespace {
 Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
                       int64_t rotary_dim, bool inverse,
                       Span<const double> frequencies, float magnitude,
-                      const std::vector<int64_t>* positions = nullptr) {
+                      const std::vector<int64_t>* positions = nullptr,
+                      const std::vector<int64_t>* table = nullptr) {
   LLM_CHECK_MSG(input.rank() >= 2, "RoPE нужны оси позиции и координаты");
   const int64_t head_dim = input.dim(-1);
   const int64_t sequence = input.dim(-2);
@@ -54,6 +55,11 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
                     static_cast<int64_t>(positions->size()) == sequence,
                 "позиций " << (positions != nullptr ? positions->size() : 0)
                            << " при " << sequence << " строках");
+  LLM_CHECK_MSG(table == nullptr ||
+                    static_cast<int64_t>(table->size()) == sequence * pairs,
+                "в таблице позиций " << (table != nullptr ? table->size() : 0)
+                                     << " значений, а строк " << sequence
+                                     << " при " << pairs << " парах");
   LLM_CHECK_MSG(frequencies.empty() ||
                     frequencies.size() == static_cast<std::size_t>(pairs),
                 "в таблице частот " << frequencies.size()
@@ -90,9 +96,14 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
     }
     for (int64_t step = 0; step < sequence; ++step) {
       // Свои позиции строк (двойное чанковое внимание) или подряд от сдвига.
-      const int64_t position =
-          positions != nullptr ? (*positions)[static_cast<std::size_t>(step)]
-                               : step + position_offset;
+      // У M-RoPE позиция своя у каждой ПАРЫ координат (ось T, H или W),
+      // поэтому таблица важнее списка строк.
+      int64_t position = step + position_offset;
+      if (table != nullptr) {
+        position = (*table)[static_cast<std::size_t>(step * pairs + pair)];
+      } else if (positions != nullptr) {
+        position = (*positions)[static_cast<std::size_t>(step)];
+      }
       const double angle = static_cast<double>(position) * frequency;
       const std::size_t index = static_cast<std::size_t>(step * pairs + pair);
       // Множитель сворачивается в косинус с синусом — так же, как у них
@@ -319,6 +330,73 @@ Tensor rope_backward_at(const Tensor& grad_output,
                         float magnitude) {
   return apply_rotation(grad_output, 0, theta, rotary_dim, true, frequencies,
                         magnitude, &positions);
+}
+
+Tensor rope_table(const Tensor& input, const std::vector<int64_t>& table,
+                  float theta, int64_t rotary_dim,
+                  Span<const double> frequencies, float magnitude) {
+  return apply_rotation(input, 0, theta, rotary_dim, false, frequencies,
+                        magnitude, nullptr, &table);
+}
+
+Tensor rope_backward_table(const Tensor& grad_output,
+                           const std::vector<int64_t>& table, float theta,
+                           int64_t rotary_dim, Span<const double> frequencies,
+                           float magnitude) {
+  return apply_rotation(grad_output, 0, theta, rotary_dim, true, frequencies,
+                        magnitude, nullptr, &table);
+}
+
+std::vector<int> mrope_pair_axes(const std::vector<int64_t>& section,
+                                 bool interleaved, int64_t pairs) {
+  LLM_CHECK_MSG(section.size() == 3,
+                "mrope_section из " << section.size() << " чисел, нужно три");
+  int64_t total = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    LLM_CHECK_MSG(section[i] >= 0, "mrope_section[" << i << "] отрицательно");
+    total += section[i];
+  }
+  LLM_CHECK_MSG(total == pairs, "сумма mrope_section " << total
+                                                       << " не равна числу пар "
+                                                       << pairs);
+  std::vector<int> axes(static_cast<std::size_t>(pairs), 0);
+  for (int64_t pair = 0; pair < pairs; ++pair) {
+    int axis = 0;
+    if (interleaved) {
+      // modeling_qwen3_vl.py: сначала всё на оси T, затем оси H и W
+      // перезаписывают пары 1, 4, 7, ... (до 3 * section[1]) и 2, 5, 8, ...
+      // (до 3 * section[2]).
+      if (pair % 3 == 1 && pair < 3 * section[1]) {
+        axis = 1;
+      } else if (pair % 3 == 2 && pair < 3 * section[2]) {
+        axis = 2;
+      }
+    } else {
+      // modeling_qwen2_vl.py: freq.split(mrope_section) и ось i % 3 у куска i,
+      // то есть три подряд идущих куска T, H, W.
+      axis = pair < section[0] ? 0 : (pair < section[0] + section[1] ? 1 : 2);
+    }
+    axes[static_cast<std::size_t>(pair)] = axis;
+  }
+  return axes;
+}
+
+std::vector<int64_t> mrope_table(
+    const std::vector<int64_t> (&axis_positions)[3],
+    const std::vector<int>& pair_axes) {
+  const std::size_t rows = axis_positions[0].size();
+  LLM_CHECK_MSG(
+      axis_positions[1].size() == rows && axis_positions[2].size() == rows,
+      "позиции трёх осей разной длины");
+  const std::size_t pairs = pair_axes.size();
+  std::vector<int64_t> table(rows * pairs);
+  for (std::size_t row = 0; row < rows; ++row) {
+    for (std::size_t pair = 0; pair < pairs; ++pair) {
+      table[row * pairs + pair] =
+          axis_positions[static_cast<std::size_t>(pair_axes[pair])][row];
+    }
+  }
+  return table;
 }
 
 }  // namespace ops

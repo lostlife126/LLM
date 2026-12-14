@@ -585,6 +585,25 @@ struct ModelConfig {
   int64_t dca_chunk_size = 0;
   int64_t dca_local_size = 0;
 
+  // Многомерный поворот M-RoPE (Qwen2-VL, Qwen2.5-VL, Qwen3-VL). Нули — обычный
+  // поворот. У текстовых токенов три оси позиции (время, высота, ширина)
+  // совпадают, и M-RoPE неотличим от обычного RoPE; различие появляется у
+  // токенов изображения и видео, где оси разведены (см. nn/mrope.h). Пары
+  // координат головы делятся между осями: mrope_time + mrope_height +
+  // mrope_width = head_dim / 2. Сумма обязана равняться числу пар, иначе часть
+  // пар осталась бы без оси.
+  //
+  // mrope_interleaved — раскладка Qwen3-VL: пары по очереди T, H, W, T, H, W...
+  // (оси H и W занимают пары 1, 4, 7... и 2, 5, 8..., остальные — T). Без неё —
+  // три подряд идущих куска, как у Qwen2-VL и Qwen2.5-VL.
+  //
+  // Источники: modeling_qwen2_vl.py и modeling_qwen3_vl.py (transformers,
+  // прочитаны). Векторов зрения у нас нет: позиции задаёт вызывающий.
+  int64_t mrope_time = 0;
+  int64_t mrope_height = 0;
+  int64_t mrope_width = 0;
+  bool mrope_interleaved = false;
+
   // Предсказание нескольких токенов (MTP; DeepSeek-V3). Ноль — прежняя модель.
   //
   // Идея. Обычная модель в каждой позиции предсказывает один следующий токен.
@@ -843,6 +862,9 @@ struct ModelConfig {
 
   // Включено ли двойное чанковое внимание и длина его чанка L.
   bool dca() const { return dca_chunk_size > 0; }
+
+  // Включён ли M-RoPE.
+  bool mrope() const { return mrope_time + mrope_height + mrope_width > 0; }
   int64_t dca_chunk_length() const { return dca_chunk_size - dca_local_size; }
 
   // Сколько каналов отдаёт внимание до выходной проекции: у MLA головы
@@ -1019,8 +1041,9 @@ struct ModelConfig {
 // (глубина и вес потери) добавил шестнадцать: 392 стало 408. Байт
 // moe_group_score_max поместился в выравнивание, размер остался 408. Три
 // размерности DSA добавили двадцать четыре: 408 стало 432. Размеры DCA добавили
-// шестнадцать: 432 стало 448.
-static_assert(sizeof(ModelConfig) == 448,
+// шестнадцать: 432 стало 448. Три куска M-RoPE и признак перемежения
+// добавили тридцать два: 448 стало 480.
+static_assert(sizeof(ModelConfig) == 480,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

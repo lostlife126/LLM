@@ -453,6 +453,24 @@ Var rope_at(const Var& input, const std::vector<int64_t>& positions,
       });
 }
 
+Var rope_table(const Var& input, const std::vector<int64_t>& table, float theta,
+               int64_t rotary_dim, Span<const double> frequencies,
+               float magnitude) {
+  Tensor value = ops::rope_table(input.value(), table, theta, rotary_dim,
+                                 frequencies, magnitude);
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const NodePtr node = input.node();
+  const std::vector<double> saved(frequencies.begin(), frequencies.end());
+  return Var::from_op(
+      std::move(value), "rope_table", {node},
+      [node, table, theta, rotary_dim, saved, magnitude](const Tensor& grad) {
+        node->accumulate(ops::rope_backward_table(
+            grad, table, theta, rotary_dim, make_span(saved), magnitude));
+      });
+}
+
 Var z_loss(const Var& logits) {
   Tensor value = ops::z_loss(logits.value());
   if (!tracking(logits)) {

@@ -105,6 +105,7 @@ add_library(llm_core
   src/nn/dropout.cpp
   src/nn/kv_cache.cpp
   src/nn/model.cpp
+  src/nn/mrope.cpp
   src/tokenizer/bpe.cpp
   src/tokenizer/char_bpe.cpp
   src/data/dataset.cpp
@@ -216,6 +217,7 @@ add_executable(llm_tests
   tests/test_char_bpe.cpp
   tests/test_deepseek_import.cpp
   tests/test_dca.cpp
+  tests/test_mrope.cpp
   tests/test_dsa.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp

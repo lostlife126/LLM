@@ -470,8 +470,8 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 }
 
 Var Attention::forward(const Var& input, int64_t position_offset,
-                       KvCache* cache, int64_t layer,
-                       ForwardStats* stats) const {
+                       KvCache* cache, int64_t layer, ForwardStats* stats,
+                       const MropePositions* mrope) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
@@ -569,6 +569,27 @@ Var Attention::forward(const Var& input, int64_t position_offset,
           autograd::rope_at(plain, inter, theta, config_.rope_rotary_dim,
                             frequencies, rope_magnitude_);
     }
+  } else if (config_.position == PositionKind::kRope && mrope != nullptr &&
+             config_.mrope()) {
+    // M-RoPE: у каждой пары координат своя позиция с одной из трёх осей.
+    // Ключи в кэше хранятся уже повёрнутыми по своим позициям, поэтому позиции
+    // нужны только токенам этого вызова.
+    for (int axis = 0; axis < 3; ++axis) {
+      LLM_CHECK_MSG(static_cast<int64_t>(mrope->axis[axis].size()) == seq,
+                    "позиций оси " << axis << ": " << mrope->axis[axis].size()
+                                   << " при " << seq << " токенах");
+    }
+    const std::vector<int> pair_axes = ops::mrope_pair_axes(
+        {config_.mrope_time, config_.mrope_height, config_.mrope_width},
+        config_.mrope_interleaved, head_dim / 2);
+    const std::vector<int64_t> table = ops::mrope_table(mrope->axis, pair_axes);
+    const Span<const double> frequencies = make_span(rope_frequencies_);
+    queries = autograd::rope_table(queries, table, config_.rope_theta,
+                                   config_.rope_rotary_dim, frequencies,
+                                   rope_magnitude_);
+    keys = autograd::rope_table(keys, table, config_.rope_theta,
+                                config_.rope_rotary_dim, frequencies,
+                                rope_magnitude_);
   } else if (config_.position == PositionKind::kRope) {
     // Слой с окном при заданном локальном основании вращается со своим
     // основанием и БЕЗ растяжения: растяжение у Gemma 3 относится к глобальным
@@ -2008,7 +2029,8 @@ Var Block::feed_forward(const Var& input, ForwardStats* stats,
 }
 
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
-               int64_t layer, ForwardStats* stats) const {
+               int64_t layer, ForwardStats* stats,
+               const MropePositions* mrope) const {
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
@@ -2032,18 +2054,19 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
     return latent_attention_.forward(input, position_offset, cache, layer,
                                      stats);
   }
-  return attention_.forward(input, position_offset, cache, layer, stats);
+  return attention_.forward(input, position_offset, cache, layer, stats, mrope);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
-                   int64_t layer, ForwardStats* stats,
-                   RouterTrace* trace) const {
+                   int64_t layer, ForwardStats* stats, RouterTrace* trace,
+                   const MropePositions* mrope) const {
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
-    const Var attended = dropout(
-        mix(input, position_offset, cache, layer, stats), config_.dropout);
+    const Var attended =
+        dropout(mix(input, position_offset, cache, layer, stats, mrope),
+                config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
@@ -2061,7 +2084,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // зануляется та поправка, которая идёт в остаток, то есть уже
     // нормированная.
     Var attended = mix(attention_norm_.forward(input), position_offset, cache,
-                       layer, stats);
+                       layer, stats, mrope);
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
@@ -2279,14 +2302,15 @@ Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
 
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache, ForwardStats* stats,
-                   RouterTrace* trace) const {
-  return output_logits(
-      hidden_states(ids, batch, seq, position_offset, cache, stats, trace));
+                   RouterTrace* trace, const MropePositions* mrope) const {
+  return output_logits(hidden_states(ids, batch, seq, position_offset, cache,
+                                     stats, trace, mrope));
 }
 
 Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                          int64_t seq, int64_t position_offset, KvCache* cache,
-                         ForwardStats* stats, RouterTrace* trace) const {
+                         ForwardStats* stats, RouterTrace* trace,
+                         const MropePositions* mrope) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -2317,7 +2341,8 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
 
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
-                                    static_cast<int64_t>(layer), stats, trace);
+                                    static_cast<int64_t>(layer), stats, trace,
+                                    mrope);
   }
   // Длина кэша сдвигается один раз, после всех слоёв: они дописывают один и
   // тот же блок позиций, и сдвиг внутри цикла сбил бы отсчёт для следующего
@@ -2420,9 +2445,10 @@ Var Model::project_logits(const Var& hidden) const {
 }
 
 Var Model::forward_last(const std::vector<int32_t>& ids, int64_t batch,
-                        int64_t seq, int64_t position_offset,
-                        KvCache* cache) const {
-  const Var logits = forward(ids, batch, seq, position_offset, cache);
+                        int64_t seq, int64_t position_offset, KvCache* cache,
+                        const MropePositions* mrope) const {
+  const Var logits =
+      forward(ids, batch, seq, position_offset, cache, nullptr, nullptr, mrope);
   // Генерации нужна только последняя позиция. Остальные логиты посчитаны зря
   // лишь при обработке затравки; на шаге генерации позиция и так одна.
   const Var last = autograd::slice(logits, 1, seq - 1, 1);
