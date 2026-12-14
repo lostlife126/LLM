@@ -1,5 +1,6 @@
 #include "nn/model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -729,6 +730,23 @@ LatentAttention::LatentAttention(const ModelConfig& config, Rng* rng,
                   config.init_std, rng, false, storage);
   output_ = Linear(config.mla_output_dim(), d_model, residual_init_std(config),
                    rng, false, storage);
+  if (config.dsa()) {
+    // Всегда во float, даже при квантованном хранении остальных весов: это
+    // лёгкий индексатор, а не большие матрицы, ради которых квантуют.
+    index_q_ = Linear(config.mla_q_rank, config.dsa_heads * config.dsa_head_dim,
+                      config.init_std, rng, false, WeightStorage::kFloat);
+    index_k_ = Linear(d_model, config.dsa_head_dim, config.init_std, rng, false,
+                      WeightStorage::kFloat);
+    index_weights_ = Linear(d_model, config.dsa_heads, config.init_std, rng,
+                            false, WeightStorage::kFloat);
+    index_norm_weight_ =
+        Var::constant(Tensor::full(Shape({config.dsa_head_dim}), 1.0f));
+    index_norm_bias_ =
+        Var::constant(Tensor::zeros(Shape({config.dsa_head_dim})));
+    index_q_.freeze();
+    index_k_.freeze();
+    index_weights_.freeze();
+  }
 
   // Частоты считаются для ЧАСТИ С ПОЗИЦИЕЙ: поворачивается она одна, и
   // знаменатель лестницы частот — её ширина, а не размерность головы.
@@ -756,10 +774,11 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
 
   // --- запрос ---
   Var q_flat;
+  Var q_resid;  // сжатый запрос после нормировки: он же вход индексатора DSA
   if (config_.mla_q_rank > 0) {
-    q_flat = q_up_.forward(autograd::rms_norm(q_down_.forward(input), q_norm_,
-                                              config_.norm_eps,
-                                              config_.zero_centered_norm));
+    q_resid = autograd::rms_norm(q_down_.forward(input), q_norm_,
+                                 config_.norm_eps, config_.zero_centered_norm);
+    q_flat = q_up_.forward(q_resid);
   } else {
     q_flat = query_.forward(input);
   }
@@ -803,6 +822,15 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
     key_length = cached_latent.shape().dim(2);
   }
 
+  // Выбор позиций индексатором DSA: добавка к оценкам каждой головы. Ключи
+  // индексатора дописываются в кэш здесь же, после основных ключей того же
+  // слоя.
+  Var index_bias;
+  if (config_.dsa()) {
+    index_bias = Var::constant(
+        index_selection(input, q_resid, position_offset, cache, layer));
+  }
+
   // Шаг генерации по кэшу: одна позиция запроса, ключи — все накопленные.
   // Раскрывать скрытое представление всех T позиций ради одного запроса —
   // именно то, чего MLA придумано избегать: матрицу раскрытия переносят на
@@ -811,7 +839,8 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
   // раскрытие дороже: на одной позиции с кэшем и при float-весе.
   if (cache != nullptr && seq == 1 && kv_up_.dense_weight() != nullptr) {
     return attend_absorbed(q_nope, q_rot, latent_all, k_rot_all,
-                           position_offset, stats);
+                           position_offset,
+                           config_.dsa() ? &index_bias : nullptr, stats);
   }
 
   // --- раскрытие скрытого представления в ключи и значения голов ---
@@ -840,7 +869,10 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
                                 Shape({batch, key_length, rope_dim})),
               -2, -1)),
       Shape({batch * heads, seq, key_length}));
-  const Var scores = autograd::add(scores_nope, scores_rot);
+  Var scores = autograd::add(scores_nope, scores_rot);
+  if (config_.dsa()) {
+    scores = autograd::add(scores, index_bias);
+  }
 
   const Var weights = autograd::masked_softmax(
       scores, config_.attention_scale(), position_offset, 0, Var());
@@ -857,10 +889,150 @@ Var LatentAttention::forward(const Var& input, int64_t position_offset,
   return output_.forward(result);
 }
 
+Tensor LatentAttention::index_selection(const Var& input, const Var& q_resid,
+                                        int64_t position_offset, KvCache* cache,
+                                        int64_t layer) const {
+  // Весь расчёт без ленты: выбор дискретен, и до весов индексатора градиент
+  // не идёт.
+  const autograd::NoGradGuard no_grad;
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t heads = config_.dsa_heads;
+  const int64_t dim = config_.dsa_head_dim;
+  const int64_t rope_dim = config_.mla_rope_dim;
+
+  const Tensor q_all = index_q_.forward(q_resid).value().contiguous();
+  const Tensor k_all =
+      autograd::layer_norm(index_k_.forward(input), index_norm_weight_,
+                           index_norm_bias_, 1e-6f)
+          .value()
+          .contiguous();  // (b, s, dim)
+  const Tensor w_all = index_weights_.forward(input).value().contiguous();
+
+  // Поворот первых mla_rope_dim каналов головы. Ядро вращает пары соседних
+  // каналов; чужие веса переставлены при чтении так, чтобы это совпало с их
+  // «половинками» (см. hf_import), поэтому здесь поворот прямой, тем же ядром
+  // и теми же частотами, что и у основного внимания.
+  Tensor q_rot = Tensor::uninitialized(Shape({batch, heads, seq, rope_dim}));
+  Tensor k_rot = Tensor::uninitialized(Shape({batch, 1, seq, rope_dim}));
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t s = 0; s < seq; ++s) {
+      for (int64_t h = 0; h < heads; ++h) {
+        const float* from = q_all.data() + ((b * seq + s) * heads + h) * dim;
+        float* to = q_rot.data() + ((b * heads + h) * seq + s) * rope_dim;
+        for (int64_t i = 0; i < rope_dim; ++i) {
+          to[i] = from[i];
+        }
+      }
+      const float* from = k_all.data() + (b * seq + s) * dim;
+      float* to = k_rot.data() + (b * seq + s) * rope_dim;
+      for (int64_t i = 0; i < rope_dim; ++i) {
+        to[i] = from[i];
+      }
+    }
+  }
+  const Span<const double> frequencies = make_span(rope_frequencies_);
+  q_rot = ops::rope(q_rot, position_offset, config_.rope_theta, 0, frequencies,
+                    rope_magnitude_)
+              .contiguous();
+  k_rot = ops::rope(k_rot, position_offset, config_.rope_theta, 0, frequencies,
+                    rope_magnitude_)
+              .contiguous();
+  Tensor q_final = Tensor::uninitialized(Shape({batch, seq, heads, dim}));
+  Tensor k_final = Tensor::uninitialized(Shape({batch, seq, dim}));
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t s = 0; s < seq; ++s) {
+      for (int64_t h = 0; h < heads; ++h) {
+        const float* rotated =
+            q_rot.data() + ((b * heads + h) * seq + s) * rope_dim;
+        const float* original =
+            q_all.data() + ((b * seq + s) * heads + h) * dim;
+        float* to = q_final.data() + ((b * seq + s) * heads + h) * dim;
+        for (int64_t i = 0; i < dim; ++i) {
+          to[i] = i < rope_dim ? rotated[i] : original[i];
+        }
+      }
+      const float* rotated = k_rot.data() + (b * seq + s) * rope_dim;
+      const float* original = k_all.data() + (b * seq + s) * dim;
+      float* to = k_final.data() + (b * seq + s) * dim;
+      for (int64_t i = 0; i < dim; ++i) {
+        to[i] = i < rope_dim ? rotated[i] : original[i];
+      }
+    }
+  }
+
+  Tensor keys = k_final;
+  if (cache != nullptr) {
+    cache->append_index(layer, k_final, &keys);
+  }
+  const Tensor key_view = keys.contiguous();  // (b, key_length, dim)
+  const int64_t key_length = key_view.dim(1);
+
+  // В источнике оценка умножается на dim^-0.5 (под ReLU) и на heads^-0.5 (на
+  // вес головы). Оба множителя положительны и одинаковы для всех позиций
+  // строки, поэтому порядок позиций, то есть выбор лучших, от них не зависит —
+  // единственное, для чего оценка здесь нужна. Они опущены; порча, убирающая
+  // их, тестов и не может поймать, и это не недосмотр (тест согласия с
+  // формулами transformers их содержит).
+  const float kHidden = -1e30f;
+  Tensor bias =
+      Tensor::uninitialized(Shape({batch * config_.n_heads, seq, key_length}));
+  std::fill(bias.data(), bias.data() + bias.numel(), kHidden);
+
+  // Строки независимы, поэтому деление по ним даёт один и тот же результат при
+  // любом числе потоков.
+  parallel_range(batch * seq, 1, [&](int64_t first, int64_t last) {
+    std::vector<float> score;
+    std::vector<int64_t> order;
+    for (int64_t row = first; row < last; ++row) {
+      const int64_t b = row / seq;
+      const int64_t s = row % seq;
+      const int64_t visible = std::min(key_length, position_offset + s + 1);
+      score.assign(static_cast<std::size_t>(visible), 0.0f);
+      for (int64_t t = 0; t < visible; ++t) {
+        const float* key = key_view.data() + (b * key_length + t) * dim;
+        float total = 0.0f;
+        for (int64_t h = 0; h < heads; ++h) {
+          const float* query = q_final.data() + (row * heads + h) * dim;
+          float dot = 0.0f;
+          for (int64_t i = 0; i < dim; ++i) {
+            dot += query[i] * key[i];
+          }
+          const float activated = dot > 0.0f ? dot : 0.0f;
+          total += w_all.data()[row * heads + h] * activated;
+        }
+        score[static_cast<std::size_t>(t)] = total;
+      }
+      order.resize(static_cast<std::size_t>(visible));
+      for (int64_t t = 0; t < visible; ++t) {
+        order[static_cast<std::size_t>(t)] = t;
+      }
+      const int64_t keep = std::min(config_.dsa_topk, visible);
+      // Равенства разрешаются меньшим номером позиции, как у остальных
+      // выборов лучших у нас.
+      std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                        [&](int64_t a, int64_t c) {
+                          const float x = score[static_cast<std::size_t>(a)];
+                          const float y = score[static_cast<std::size_t>(c)];
+                          return x != y ? x > y : a < c;
+                        });
+      for (int64_t head = 0; head < config_.n_heads; ++head) {
+        float* out =
+            bias.data() + ((b * config_.n_heads + head) * seq + s) * key_length;
+        for (int64_t j = 0; j < keep; ++j) {
+          out[order[static_cast<std::size_t>(j)]] = 0.0f;
+        }
+      }
+    }
+  });
+  return bias;
+}
+
 Var LatentAttention::attend_absorbed(const Var& q_nope, const Var& q_rot,
                                      const Var& latent_all,
                                      const Var& k_rot_all,
                                      int64_t position_offset,
+                                     const Var* index_bias,
                                      ForwardStats* stats) const {
   const int64_t batch = q_nope.shape().dim(0);
   const int64_t heads = config_.n_heads;
@@ -910,8 +1082,11 @@ Var LatentAttention::attend_absorbed(const Var& q_nope, const Var& q_rot,
       autograd::transpose(
           autograd::reshape(k_rot_all, Shape({batch, key_length, rope_dim})),
           -2, -1));
-  const Var scores = autograd::reshape(autograd::add(scores_nope, scores_rot),
-                                       Shape({batch * heads, 1, key_length}));
+  Var scores = autograd::reshape(autograd::add(scores_nope, scores_rot),
+                                 Shape({batch * heads, 1, key_length}));
+  if (index_bias != nullptr) {
+    scores = autograd::add(scores, *index_bias);
+  }
   const Var weights = autograd::masked_softmax(
       scores, config_.attention_scale(), position_offset, 0, Var());
   if (stats != nullptr) {
@@ -1006,6 +1181,19 @@ void LatentAttention::collect(const std::string& prefix,
   out->push_back(kv_norm);
   kv_up_.collect(prefix + ".kv_up", out, prepared);
   output_.collect(prefix + ".output", out, prepared);
+  if (config_.dsa()) {
+    index_q_.collect(prefix + ".indexer.wq_b", out, prepared);
+    index_k_.collect(prefix + ".indexer.wk", out, prepared);
+    NamedParameter norm_weight;
+    norm_weight.name = prefix + ".indexer.k_norm.weight";
+    norm_weight.value = &index_norm_weight_;
+    out->push_back(norm_weight);
+    NamedParameter norm_bias;
+    norm_bias.name = prefix + ".indexer.k_norm.bias";
+    norm_bias.value = &index_norm_bias_;
+    out->push_back(norm_bias);
+    index_weights_.collect(prefix + ".indexer.weights_proj", out, prepared);
+  }
 }
 
 Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,

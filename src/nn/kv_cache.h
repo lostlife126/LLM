@@ -76,6 +76,13 @@ class KvCache {
   void append(int64_t layer, const Tensor& keys, const Tensor& values,
               Tensor* keys_view, Tensor* values_view);
 
+  // Ключи индексатора DSA слоя: (batch, seq, dsa_head_dim) дописываются с той
+  // же позиции, что и append, и возвращается вид на весь накопленный префикс
+  // (batch, length + seq, dsa_head_dim). Вызывать после append того же слоя и
+  // до advance. Откат длины (truncate) отрезает и их: они читаются только в
+  // пределах длины, как ключи и значения.
+  void append_index(int64_t layer, const Tensor& keys, Tensor* keys_view);
+
   // Сдвигает длину после того, как все слои дописали свой блок.
   void advance(int64_t count);
 
@@ -108,6 +115,7 @@ class KvCache {
   std::vector<LayerKind> kinds_;
   std::vector<Tensor> keys_;
   std::vector<Tensor> values_;
+  std::vector<Tensor> index_keys_;  // пусты, если DSA выключено
   std::vector<LinearState> linear_;
   // Слоты после основных слоёв принадлежат модулям MTP, и у каждого своя длина.
   int64_t main_layers_;
@@ -118,6 +126,7 @@ class KvCache {
   int64_t key_dim_;  // канал ключей: head_dim, у MLA — ширина скрытого
                      // представления
   int64_t value_dim_;  // канал значений: head_dim, у MLA — часть с позицией
+  int64_t index_dim_;  // канал ключей индексатора DSA, ноль без DSA
   int64_t length_;
 };
 

@@ -727,7 +727,10 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.mla_nope_dim == config.model.mla_nope_dim &&
           shape.mla_rope_dim == config.model.mla_rope_dim &&
           shape.mla_value_dim == config.model.mla_value_dim &&
-          shape.mla_score_multiplier == config.model.mla_score_multiplier,
+          shape.mla_score_multiplier == config.model.mla_score_multiplier &&
+          shape.dsa_topk == config.model.dsa_topk &&
+          shape.dsa_heads == config.model.dsa_heads &&
+          shape.dsa_head_dim == config.model.dsa_head_dim,
       "модель собрана с другими развилками, чем описано в "
       "config.json");
   if (shape.full_attention_period != 0) {
@@ -871,6 +874,38 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       plain(from + "kv_a_layernorm.weight", to + "kv_norm");
       transposed(from + "kv_b_proj.weight", to + "kv_up.weight");
       transposed(from + "o_proj.weight", to + "output.weight");
+      if (shape.dsa()) {
+        // Индексатор DSA (DeepseekV32Indexer). Поворот у него «половинками»,
+        // как у Llama, а наше ядро вращает соседние пары, поэтому первые
+        // mla_rope_dim каналов каждой головы переставляются теми же функциями,
+        // что и у Qwen, — в проекциях запроса и ключа и в весе со сдвигом
+        // k_norm. Перестановка каналов не меняет ни скалярных произведений,
+        // ни статистики LayerNorm, поэтому оценки остаются теми же.
+        const int64_t rope = shape.mla_rope_dim;
+        const std::string idx = from + "indexer.";
+        const std::string idx_to = to + "indexer.";
+        copy_into(transpose_matrix(halves_to_pairs(
+                      read_float(idx + "wq_b.weight"), shape.dsa_heads,
+                      shape.dsa_head_dim, rope)),
+                  find_parameter(&parameters, idx_to + "wq_b.weight"),
+                  idx + "wq_b.weight", &report.values_copied);
+        used.push_back(idx + "wq_b.weight");
+        copy_into(
+            transpose_matrix(halves_to_pairs(read_float(idx + "wk.weight"), 1,
+                                             shape.dsa_head_dim, rope)),
+            find_parameter(&parameters, idx_to + "wk.weight"),
+            idx + "wk.weight", &report.values_copied);
+        used.push_back(idx + "wk.weight");
+        const char* const norm_parts[2] = {"k_norm.weight", "k_norm.bias"};
+        for (int part = 0; part < 2; ++part) {
+          copy_into(permute_norm_weight(file.read(idx + norm_parts[part]), rope,
+                                        true),
+                    find_parameter(&parameters, idx_to + norm_parts[part]),
+                    idx + norm_parts[part], &report.values_copied);
+          used.push_back(idx + norm_parts[part]);
+        }
+        transposed(idx + "weights_proj.weight", idx_to + "weights_proj.weight");
+      }
     } else {
       const std::string from = source + "self_attn.";
       const std::string to = target + "attention.";

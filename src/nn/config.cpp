@@ -78,6 +78,9 @@ void ModelConfig::validate() const {
                       mla_value_dim == 0 && mla_score_multiplier == 1.0f,
                   "заданы размерности MLA, но скрытого представления нет "
                   "(mla_kv_rank = 0) — они ни на что не влияют");
+    LLM_CHECK_MSG(dsa_topk == 0 && dsa_heads == 0 && dsa_head_dim == 0,
+                  "задано разреженное внимание DSA, но скрытого "
+                  "представления нет — индексатор работает только с MLA");
   } else {
     LLM_CHECK_MSG(mla_nope_dim > 0 && mla_rope_dim > 0 && mla_value_dim > 0,
                   "у MLA части запроса "
@@ -91,6 +94,28 @@ void ModelConfig::validate() const {
         mla_score_multiplier > 0.0f && std::isfinite(mla_score_multiplier),
         "множитель масштаба MLA " << mla_score_multiplier
                                   << " не положителен или не конечен");
+    LLM_CHECK_MSG(dsa_topk >= 0 && dsa_heads >= 0 && dsa_head_dim >= 0,
+                  "размерность индексатора DSA отрицательна");
+    if (dsa()) {
+      LLM_CHECK_MSG(
+          dsa_heads > 0 && dsa_head_dim > 0,
+          "DSA включено (dsa_topk = " << dsa_topk << "), а голов индексатора "
+                                      << dsa_heads << " или размерность головы "
+                                      << dsa_head_dim << " не положительны");
+      LLM_CHECK_MSG(mla_q_rank > 0,
+                    "индексатор DSA берёт на вход сжатый запрос, а у MLA его "
+                    "нет (mla_q_rank = 0)");
+      LLM_CHECK_MSG(dsa_head_dim >= mla_rope_dim,
+                    "голова индексатора " << dsa_head_dim
+                                          << " уже части с позицией "
+                                          << mla_rope_dim
+                                          << ": поворот идёт по её первым "
+                                             "каналам");
+    } else {
+      LLM_CHECK_MSG(dsa_heads == 0 && dsa_head_dim == 0,
+                    "заданы размерности индексатора DSA, но dsa_topk = 0 — "
+                    "они ни на что не влияют");
+    }
     LLM_CHECK_MSG(position == PositionKind::kRope,
                   "MLA несёт позицию отдельной частью с поворотом, а способ "
                   "кодирования позиции другой");
@@ -529,6 +554,11 @@ int64_t ModelConfig::parameter_count() const {
                   + d_model * (mla_kv_rank + mla_rope_dim) + mla_kv_rank +
                   mla_kv_rank * n_heads * (mla_nope_dim + mla_value_dim) +
                   mla_output_dim() * d_model  // o_proj
+                  // Индексатор DSA: wq_b, wk, вес и сдвиг k_norm, weights_proj.
+                  + (dsa() ? mla_q_rank * dsa_heads * dsa_head_dim +
+                                 d_model * dsa_head_dim + 2 * dsa_head_dim +
+                                 d_model * dsa_heads
+                           : 0)
             : 0;
   const int64_t attention =
       mla() ? latent_attention
@@ -702,6 +732,9 @@ std::string ModelConfig::to_string() const {
     if (mla_score_multiplier != 1.0f) {
       oss << " mscale2=" << mla_score_multiplier;
     }
+    if (dsa()) {
+      oss << " dsa=" << dsa_topk << "/" << dsa_heads << "x" << dsa_head_dim;
+    }
   }
   if (query_pre_attn_scalar > 0.0f) {
     oss << " q_scalar=" << query_pre_attn_scalar;
@@ -868,6 +901,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.mla_rope_dim == rhs.mla_rope_dim &&
          lhs.mla_value_dim == rhs.mla_value_dim &&
          lhs.mla_score_multiplier == rhs.mla_score_multiplier &&
+         lhs.dsa_topk == rhs.dsa_topk && lhs.dsa_heads == rhs.dsa_heads &&
+         lhs.dsa_head_dim == rhs.dsa_head_dim &&
          lhs.moe_balance_coef == rhs.moe_balance_coef &&
          lhs.rope_scaling == rhs.rope_scaling &&
          lhs.rope_scaling_factor == rhs.rope_scaling_factor &&

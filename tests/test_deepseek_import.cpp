@@ -57,6 +57,10 @@ struct Spec {
   bool normalize = true;  // только V3
   bool use_bias = true;  // только V3: ненулевой сдвиг в файле
   bool limited = false;  // только V2: group_limited_greedy
+  // Разреженное внимание DSA (V3.2): нуль — выключено.
+  int64_t dsa_topk = 0;
+  int64_t index_heads = 3;
+  int64_t index_dim = 8;
   // Только для сторожей: оценка группы суммой двух лучших, как у V3, а не
   // максимумом — чтобы видеть, что различие между ними заметно на этих данных.
   bool sum_scores = false;
@@ -90,7 +94,9 @@ std::string config_json(const Spec& s) {
   out << "{\n";
   out << "  \"architectures\": [\""
       << (s.v3 ? "DeepseekV3ForCausalLM" : "DeepseekV2ForCausalLM") << "\"],\n";
-  out << "  \"model_type\": \"" << (s.v3 ? "deepseek_v3" : "deepseek_v2")
+  out << "  \"model_type\": \""
+      << (s.dsa_topk > 0 ? "deepseek_v32"
+                         : (s.v3 ? "deepseek_v3" : "deepseek_v2"))
       << "\",\n";
   out << "  \"vocab_size\": " << s.vocab << ",\n";
   out << "  \"hidden_size\": " << s.d << ",\n";
@@ -122,7 +128,13 @@ std::string config_json(const Spec& s) {
     out << "  \"topk_group\": " << s.top_groups << ",\n";
     out << "  \"norm_topk_prob\": " << (s.normalize ? "true" : "false")
         << ",\n";
-    out << "  \"rope_interleave\": true,\n";
+    if (s.dsa_topk > 0) {
+      out << "  \"index_n_heads\": " << s.index_heads << ",\n";
+      out << "  \"index_head_dim\": " << s.index_dim << ",\n";
+      out << "  \"index_topk\": " << s.dsa_topk << ",\n";
+    } else {
+      out << "  \"rope_interleave\": true,\n";
+    }
     out << "  \"topk_method\": \"noaux_tc\",\n";
     out << "  \"scoring_func\": \"sigmoid\",\n";
     out << "  \"num_nextn_predict_layers\": " << s.mtp_file << ",\n";
@@ -226,6 +238,16 @@ void add_layer(Weights& w, const Spec& s, int64_t l) {
   w.matrix(p + "self_attn.kv_b_proj.weight", s.heads * (s.nope + s.value),
            s.kv_rank);
   w.matrix(p + "self_attn.o_proj.weight", s.d, s.heads * s.value);
+  if (s.dsa_topk > 0) {
+    // Индексатор: имена и формы — DeepseekV32Indexer.
+    w.matrix(p + "self_attn.indexer.wq_b.weight", s.index_heads * s.index_dim,
+             s.q_rank);
+    w.matrix(p + "self_attn.indexer.wk.weight", s.index_dim, s.d);
+    w.vector_of(p + "self_attn.indexer.k_norm.weight", s.index_dim, 1.0, 0.4);
+    w.vector_of(p + "self_attn.indexer.k_norm.bias", s.index_dim, 0.0, 0.6);
+    w.matrix(p + "self_attn.indexer.weights_proj.weight", s.index_heads, s.d,
+             3.0);
+  }
   if (is_moe_layer(s, l)) {
     w.matrix(p + "mlp.gate.weight", s.experts, s.d, 4.0);
     if (s.v3) {
@@ -527,6 +549,42 @@ Vec moe_forward(const Spec& s, const Weights& w, const std::string& p,
   return out;
 }
 
+// Поворот «половинками» (rotate_half): пара (i, i + n/2), частота i. Так
+// вращает индексатор DSA (apply_rotary_pos_emb в modeling_deepseek_v32.py).
+Vec rotate_halves(const Vec& r, int64_t position, const Vec& inverse,
+                  double attention_factor) {
+  const std::size_t half = r.size() / 2;
+  Vec out(r.size());
+  for (std::size_t i = 0; i < half; ++i) {
+    const double angle = static_cast<double>(position) * inverse[i];
+    const double c = std::cos(angle) * attention_factor;
+    const double s = std::sin(angle) * attention_factor;
+    out[i] = r[i] * c - r[half + i] * s;
+    out[half + i] = r[half + i] * c + r[i] * s;
+  }
+  return out;
+}
+
+Vec layer_norm_ref(const Vec& x, const Raw& weight, const Raw& bias,
+                   double eps) {
+  double mean = 0.0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    mean += x[i];
+  }
+  mean /= static_cast<double>(x.size());
+  double variance = 0.0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    variance += (x[i] - mean) * (x[i] - mean);
+  }
+  variance /= static_cast<double>(x.size());
+  Vec y(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    y[i] = (x[i] - mean) / std::sqrt(variance + eps) * weight.values[i] +
+           bias.values[i];
+  }
+  return y;
+}
+
 // Один слой по формулам transformers над xs (позиции по порядку). Тот же код
 // проходит основные слои и блок модуля MTP.
 void run_layer(const Spec& s, const Weights& w, int64_t l, std::vector<Vec>* xs,
@@ -549,15 +607,19 @@ void run_layer(const Spec& s, const Weights& w, int64_t l, std::vector<Vec>* xs,
   std::vector<Vec> q(static_cast<std::size_t>(T));
   std::vector<Vec> latent(static_cast<std::size_t>(T));
   std::vector<Vec> k_rot(static_cast<std::size_t>(T));
+  std::vector<Vec> inputs(static_cast<std::size_t>(T));  // для индексатора
+  std::vector<Vec> residues(static_cast<std::size_t>(T));  // сжатый запрос
   for (int64_t t = 0; t < T; ++t) {
     const Vec h = rms_norm(x[static_cast<std::size_t>(t)],
                            w.get(p + "input_layernorm.weight"), eps);
+    inputs[static_cast<std::size_t>(t)] = h;
     Vec query;
     if (s.q_rank > 0) {
-      query =
-          matvec(w.get(p + "self_attn.q_b_proj.weight"),
-                 rms_norm(matvec(w.get(p + "self_attn.q_a_proj.weight"), h),
-                          w.get(p + "self_attn.q_a_layernorm.weight"), eps));
+      residues[static_cast<std::size_t>(t)] =
+          rms_norm(matvec(w.get(p + "self_attn.q_a_proj.weight"), h),
+                   w.get(p + "self_attn.q_a_layernorm.weight"), eps);
+      query = matvec(w.get(p + "self_attn.q_b_proj.weight"),
+                     residues[static_cast<std::size_t>(t)]);
     } else {
       query = matvec(w.get(p + "self_attn.q_proj.weight"), h);
     }
@@ -587,6 +649,77 @@ void run_layer(const Spec& s, const Weights& w, int64_t l, std::vector<Vec>* xs,
     }
     q[static_cast<std::size_t>(t)] = rotated;
   }
+  // Индексатор DSA (DeepseekV32Indexer.forward): оценка позиции u для
+  // запроса t — сумма по головам w_h * ReLU(D^-0.5 q_h . k_u), поворот
+  // «половинками» по первым qk_rope_head_dim каналам головы; выбираются
+  // index_topk лучших среди u <= t.
+  std::vector<std::vector<bool>> allowed(static_cast<std::size_t>(T));
+  for (int64_t t = 0; t < T; ++t) {
+    allowed[static_cast<std::size_t>(t)].assign(static_cast<std::size_t>(t + 1),
+                                                true);
+  }
+  if (s.dsa_topk > 0) {
+    const int64_t H = s.index_heads;
+    const int64_t D = s.index_dim;
+    std::vector<Vec> keys(static_cast<std::size_t>(T));
+    std::vector<Vec> queries(static_cast<std::size_t>(T));
+    std::vector<Vec> head_weights(static_cast<std::size_t>(T));
+    for (int64_t t = 0; t < T; ++t) {
+      const Vec& h = inputs[static_cast<std::size_t>(t)];
+      Vec k =
+          layer_norm_ref(matvec(w.get(p + "self_attn.indexer.wk.weight"), h),
+                         w.get(p + "self_attn.indexer.k_norm.weight"),
+                         w.get(p + "self_attn.indexer.k_norm.bias"), 1e-6);
+      const Vec k_head(k.begin(), k.begin() + s.rope);
+      const Vec k_turned = rotate_halves(k_head, t, inverse, attention_factor);
+      std::copy(k_turned.begin(), k_turned.end(), k.begin());
+      keys[static_cast<std::size_t>(t)] = k;
+
+      Vec q = matvec(w.get(p + "self_attn.indexer.wq_b.weight"),
+                     residues[static_cast<std::size_t>(t)]);
+      for (int64_t head = 0; head < H; ++head) {
+        const Vec part(q.begin() + head * D, q.begin() + head * D + s.rope);
+        const Vec turned = rotate_halves(part, t, inverse, attention_factor);
+        std::copy(turned.begin(), turned.end(), q.begin() + head * D);
+      }
+      queries[static_cast<std::size_t>(t)] = q;
+      Vec weights =
+          matvec(w.get(p + "self_attn.indexer.weights_proj.weight"), h);
+      for (std::size_t i = 0; i < weights.size(); ++i) {
+        weights[i] *= std::pow(static_cast<double>(H), -0.5);
+      }
+      head_weights[static_cast<std::size_t>(t)] = weights;
+    }
+    for (int64_t t = 0; t < T; ++t) {
+      std::vector<std::pair<double, int64_t>> ranked;
+      for (int64_t u = 0; u <= t; ++u) {
+        double total = 0.0;
+        for (int64_t head = 0; head < H; ++head) {
+          double dot = 0.0;
+          for (int64_t i = 0; i < D; ++i) {
+            dot +=
+                queries[static_cast<std::size_t>(t)]
+                       [static_cast<std::size_t>(head * D + i)] *
+                keys[static_cast<std::size_t>(u)][static_cast<std::size_t>(i)];
+          }
+          total += head_weights[static_cast<std::size_t>(t)]
+                               [static_cast<std::size_t>(head)] *
+                   std::max(0.0, dot * std::pow(static_cast<double>(D), -0.5));
+        }
+        ranked.push_back(std::make_pair(-total, u));  // по убыванию оценки
+      }
+      std::sort(ranked.begin(), ranked.end());
+      std::fill(allowed[static_cast<std::size_t>(t)].begin(),
+                allowed[static_cast<std::size_t>(t)].end(), false);
+      for (int64_t j = 0;
+           j <
+           std::min<int64_t>(s.dsa_topk, static_cast<int64_t>(ranked.size()));
+           ++j) {
+        allowed[static_cast<std::size_t>(t)][static_cast<std::size_t>(
+            ranked[static_cast<std::size_t>(j)].second)] = true;
+      }
+    }
+  }
   std::vector<Vec> expanded(static_cast<std::size_t>(T));
   for (int64_t t = 0; t < T; ++t) {
     expanded[static_cast<std::size_t>(t)] =
@@ -612,7 +745,10 @@ void run_layer(const Spec& s, const Weights& w, int64_t l, std::vector<Vec>* xs,
                [static_cast<std::size_t>(head * qk + s.nope + i)] *
               k_rot[static_cast<std::size_t>(u)][static_cast<std::size_t>(i)];
         }
-        score[static_cast<std::size_t>(u)] = dot * scaling;
+        score[static_cast<std::size_t>(u)] =
+            allowed[static_cast<std::size_t>(t)][static_cast<std::size_t>(u)]
+                ? dot * scaling
+                : -1e300;
         top = std::max(top, score[static_cast<std::size_t>(u)]);
       }
       double sum = 0.0;
@@ -778,9 +914,10 @@ double compare_with_reference(const Spec& s, uint32_t seed, double* spread,
 
 namespace {
 
-// Допуск взят измерением: на всех вариантах ниже ошибка 2.5e-7..5.0e-7
-// (печатается при прогоне), допуск — в четыре раза выше наибольшей.
-const double kTolerance = 2.0e-6;
+// Допуск взят измерением: на всех вариантах ниже ошибка 1.4e-7..6.7e-7
+// (печатается при прогоне; наибольшая — модуль MTP с индексатором на глубине
+// два), допуск — в четыре раза выше наибольшей.
+const double kTolerance = 2.7e-6;
 
 struct Variant {
   const char* name;
@@ -826,6 +963,21 @@ std::vector<Variant> variants() {
   v2_single_groups.top_groups = 4;
   out.push_back(
       {"V2 group_limited_greedy, группы по одному эксперту", v2_single_groups});
+  // V3.2: индексатор DSA. Три позиции из восьми — разреженность видна с
+  // четвёртой позиции; вторая — с поворотом YaRN; третья — позиций больше, чем
+  // токенов (индексатор есть, а отбрасывать нечего).
+  Spec sparse = base;
+  sparse.dsa_topk = 3;
+  out.push_back({"V3.2, индексатор DSA, три позиции из восьми", sparse});
+  Spec sparse_yarn = sparse;
+  sparse_yarn.yarn = true;
+  sparse_yarn.dsa_topk = 2;
+  sparse_yarn.index_dim = 4;  // голова индексатора ровно по части с позицией
+  out.push_back(
+      {"V3.2, DSA с YaRN, две позиции, голова индексатора 4", sparse_yarn});
+  Spec generous = base;
+  generous.dsa_topk = 64;
+  out.push_back({"V3.2, индексатор при topk больше длины", generous});
   // Данные, на которых максимум и сумма двух лучших выбирают РАЗНЫЕ группы
   // (проверяется в GroupLimitedRoutingOfV2IsVisibleAndMapped): модель с суммой
   // вместо максимума здесь разошлась бы с эталоном.
@@ -934,6 +1086,34 @@ LLM_TEST(DeepSeekImport, ReferenceIsSensitiveToEveryMechanismItChecks) {
   LLM_CHECK_MSG(moved > 0, "группы ни разу не изменили выбор");
 }
 
+LLM_TEST(DeepSeekImport, IndexerSelectionIsVisibleInTheReference) {
+  // Сторож: разреженность что-то меняет, а лишний запас позиций — нет.
+  Spec s;
+  s.dsa_topk = 3;
+  const Weights w = make_weights(s, 71);
+  const std::vector<Vec> sparse = reference_logits(s, w, kIds, nullptr);
+  Spec roomy = s;
+  roomy.dsa_topk = 64;
+  const std::vector<Vec> wide = reference_logits(roomy, w, kIds, nullptr);
+  double largest = 0.0;
+  double difference = 0.0;
+  for (std::size_t t = 0; t < sparse.size(); ++t) {
+    for (std::size_t v = 0; v < sparse[t].size(); ++v) {
+      largest = std::max(largest, std::fabs(wide[t][v]));
+      difference = std::max(difference, std::fabs(sparse[t][v] - wide[t][v]));
+    }
+  }
+  LLM_CHECK_MSG(
+      difference / largest > 100 * kTolerance,
+      "разреженное внимание ничего не изменило: " << difference / largest);
+  // Первые три позиции видят всё и так: у них логиты совпадают.
+  for (std::size_t t = 0; t < 3; ++t) {
+    for (std::size_t v = 0; v < sparse[t].size(); ++v) {
+      LLM_CHECK(std::fabs(sparse[t][v] - wide[t][v]) < 1e-9 * largest);
+    }
+  }
+}
+
 LLM_TEST(DeepSeekImport, GroupLimitedRoutingOfV2IsVisibleAndMapped) {
   Spec s;
   s.v3 = false;
@@ -982,6 +1162,35 @@ LLM_TEST(DeepSeekImport, GroupLimitedRoutingOfV2IsVisibleAndMapped) {
   }
   LLM_CHECK_MSG(against_greedy > 0, "группы ни разу не изменили выбор");
   LLM_CHECK_MSG(against_sum > 0, "максимум ни разу не разошёлся с суммой");
+}
+
+LLM_TEST(DeepSeekImport, V32ConfigMapsIndexerFieldsAndDefaults) {
+  Spec s;
+  s.dsa_topk = 3;
+  const HfConfig read =
+      llm::serialize::parse_hf_config(config_json(s), "v32", 16);
+  const llm::nn::ModelConfig& m = read.model;
+  LLM_CHECK(m.dsa_topk == 3 && m.dsa_heads == 3 && m.dsa_head_dim == 8);
+  LLM_CHECK(m.mla_q_rank == 6 && m.moe_sigmoid_router && m.dsa());
+  LLM_CHECK(read.architecture == "DeepseekV3ForCausalLM" ||
+            read.architecture == "DeepseekV32ForCausalLM");
+  // Умолчания их класса (configuration_deepseek_v32.py): 64 головы, голова 128,
+  // 2048 позиций. Поля опущены целиком; голова индексатора 128 шире части с
+  // позицией, поэтому конфигурация допустима.
+  const std::string text =
+      "{\"model_type\": \"deepseek_v32\", \"vocab_size\": 64, "
+      "\"hidden_size\": 32, \"intermediate_size\": 48, "
+      "\"num_hidden_layers\": 4, \"num_attention_heads\": 2, "
+      "\"n_routed_experts\": 16, \"moe_intermediate_size\": 8, "
+      "\"kv_lora_rank\": 8, \"qk_nope_head_dim\": 4, "
+      "\"qk_rope_head_dim\": 4, \"v_head_dim\": 4}";
+  const llm::nn::ModelConfig d =
+      llm::serialize::parse_hf_config(text, "умолчания", 16).model;
+  LLM_CHECK(d.dsa_topk == 2048 && d.dsa_heads == 64 && d.dsa_head_dim == 128);
+  LLM_CHECK(d.mla_q_rank == 1536 && d.moe_first_dense == 3);
+  // Число модулей MTP у V3.2 по умолчанию нулевое: в их классе такого поля нет.
+  LLM_CHECK(llm::serialize::parse_hf_config(text, "умолчания", 16)
+                .mtp_modules_in_file == 0);
 }
 
 LLM_TEST(DeepSeekImport, ConfigFieldsMapToOursByHand) {
@@ -1097,6 +1306,9 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
   Spec v2_spec;
   v2_spec.v3 = false;
   const std::string v2 = config_json(v2_spec);
+  Spec dsa_spec;
+  dsa_spec.dsa_topk = 3;
+  const std::string dsa = config_json(dsa_spec);
   Spec limited_spec = v2_spec;
   limited_spec.limited = true;
   limited_spec.groups = 4;
@@ -1128,7 +1340,25 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
        replaced(v3, "\"vocab_size\"",
                 "\"quantization_config\": {\"quant_method\": \"fp8\"},\n  "
                 "\"vocab_size\"")},
-      {"DSA", replaced(v3, "\"deepseek_v3\"", "\"deepseek_v32\"")},
+      {"V3 с полями V3.2 без rope_interleave",
+       replaced(v3, "\"deepseek_v3\"", "\"deepseek_v32\"")},
+      {"V3.2 со сжатием запроса null",
+       replaced(dsa, "\"q_lora_rank\": 6", "\"q_lora_rank\": null")},
+      {"V3.2 с index_topk=0",
+       replaced(dsa, "\"index_topk\": 3", "\"index_topk\": 0")},
+      {"V3.2 с головой индексатора уже части с позицией",
+       replaced(dsa, "\"index_head_dim\": 8", "\"index_head_dim\": 2")},
+      {"V3.2 с rope_interleave", replaced(dsa, "\"index_topk\": 3",
+                                          "\"rope_interleave\": true,\n  "
+                                          "\"index_topk\": 3")},
+      {"V3.2 с чужим типом слоя",
+       replaced(dsa, "\"vocab_size\"",
+                "\"layer_types\": [\"indexed_attention\", \"full_attention\", "
+                "\"indexed_attention\"],\n  \"vocab_size\"")},
+      {"V3.2 со списком mlp_layer_types не по схеме",
+       replaced(dsa, "\"vocab_size\"",
+                "\"mlp_layer_types\": [\"sparse\", \"dense\", \"sparse\"],\n  "
+                "\"vocab_size\"")},
       {"меньше голов ключей", replaced(v3, "\"num_key_value_heads\": 2",
                                        "\"num_key_value_heads\": 1")},
       {"другой eps", replaced(v3, "1e-06", "1e-05")},
@@ -1163,6 +1393,7 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
   llm::serialize::parse_hf_config(v3, "v3", 16);
   llm::serialize::parse_hf_config(v2, "v2", 16);
   llm::serialize::parse_hf_config(limited, "limited", 16);
+  llm::serialize::parse_hf_config(dsa, "dsa", 16);
 }
 
 LLM_TEST(DeepSeekImport, ExtraLayerOfTheFileIsReportedNotSilentlyTaken) {
@@ -1728,6 +1959,14 @@ LLM_TEST(DeepSeekImport, MtpModulesFromFileMatchReference) {
   Spec direct = s;
   direct.q_rank = 0;
   direct.yarn = true;
+  // Блок модуля несёт индексатор DSA так же, как основные слои.
+  Spec indexed = s;
+  indexed.dsa_topk = 3;
+  const MtpRun sparse_block = run_mtp(indexed, 2, 44);
+  std::fprintf(stderr, "  MTP с индексатором DSA: %.2e / %.2e\n",
+               sparse_block.worst_hidden, sparse_block.worst_logits);
+  LLM_CHECK(sparse_block.worst_hidden < kTolerance &&
+            sparse_block.worst_logits < kTolerance);
   const MtpRun other = run_mtp(direct, 2, 42);
   // Связанные эмбеддинги: копия головы у модуля равна таблице.
   Spec tied = s;

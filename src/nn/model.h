@@ -536,7 +536,16 @@ class LatentAttention {
                                 const autograd::Var& latent_all,
                                 const autograd::Var& k_rot_all,
                                 int64_t position_offset,
+                                const autograd::Var* index_bias,
                                 ForwardStats* stats) const;
+
+  // Индексатор DSA: какие из накопленных позиций видит каждый запрос.
+  // Возвращает добавку к оценкам формы (batch * heads, seq, key_length): нуль у
+  // выбранных позиций и большое отрицательное число у остальных. Ключи
+  // индексатора идут в кэш, если он есть. Без градиента: выбор дискретен.
+  Tensor index_selection(const autograd::Var& input,
+                         const autograd::Var& q_resid, int64_t position_offset,
+                         KvCache* cache, int64_t layer) const;
 
   ModelConfig config_;
   // Запрос идёт либо одной проекцией (query_), либо через сжатие
@@ -549,6 +558,13 @@ class LatentAttention {
   autograd::Var kv_norm_;
   Linear kv_up_;
   Linear output_;
+  // Индексатор DSA (пусты без dsa_topk). Постоянные узлы, а не обучаемые веса:
+  // выбор позиций дискретен, и потеря, которой их учат, у нас не написана.
+  Linear index_q_;
+  Linear index_k_;
+  Linear index_weights_;
+  autograd::Var index_norm_weight_;
+  autograd::Var index_norm_bias_;
   // Частоты поворота части с позицией: у неё своя ширина (mla_rope_dim), и
   // таблица считается для неё, а не для всей головы.
   std::vector<double> rope_frequencies_;

@@ -197,6 +197,15 @@ std::vector<ModelConfig> all_variants() {
   mla.mla_value_dim = 5;
   variants.push_back(mla);
 
+  // DSA: индексатор поверх MLA со сжатием запроса. Две позиции из шести
+  // (обучающие окна 6 и 8) — разреженность видна. Голова индексатора шире
+  // части с позицией (4 против 2): остаток идёт без поворота.
+  ModelConfig mla_dsa = mla;
+  mla_dsa.dsa_topk = 2;
+  mla_dsa.dsa_heads = 3;
+  mla_dsa.dsa_head_dim = 4;
+  variants.push_back(mla_dsa);
+
   ModelConfig mla_direct = mla;
   mla_direct.mla_q_rank = 0;
   mla_direct.mla_score_multiplier = 1.3f;
@@ -375,12 +384,15 @@ LLM_TEST(Variants, EveryVariantGetsGradientsEverywhere) {
 
     const std::vector<llm::nn::NamedParameter> parameters = model.parameters();
     for (std::size_t i = 0; i < parameters.size(); ++i) {
-      // Единственное исключение — сдвиг роутера на сигмоидах: это состояние,
-      // а не обучаемый вес, и градиент до него не идёт по определению.
-      // Исключение узкое: любой другой параметр без градиента — ошибка.
+      // Два исключения. Сдвиг роутера на сигмоидах — состояние, а не
+      // обучаемый вес. Веса индексатора DSA — тоже: выбор позиций дискретен, и
+      // потеря, которой их учат, не написана. Градиент до них не идёт по
+      // определению. Исключения узкие: любой другой параметр без градиента —
+      // ошибка.
       if (!parameters[i].value->requires_grad()) {
         LLM_CHECK_MSG(
-            parameters[i].name.find(".router_bias") != std::string::npos,
+            parameters[i].name.find(".router_bias") != std::string::npos ||
+                parameters[i].name.find(".indexer.") != std::string::npos,
             variants[v].to_string() << ": параметр " << parameters[i].name
                                     << " не требует градиента");
         continue;

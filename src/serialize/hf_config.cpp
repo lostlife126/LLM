@@ -127,7 +127,7 @@ double yarn_mscale(double scale, double mscale) {
 }
 
 HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
-                        int64_t max_seq_len, bool v3) {
+                        int64_t max_seq_len, bool v3, bool v32) {
   HfConfig result;
   nn::ModelConfig& model = result.model;
   std::vector<std::string> consumed;
@@ -224,6 +224,11 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
   model.mla_q_rank = root.find("q_lora_rank").defined()
                          ? (given(q_rank) ? q_rank.integer() : 0)
                          : 1536;
+  // У V3.2 сжатие запроса обязательно: индексатор берёт на вход сжатый запрос
+  // (DeepseekV32Attention создаёт q_a_proj без условий).
+  LLM_CHECK_MSG(!v32 || model.mla_q_rank > 0,
+                origin << ": q_lora_rank=null у V3.2: индексатор DSA берёт на "
+                          "вход сжатый запрос");
   model.mla_nope_dim = integer_or("qk_nope_head_dim", 128);
   model.mla_rope_dim = integer_or("qk_rope_head_dim", 64);
   model.mla_value_dim = integer_or("v_head_dim", 128);
@@ -233,7 +238,33 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
                        << ", а в их классе он равен qk_rope_head_dim="
                        << model.mla_rope_dim
                        << " (configuration_deepseek_v3.py, __post_init__)");
-  if (v3) {
+  if (v32) {
+    // Разреженное внимание DSA (DeepseekV32Indexer; значения по умолчанию
+    // класса: 64 головы, голова 128, 2048 позиций).
+    model.dsa_heads = integer_or("index_n_heads", 64);
+    model.dsa_head_dim = integer_or("index_head_dim", 128);
+    model.dsa_topk = integer_or("index_topk", 2048);
+    LLM_CHECK_MSG(model.dsa_topk > 0,
+                  origin << ": index_topk=" << model.dsa_topk
+                         << ", а у V3.2 внимание всегда разреженное");
+    // Списки типов слоёв в их классе выводятся из других полей, и
+    // расходиться с ними они не вправе: у нас схема одна.
+    const JsonValue layer_types = take("layer_types");
+    if (given(layer_types)) {
+      LLM_CHECK_MSG(
+          layer_types.is_array() &&
+              static_cast<int64_t>(layer_types.size()) == model.n_layers,
+          origin << ": layer_types не список длины " << model.n_layers);
+      for (std::size_t i = 0; i < layer_types.size(); ++i) {
+        LLM_CHECK_MSG(layer_types.at(i).text() == "indexed_attention",
+                      origin << ": layer_types[" << i << "]=\""
+                             << layer_types.at(i).text()
+                             << "\", а у V3.2 каждый слой — "
+                                "indexed_attention");
+      }
+    }
+  }
+  if (v3 && !v32) {
     const JsonValue interleave = take("rope_interleave");
     LLM_CHECK_MSG(!given(interleave) || truthy(interleave),
                   origin << ": rope_interleave=false. Каналы поворота лежат "
@@ -341,6 +372,27 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
   model.moe_shared_hidden = shared * expert_width;
   model.moe_period = 1;
   model.moe_first_dense = first_dense;
+  if (v32) {
+    // mlp_layer_types — «dense» первых first_k_dense_replace слоёв и «sparse»
+    // остальных (configuration_deepseek_v32.py, __post_init__); иной список
+    // выражается нашей схемой только если совпадает с ней.
+    const JsonValue types = take("mlp_layer_types");
+    if (given(types)) {
+      LLM_CHECK_MSG(
+          types.is_array() &&
+              static_cast<int64_t>(types.size()) == model.n_layers,
+          origin << ": mlp_layer_types не список длины " << model.n_layers);
+      for (std::size_t i = 0; i < types.size(); ++i) {
+        const std::string expected =
+            static_cast<int64_t>(i) < first_dense ? "dense" : "sparse";
+        LLM_CHECK_MSG(types.at(i).text() == expected,
+                      origin << ": mlp_layer_types[" << i << "]=\""
+                             << types.at(i).text() << "\", а при "
+                             << "first_k_dense_replace=" << first_dense
+                             << " ожидалось \"" << expected << "\"");
+      }
+    }
+  }
   model.moe_routed_scale = static_cast<float>(routed_scale);
 
   // Поля, которые у выложенных файлов есть, а вычисления не меняют: обучение
@@ -361,8 +413,9 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
                 origin << ": num_nextn_predict_layers и num_mtp_layers — два "
                           "имени одного числа, и они разошлись");
   result.mtp_modules_in_file =
-      given(nextn) ? nextn.integer()
-                   : (given(mtp_layers) ? mtp_layers.integer() : (v3 ? 1 : 0));
+      given(nextn)
+          ? nextn.integer()
+          : (given(mtp_layers) ? mtp_layers.integer() : (v3 && !v32 ? 1 : 0));
   LLM_CHECK_MSG(result.mtp_modules_in_file >= 0,
                 origin << ": число модулей MTP отрицательно");
 
@@ -596,15 +649,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                 "(SigLIP), которой у нас нет; у текстового выпуска (например, "
                 "1B) model_type=\"gemma3_text\"");
 
-  LLM_CHECK_MSG(
-      model_type != "deepseek_v32" && model_type != "deepseek_v3_2",
-      origin << ": DeepSeek-V3.2 (model_type=\"" << model_type
-             << "\"). У него разреженное внимание DSA (индексатор и выбор "
-                "top-k позиций), которого у нас нет: без него модель "
-                "считала бы полное внимание там, где обучена на разреженном");
-  if (model_type == "deepseek_v2" || model_type == "deepseek_v3") {
+  if (model_type == "deepseek_v2" || model_type == "deepseek_v3" ||
+      model_type == "deepseek_v32") {
     return parse_deepseek(root, origin, max_seq_len,
-                          model_type == "deepseek_v3");
+                          model_type != "deepseek_v2",
+                          model_type == "deepseek_v32");
   }
 
   Family family = Family::kLlama;

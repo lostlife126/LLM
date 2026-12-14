@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 23;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 24;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -38,7 +38,8 @@ const uint32_t kVersion = 23;  // 2 — развилки, 3 — QK-норма и
                                // 20 — роутер на сигмоидах, плотные первые слои,
                                // 21 — внимание со скрытым представлением,
                                // 22 — предсказание нескольких токенов,
-                               // 23 — оценка группы экспертов по максимуму
+                               // 23 — оценка группы экспертов по максимуму,
+                               // 24 — разреженное внимание DSA
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -161,6 +162,9 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.mtp_depth);
   write_pod<float>(file, config.mtp_loss_coef);
   write_pod<uint8_t>(file, config.moe_group_score_max ? 1 : 0);
+  write_pod<int64_t>(file, config.dsa_topk);
+  write_pod<int64_t>(file, config.dsa_heads);
+  write_pod<int64_t>(file, config.dsa_head_dim);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -341,6 +345,14 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // выбор экспертов, а не набор весов, поэтому чекпоинт без поля читается
     // как с ложью.
     config.moe_group_score_max = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 24) {
+    // Нули — обычное внимание. Индексатор добавляет параметры, и чекпоинт без
+    // них несовместим с моделью, где DSA включено; поймает это сравнение
+    // конфигураций.
+    config.dsa_topk = read_pod<int64_t>(file, path);
+    config.dsa_heads = read_pod<int64_t>(file, path);
+    config.dsa_head_dim = read_pod<int64_t>(file, path);
   }
   config.validate();
   return config;

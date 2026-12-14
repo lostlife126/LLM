@@ -16,6 +16,7 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       kv_heads_(config.mla() ? 1 : config.n_kv_heads),
       key_dim_(config.mla() ? config.mla_kv_rank : config.head_dim()),
       value_dim_(config.mla() ? config.mla_rope_dim : config.head_dim()),
+      index_dim_(config.dsa() ? config.dsa_head_dim : 0),
       length_(0) {
   LLM_CHECK_GT(batch, static_cast<int64_t>(0));
   const Shape key_shape({batch_, kv_heads_, capacity_, key_dim_});
@@ -39,6 +40,7 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
     if (kind == LayerKind::kLinearAttention) {
       keys_.push_back(Tensor());
       values_.push_back(Tensor());
+      index_keys_.push_back(Tensor());
       LinearState state;
       state.recurrent = Tensor::zeros(recurrent_shape);
       state.window = Tensor::zeros(window_shape);
@@ -46,6 +48,9 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
     } else {
       keys_.push_back(Tensor::zeros(key_shape));
       values_.push_back(Tensor::zeros(value_shape));
+      index_keys_.push_back(
+          index_dim_ > 0 ? Tensor::zeros(Shape({batch_, capacity_, index_dim_}))
+                         : Tensor());
       linear_.push_back(LinearState());
     }
   }
@@ -126,6 +131,37 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
 
   *keys_view = keys_[static_cast<std::size_t>(layer)].slice(2, 0, total);
   *values_view = values_[static_cast<std::size_t>(layer)].slice(2, 0, total);
+}
+
+void KvCache::append_index(int64_t layer, const Tensor& keys,
+                           Tensor* keys_view) {
+  LLM_CHECK(keys_view != nullptr);
+  LLM_CHECK_MSG(index_dim_ > 0, "ключей индексатора нет: DSA выключено");
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(index_keys_.size()));
+  LLM_CHECK_MSG(index_keys_[static_cast<std::size_t>(layer)].defined(),
+                "слой " << layer
+                        << " не обычного внимания: ключей "
+                           "индексатора у него нет");
+  LLM_CHECK_MSG(
+      keys.rank() == 3 && keys.dim(0) == batch_ && keys.dim(2) == index_dim_,
+      "ключи индексатора формы " << keys.shape() << ", а ждали (" << batch_
+                                 << ", seq, " << index_dim_ << ")");
+  const bool module_slot = layer >= main_layers_;
+  const int64_t base =
+      module_slot
+          ? module_lengths_[static_cast<std::size_t>(layer - main_layers_)]
+          : length_;
+  const int64_t incoming = keys.dim(1);
+  const int64_t total = base + incoming;
+  LLM_CHECK_MSG(total <= capacity_, "кэш переполнен: " << total
+                                                       << " позиций при "
+                                                          "ёмкости "
+                                                       << capacity_);
+  Tensor slot =
+      index_keys_[static_cast<std::size_t>(layer)].slice(1, base, incoming);
+  ops::copy_into(keys, &slot);
+  *keys_view = index_keys_[static_cast<std::size_t>(layer)].slice(1, 0, total);
 }
 
 void KvCache::reset() {
