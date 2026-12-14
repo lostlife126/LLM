@@ -727,6 +727,210 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
   return result;
 }
 
+// --- RecurrentGemma ---
+//
+// Читается отдельной функцией, по той же причине, что и DeepSeek: у класса свои
+// имена полей (lru_width, attention_window_size, conv1d_width, block_types,
+// logits_soft_cap), и общий разбор, построенный на развилках по семейству,
+// пришлось бы пересекать на каждом шагу. Источник — configuration_ и
+// modeling_recurrent_gemma.py (прочитаны); config.json настоящих выпусков у нас
+// нет, поэтому набор полей и их умолчания взяты из класса, а не из файла.
+HfConfig parse_recurrent_gemma(const JsonValue& root, const std::string& origin,
+                               int64_t max_seq_len) {
+  HfConfig result;
+  nn::ModelConfig& model = result.model;
+  std::vector<std::string> consumed;
+  consumed.push_back("model_type");
+  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.find(name);
+  };
+  const auto require = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.field(name);
+  };
+
+  const JsonValue architectures = take("architectures");
+  if (architectures.defined() && architectures.is_array() &&
+      architectures.size() > 0) {
+    result.architecture = architectures.at(0).text();
+  }
+
+  model.vocab_size = require("vocab_size").integer();
+  model.d_model = require("hidden_size").integer();
+  model.n_layers = require("num_hidden_layers").integer();
+  model.n_heads = require("num_attention_heads").integer();
+  // FFN: в классе intermediate_size хранится удвоенным, а каждая из трёх
+  // матриц берёт половину (RecurrentGemmaMlp: intermediate_size // 2).
+  const int64_t intermediate = require("intermediate_size").integer();
+  LLM_CHECK_MSG(intermediate > 0 && intermediate % 2 == 0,
+                origin << ": intermediate_size=" << intermediate
+                       << ": у RecurrentGemma ширина FFN — его половина");
+  model.ffn_hidden = intermediate / 2;
+  const JsonValue eps = take("rms_norm_eps");
+  model.norm_eps = given(eps) ? static_cast<float>(eps.number()) : 1e-6f;
+
+  const JsonValue kv_heads = take("num_key_value_heads");
+  model.n_kv_heads = given(kv_heads) ? kv_heads.integer() : model.n_heads;
+  LLM_CHECK_MSG(model.n_kv_heads > 0 && model.n_kv_heads <= model.n_heads &&
+                    model.n_heads % model.n_kv_heads == 0,
+                origin << ": num_key_value_heads=" << model.n_kv_heads
+                       << " при " << model.n_heads << " головах");
+  LLM_CHECK_MSG(model.n_heads > 0 && model.d_model % model.n_heads == 0,
+                origin << ": hidden_size=" << model.d_model
+                       << " не делится на число голов " << model.n_heads
+                       << " (head_dim = hidden_size // heads)");
+
+  const JsonValue activation = take("hidden_activation");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "gelu_pytorch_tanh",
+                origin << ": hidden_activation=\"" << activation.text()
+                       << "\", а у нас GELU через тангенс");
+  const JsonValue tied = take("tie_word_embeddings");
+  result.tie_embeddings = given(tied) ? truthy(tied) : true;
+  model.tie_embeddings = result.tie_embeddings;
+  const JsonValue bos = take("bos_token_id");
+  if (bos.defined() && bos.is_number()) {
+    result.bos_token_id = bos.integer();
+  }
+  const JsonValue eos = take("eos_token_id");
+  if (eos.defined() && eos.is_number()) {
+    result.eos_token_id = eos.integer();
+  }
+  take("pad_token_id");
+  take("use_cache");
+  // Вес инициализации — для обучения с нуля, на загруженные веса не влияет.
+  take("w_init_variance_scale");
+  const JsonValue dropout = take("attention_dropout");
+  LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
+                origin << ": attention_dropout=" << dropout.number()
+                       << ": дропаут внимания — приём обучения, а не вывода");
+
+  // Устройство, общее для всего класса.
+  model.norm = nn::NormKind::kRmsNorm;
+  model.zero_centered_norm = true;  // (1 + вес), RecurrentGemmaRMSNorm
+  model.position = nn::PositionKind::kRope;
+  model.ffn = nn::FfnKind::kGeGlu;
+  model.ffn_bias = true;
+  model.post_norm = false;
+  model.scale_embeddings = true;
+  model.embedding_multiplier_bf16 = true;
+  model.attention_out_bias = true;  // o_proj с bias=True
+  model.z_loss_coef = 0.0f;
+  const JsonValue attention_bias = take("attention_bias");
+  model.attention_qkv_bias = truthy(attention_bias);
+  const JsonValue cap = take("logits_soft_cap");
+  model.final_logit_softcap =
+      given(cap) ? static_cast<float>(cap.number()) : 30.0f;
+  LLM_CHECK_MSG(max_seq_len > 0, "окно должно быть положительным");
+  model.max_seq_len = max_seq_len;
+
+  // Окно внимания: у всех слоёв внимания одно.
+  const JsonValue window = take("attention_window_size");
+  model.sliding_window = given(window) ? window.integer() : 2048;
+  LLM_CHECK_MSG(model.sliding_window > 0,
+                origin << ": attention_window_size=" << model.sliding_window);
+
+  // Рекуррентная часть.
+  model.linear_kind = nn::LinearKind::kRgLru;
+  const JsonValue lru = take("lru_width");
+  const int64_t lru_width = given(lru) ? lru.integer() : model.d_model;
+  // Ширина, равная hidden_size, записывается нулём — как и в самом классе
+  // (None означает hidden_size); два написания одного и того же расходились бы
+  // в сравнении конфигураций.
+  model.lru_width = lru_width == model.d_model ? 0 : lru_width;
+  const JsonValue conv = take("conv1d_width");
+  model.linear_conv_kernel = given(conv) ? conv.integer() : 4;
+
+  // Чередование блоков. У нас схема — период: последний слой каждой группы —
+  // внимание, остальные рекуррентные ((layer + 1) % period == 0). Список
+  // block_types у них повторяется по кругу ((block_types * 100)[:layers]),
+  // то есть слой i берёт block_types[i % длина]; значит, схеме отвечают
+  // списки «рекуррентные... внимание» и список из одного внимания.
+  const JsonValue types = take("block_types");
+  std::vector<std::string> pattern;
+  if (given(types)) {
+    LLM_CHECK_MSG(types.is_array() && types.size() > 0,
+                  origin << ": block_types не непустой список");
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      pattern.push_back(types.at(i).text());
+    }
+  } else {
+    pattern = {"recurrent", "recurrent", "attention"};
+  }
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    LLM_CHECK_MSG(pattern[i] == "recurrent" || pattern[i] == "attention",
+                  origin << ": block_types[" << i << "]=\"" << pattern[i]
+                         << "\"; известны recurrent и attention");
+    LLM_CHECK_MSG(pattern[i] == "recurrent" || i + 1 == pattern.size(),
+                  origin << ": block_types: внимание не последним в группе. "
+                            "Наша схема — период, где внимание стоит "
+                            "последним, и иной порядок ею не выражается");
+  }
+  if (pattern.size() == 1 && pattern[0] == "attention") {
+    model.full_attention_period = 0;
+    model.linear_kind = nn::LinearKind::kDeltaRule;
+    model.lru_width = 0;
+  } else {
+    LLM_CHECK_MSG(pattern.back() == "attention",
+                  origin << ": block_types без внимания в конце группы");
+    model.full_attention_period = static_cast<int64_t>(pattern.size());
+  }
+
+  // Поворот: частичный, половинами; тип только обычный.
+  const JsonValue parameters = take("rope_parameters");
+  consumed.push_back("rope_theta");
+  consumed.push_back("partial_rotary_factor");
+  if (given(parameters)) {
+    LLM_CHECK_MSG(parameters.is_object(),
+                  origin << ": rope_parameters не объект");
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const std::string name = parameters.key_at(i);
+      LLM_CHECK_MSG(name == "rope_theta" || name == "rope_type" ||
+                        name == "partial_rotary_factor",
+                    origin << ": в rope_parameters поле \"" << name
+                           << "\", которого мы не разбираем");
+    }
+    const JsonValue kind = parameters.find("rope_type");
+    LLM_CHECK_MSG(!given(kind) || kind.text() == "default",
+                  origin << ": rope_type=\"" << kind.text()
+                         << "\"; у RecurrentGemma поворот только обычный");
+  }
+  const JsonValue theta = rope_parameter(parameters, root, "rope_theta");
+  model.rope_theta =
+      given(theta) ? static_cast<float>(theta.number()) : 10000.0f;
+  const JsonValue partial =
+      rope_parameter(parameters, root, "partial_rotary_factor");
+  const double factor = given(partial) ? partial.number() : 0.5;
+  LLM_CHECK_MSG(factor > 0.0 && factor <= 1.0,
+                origin << ": partial_rotary_factor=" << factor);
+  const double rotated = factor * static_cast<double>(model.head_dim());
+  const int64_t rotary = static_cast<int64_t>(rotated);  // int(...) у них
+  LLM_CHECK_MSG(rotary > 0 && rotary % 2 == 0,
+                origin << ": поворачиваемых координат " << rotary
+                       << " при размерности головы " << model.head_dim());
+  model.rope_rotary_dim = rotary == model.head_dim() ? 0 : rotary;
+
+  parse_quantization(take("quantization_config"), origin, &result);
+
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    if (std::find(consumed.begin(), consumed.end(), name) != consumed.end()) {
+      continue;
+    }
+    if (is_harmless(name)) {
+      result.ignored.push_back(name);
+      continue;
+    }
+    LLM_CHECK_MSG(false,
+                  origin << ": в config.json поле \"" << name
+                         << "\", смысл которого нам неизвестен. Пропустить "
+                            "его молча нельзя: если оно меняет вычисление, "
+                            "модель загрузится и будет выдавать связный мусор");
+  }
+  model.validate();
+  return result;
+}
+
 }  // namespace
 
 HfConfig parse_hf_config(const std::string& text, const std::string& origin,
@@ -826,6 +1030,10 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     return parse_deepseek(root, origin, max_seq_len,
                           model_type != "deepseek_v2",
                           model_type == "deepseek_v32");
+  }
+
+  if (model_type == "recurrent_gemma") {
+    return parse_recurrent_gemma(root, origin, max_seq_len);
   }
 
   Family family = Family::kLlama;

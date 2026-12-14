@@ -53,6 +53,21 @@ Var gated_delta_rule(const Var& query, const Var& key, const Var& value,
                      const Var& decay, const Var& beta,
                      const Tensor& initial_state = Tensor(),
                      Tensor* final_state = nullptr);
+
+// Диагональная линейная рекуррентность h[t] = a[t] * h[t-1] + x[t]; разбор — в
+// ops/diagonal_scan.h. Начальное состояние, как и у дельта-правила, тензор, а
+// не Var: оно из кэша, а через кэш градиента нет.
+Var diagonal_scan(const Var& decay, const Var& input,
+                  const Tensor& initial_state = Tensor(),
+                  Tensor* final_state = nullptr);
+
+// Квадратный корень с ограниченной производной. Значение — обычный корень, а
+// обратный проход делит не на 2 sqrt(x), а на sqrt(max(4x, 1e-6)) — то есть
+// производная не выше 1000. Так в чужой реализации (SqrtBoundDerivative,
+// modeling_recurrent_gemma.py, _MAX_SQRT_GRADIENT = 1000) удерживается слой
+// RG-LRU от NaN: у него аргумент 1 - a^2 уходит к нулю, когда множитель a
+// подходит к единице, а у обычного корня производная там бесконечна.
+Var sqrt_bounded(const Var& input);
 Var silu(const Var& input);
 Var gelu(const Var& input);
 

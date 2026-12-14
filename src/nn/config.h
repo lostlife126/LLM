@@ -46,6 +46,18 @@ enum class FfnKind { kSwiGlu, kGeluMlp, kGeGlu };
 //                      гейтовое дельта-правило, разбор в ops/delta_rule.h.
 enum class LayerKind { kAttention, kLinearAttention };
 
+// Какое именно рекуррентное смешивание стоит на месте линейных слоёв.
+//
+//   kDeltaRule — гейтовое дельта-правило (Qwen3-Next, Qwen3.5): состояние —
+//                матрица на голову, ops/delta_rule.h.
+//   kRgLru     — диагональная рекуррентность RG-LRU (Griffin, RecurrentGemma):
+//                состояние — вектор ширины lru_width, ops/diagonal_scan.h.
+//
+// Вид слоя (какие слои линейные) задаёт full_attention_period и от этого
+// признака не зависит. Новое значение — только в конец: число пишется в
+// чекпоинт.
+enum class LinearKind { kDeltaRule, kRgLru };
+
 struct ModelConfig {
   int64_t vocab_size = 1024;
   int64_t d_model = 128;
@@ -254,6 +266,24 @@ struct ModelConfig {
   // выходная проекция считала бы со сдвигом, которого у неё быть не должно.
   bool attention_qkv_bias = false;
 
+  // Свободный член у ВЫХОДНОЙ проекции внимания. У Qwen2 его нет, у
+  // RecurrentGemma он есть при том, что у q, k, v его нет
+  // (modeling_recurrent_gemma.py, RecurrentGemmaAttention: o_proj с bias=True).
+  // Отдельный признак по той же причине, что и attention_qkv_bias: один общий
+  // выразил бы не тот набор.
+  bool attention_out_bias = false;
+
+  // Свободные члены у всех проекций FFN (gate, up, down). У RecurrentGemma так
+  // (RecurrentGemmaMlp: все три Linear с bias=True). Только для плотного FFN.
+  bool ffn_bias = false;
+
+  // Множитель эмбеддингов (см. scale_embeddings) округляется до bfloat16. Так у
+  // RecurrentGemma: нормировка входа там хранится тензором в bfloat16
+  // (self.normalizer = torch.tensor(hidden_size**0.5, dtype=torch.bfloat16)) и
+  // для float-расчёта только приводится к float, то есть корень от 2560 там не
+  // 50.596, а 50.5. Разница в 0.19% на входе — не шум, а другой вход модели.
+  bool embedding_multiplier_bf16 = false;
+
   // Скользящее окно внимания: запросу видны только последние sliding_window
   // позиций, считая себя. Ноль означает всю историю, и это значение по
   // умолчанию.
@@ -325,6 +355,17 @@ struct ModelConfig {
   // Длина окна свёртки по времени перед линейным вниманием. Нуля здесь нет:
   // свёртка либо есть, либо слой не линейного внимания.
   int64_t linear_conv_kernel = 4;
+
+  // Устройство линейных слоёв. Для kRgLru из размерностей выше значение имеют
+  // только окно свёртки (linear_conv_kernel); головы и размерности головы
+  // должны быть нулевыми, а ширина рекуррентности задаётся здесь.
+  LinearKind linear_kind = LinearKind::kDeltaRule;
+
+  // Ширина рекуррентности RG-LRU. Ноль — d_model (так у чужой конфигурации:
+  // lru_width, None означает hidden_size). Рекуррентность делится на n_heads
+  // блоков одинаковой ширины, и гейты — блочно-диагональные: каждый блок
+  // смешивает только свои каналы. У kDeltaRule должна быть нулевой.
+  int64_t lru_width = 0;
 
   // Разреженный FFN (mixture of experts).
   //
@@ -804,9 +845,18 @@ struct ModelConfig {
 
   // Ширина свёртки: запрос, ключ и значение проходят её вместе, одной
   // проекцией и одним ядром на канал.
+  //
+  // У RG-LRU свёртка стоит на одной ветви и несёт ширину рекуррентности.
   int64_t linear_conv_dim() const {
-    return 2 * linear_k_dim() + linear_v_dim();
+    return linear_kind == LinearKind::kRgLru
+               ? rg_lru_width()
+               : 2 * linear_k_dim() + linear_v_dim();
   }
+
+  // Ширина рекуррентности RG-LRU и ширина одного блока гейтов. Сигнальный ноль
+  // lru_width раскрывается здесь, в одном месте.
+  int64_t rg_lru_width() const { return lru_width != 0 ? lru_width : d_model; }
+  int64_t rg_lru_block_width() const { return rg_lru_width() / n_heads; }
 
   // Во сколько раз голов значений больше, чем голов ключей.
   int64_t linear_heads_per_key() const {
@@ -1074,8 +1124,10 @@ struct ModelConfig {
 // шестнадцать: 432 стало 448. Три куска M-RoPE и признак перемежения
 // добавили тридцать два: 448 стало 480. Вес потери индексатора DSA (float
 // в хвосте, с выравниванием) добавил восемь: 480 стало 488. Таблица делителей
-// частоты (вектор) добавила тридцать два: 488 стало 520.
-static_assert(sizeof(ModelConfig) == 520,
+// частоты (вектор) добавила тридцать два: 488 стало 520. Вид линейных слоёв,
+// ширина RG-LRU и три bool (свободные члены выходной проекции и FFN, округление
+// множителя эмбеддингов) добавили шестнадцать: 520 стало 536.
+static_assert(sizeof(ModelConfig) == 536,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

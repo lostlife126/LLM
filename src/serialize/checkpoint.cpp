@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 28;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 29;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -43,7 +43,9 @@ const uint32_t kVersion = 28;  // 2 — развилки, 3 — QK-норма и
                                // 25 — двойное чанковое внимание DCA,
                                // 26 — многомерный поворот M-RoPE,
                                // 27 — вес потери индексатора DSA,
-                               // 28 — таблица делителей частоты (rope_freqs)
+                               // 28 — таблица делителей частоты (rope_freqs),
+                               // 29 — RG-LRU и свободные члены выходной
+                               // проекции и FFN (RecurrentGemma)
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -180,6 +182,11 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   for (std::size_t i = 0; i < config.rope_divisors.size(); ++i) {
     write_pod<double>(file, config.rope_divisors[i]);
   }
+  write_pod<uint8_t>(file, static_cast<uint8_t>(config.linear_kind));
+  write_pod<int64_t>(file, config.lru_width);
+  write_pod<uint8_t>(file, config.attention_out_bias ? 1 : 0);
+  write_pod<uint8_t>(file, config.ffn_bias ? 1 : 0);
+  write_pod<uint8_t>(file, config.embedding_multiplier_bf16 ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -399,6 +406,14 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     for (uint64_t i = 0; i < count; ++i) {
       config.rope_divisors.push_back(read_pod<double>(file, path));
     }
+  }
+  if (version >= 29) {
+    config.linear_kind = static_cast<nn::LinearKind>(
+        read_choice(file, path, "вида линейных слоёв", 2));
+    config.lru_width = read_pod<int64_t>(file, path);
+    config.attention_out_bias = read_pod<uint8_t>(file, path) != 0;
+    config.ffn_bias = read_pod<uint8_t>(file, path) != 0;
+    config.embedding_multiplier_bf16 = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;

@@ -1,11 +1,13 @@
 #include "autograd/nn.h"
 
+#include <cmath>
 #include <utility>
 #include <vector>
 
 #include "core/check.h"
 #include "ops/causal_conv.h"
 #include "ops/delta_rule.h"
+#include "ops/diagonal_scan.h"
 #include "ops/elementwise.h"
 #include "ops/embedding.h"
 #include "ops/loss.h"
@@ -164,6 +166,68 @@ Var causal_conv1d(const Var& input, const Var& weight, const Tensor& state,
                         if (weight_node) {
                           weight_node->accumulate(std::move(grad_weight));
                         }
+                      });
+}
+
+Var diagonal_scan(const Var& decay, const Var& input,
+                  const Tensor& initial_state, Tensor* final_state) {
+  Tensor out = ops::diagonal_scan(decay.value(), input.value(), initial_state,
+                                  final_state);
+  if (!grad_enabled() || (!decay.requires_grad() && !input.requires_grad())) {
+    return Var::constant(std::move(out));
+  }
+  const NodePtr decay_node = decay.requires_grad() ? decay.node() : nullptr;
+  const NodePtr input_node = input.requires_grad() ? input.node() : nullptr;
+  std::vector<NodePtr> parents;
+  if (decay_node) {
+    parents.push_back(decay_node);
+  }
+  if (input_node) {
+    parents.push_back(input_node);
+  }
+  const Tensor saved_decay = decay.value();
+  const Tensor saved_input = input.value();
+  const Tensor saved_state = initial_state;
+  return Var::from_op(std::move(out), "diagonal_scan", std::move(parents),
+                      [decay_node, input_node, saved_decay, saved_input,
+                       saved_state](const Tensor& grad) {
+                        Tensor grad_decay;
+                        Tensor grad_input;
+                        ops::diagonal_scan_backward(
+                            grad, saved_decay, saved_input, saved_state,
+                            &grad_decay, &grad_input, nullptr);
+                        if (decay_node) {
+                          decay_node->accumulate(std::move(grad_decay));
+                        }
+                        if (input_node) {
+                          input_node->accumulate(std::move(grad_input));
+                        }
+                      });
+}
+
+Var sqrt_bounded(const Var& input) {
+  Tensor value = ops::sqrt(input.value());
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const Tensor saved_input = input.value().contiguous();
+  const NodePtr node = input.node();
+  return Var::from_op(std::move(value), "sqrt_bounded", {node},
+                      [node, saved_input](const Tensor& grad) {
+                        const Tensor g = grad.contiguous();
+                        Tensor out = Tensor::uninitialized(saved_input.shape());
+                        const float* x = saved_input.data();
+                        const float* gd = g.data();
+                        float* o = out.data();
+                        for (int64_t i = 0; i < out.numel(); ++i) {
+                          // Нижняя граница 4x — 1e-6 = 1 / 1000^2: при ней
+                          // делитель равен 1 / 1000, то есть производная не
+                          // выше 1000.
+                          const float clipped =
+                              4.0f * x[i] > 1e-6f ? 4.0f * x[i] : 1e-6f;
+                          o[i] = gd[i] / std::sqrt(clipped);
+                        }
+                        node->accumulate(std::move(out));
                       });
 }
 

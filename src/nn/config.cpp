@@ -1,6 +1,8 @@
 #include "nn/config.h"
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <sstream>
 
 #include "core/check.h"
@@ -128,9 +130,10 @@ void ModelConfig::validate() const {
                   "размерность головы у MLA задаётся частями, а не полем "
                   "attention_head_dim");
     LLM_CHECK_MSG(!qk_norm && !attention_output_gate && !attention_qkv_bias &&
-                      !attention_sinks && sliding_window == 0 &&
-                      full_attention_period == 0 && rope_rotary_dim == 0 &&
-                      attn_logit_softcap == 0.0f && rope_local_theta == 0.0f,
+                      !attention_out_bias && !attention_sinks &&
+                      sliding_window == 0 && full_attention_period == 0 &&
+                      rope_rotary_dim == 0 && attn_logit_softcap == 0.0f &&
+                      rope_local_theta == 0.0f,
                   "MLA не сочетается с нормировкой запросов и ключей, "
                   "вентилем на выходе, свободными членами, стоками, окном, "
                   "линейными слоями, частичным поворотом, мягким пределом "
@@ -166,6 +169,18 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(full_attention_period >= 0, "период полного внимания "
                                                 << full_attention_period
                                                 << " отрицателен");
+  // Вид линейных слоёв без самих линейных слоёв — поле, которое ничего не
+  // значит, и два написания одной модели расходились бы в сравнении.
+  LLM_CHECK_MSG(full_attention_period != 0 ||
+                    (linear_kind == LinearKind::kDeltaRule && lru_width == 0),
+                "вид линейных слоёв или ширина рекуррентности заданы, а "
+                "линейных слоёв нет (период полного внимания 0)");
+  LLM_CHECK_MSG(!embedding_multiplier_bf16 || scale_embeddings,
+                "округление множителя эмбеддингов до bfloat16 задано, а "
+                "множителя нет (scale_embeddings выключено)");
+  LLM_CHECK_MSG(!ffn_bias || moe_experts == 0,
+                "свободные члены FFN описаны для плотного FFN; у экспертов их "
+                "не проверяли");
   if (full_attention_period != 0) {
     LLM_CHECK_MSG(full_attention_period <= n_layers,
                   "период полного внимания "
@@ -176,15 +191,37 @@ void ModelConfig::validate() const {
     // Размерности линейного внимания проверяются только там, где линейные
     // слои есть: иначе значения по умолчанию пришлось бы держать осмысленными
     // для любой модели, в том числе такой, где они ни на что не влияют.
-    LLM_CHECK_MSG(linear_k_heads() > 0 && linear_v_heads() > 0,
+    if (linear_kind == LinearKind::kRgLru) {
+      // У RG-LRU головы ключей и значений не существуют: поля дельта-правила
+      // должны быть нулевыми, иначе они молча ничего бы не значили.
+      LLM_CHECK_MSG(linear_key_heads == 0 && linear_value_heads == 0 &&
+                        linear_key_head_dim == 0 && linear_value_head_dim == 0,
+                    "у RG-LRU нет голов ключей и значений: поля линейного "
+                    "внимания дельта-правила должны быть нулевыми");
+      LLM_CHECK_MSG(lru_width >= 0,
+                    "ширина рекуррентности " << lru_width << " отрицательна");
+      LLM_CHECK_MSG(rg_lru_width() % n_heads == 0,
+                    "ширина рекуррентности "
+                        << rg_lru_width() << " не делится на число блоков "
+                        << n_heads << ": гейты блочно-диагональные");
+      LLM_CHECK_MSG(!mla(), "RG-LRU не сочетается с MLA");
+    } else {
+      LLM_CHECK_MSG(lru_width == 0, "ширина рекуррентности задана ("
+                                        << lru_width
+                                        << "), а линейные слои не RG-LRU");
+    }
+    LLM_CHECK_MSG(linear_kind == LinearKind::kRgLru ||
+                      (linear_k_heads() > 0 && linear_v_heads() > 0),
                   "голов линейного внимания: ключей "
                       << linear_k_heads() << ", значений " << linear_v_heads());
-    LLM_CHECK_MSG(linear_v_heads() % linear_k_heads() == 0,
+    LLM_CHECK_MSG(linear_kind == LinearKind::kRgLru ||
+                      linear_v_heads() % linear_k_heads() == 0,
                   "голов значений " << linear_v_heads()
                                     << " должно быть кратно числу голов "
                                        "ключей "
                                     << linear_k_heads());
-    LLM_CHECK_MSG(linear_k_head_dim() > 0 && linear_v_head_dim() > 0,
+    LLM_CHECK_MSG(linear_kind == LinearKind::kRgLru ||
+                      (linear_k_head_dim() > 0 && linear_v_head_dim() > 0),
                   "размерности голов линейного внимания: ключа "
                       << linear_k_head_dim() << ", значения "
                       << linear_v_head_dim());
@@ -589,13 +626,31 @@ float ModelConfig::attention_scale() const {
   return mla_score_multiplier != 1.0f ? scale * mla_score_multiplier : scale;
 }
 
+namespace {
+
+// float -> bfloat16 -> float, округление к ближайшему чётному. bfloat16 — это
+// старшие 16 бит float, поэтому округление — сложение с поправкой и обрезка.
+float round_to_bfloat16(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint32_t rounding = 0x7FFFu + ((bits >> 16) & 1u);
+  bits = (bits + rounding) & 0xFFFF0000u;
+  std::memcpy(&value, &bits, sizeof(bits));
+  return value;
+}
+
+}  // namespace
+
 float ModelConfig::embedding_multiplier() const {
   // Корень берётся от double и один раз округляется до float: так Python у них
   // считает hidden_size ** 0.5, и sqrt по стандарту IEEE точно округлён на
   // любой машине, то есть множитель не зависит от платформы.
-  return scale_embeddings
-             ? static_cast<float>(std::sqrt(static_cast<double>(d_model)))
-             : 1.0f;
+  if (!scale_embeddings) {
+    return 1.0f;
+  }
+  const float root =
+      static_cast<float>(std::sqrt(static_cast<double>(d_model)));
+  return embedding_multiplier_bf16 ? round_to_bfloat16(root) : root;
 }
 
 int64_t ModelConfig::ffn_hidden_matching(FfnKind other) const {
@@ -647,24 +702,43 @@ int64_t ModelConfig::parameter_count() const {
                   + d_model * kv_dim()         // K
                   + d_model * kv_dim()         // V
                   + attention_dim() * d_model  // O
-                  // Свободные члены — только у первых трёх, у выходной проекции
-                  // их нет.
-                  + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0);
+                  // Свободные члены — у первых трёх, а у выходной проекции
+                  // только по отдельному признаку.
+                  + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0) +
+                  (attention_out_bias ? d_model : 0);
   // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
   // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
   // этого обучаемых весов не бывает.
   const int64_t v_heads = linear_v_heads();
-  const int64_t linear = d_model * linear_conv_dim()  // запрос, ключ, значение
-                         + d_model * linear_v_dim()  // вентиль выхода
-                         + d_model * v_heads         // beta
-                         + d_model * v_heads         // распад
-                         + linear_v_dim() * d_model  // выходная проекция
-                         + linear_conv_dim() * linear_conv_kernel +
-                         v_heads    // сдвиг под softplus
-                         + v_heads  // логарифм скорости
-                         + linear_v_head_dim();  // вес нормировки
+  const int64_t width = rg_lru_width();
+  const int64_t block = rg_lru_block_width();
+  // RG-LRU: две входные ветви и выходная проекция (все со свободным членом),
+  // свёртка со свободным членом, два блочно-диагональных гейта (вес и сдвиг) и
+  // параметр скорости забывания.
+  const int64_t rg_lru = linear_kind == LinearKind::kRgLru
+                             ? 2 * (d_model * width + width) +
+                                   (width * d_model + d_model) +
+                                   width * linear_conv_kernel + width +
+                                   2 * (n_heads * block * block + width) + width
+                             : 0;
+  const int64_t linear =
+      linear_kind == LinearKind::kRgLru
+          ? rg_lru
+          : d_model * linear_conv_dim()  // запрос, ключ, значение
+                + d_model * linear_v_dim()  // вентиль выхода
+                + d_model * v_heads         // beta
+                + d_model * v_heads         // распад
+                + linear_v_dim() * d_model  // выходная проекция
+                + linear_conv_dim() * linear_conv_kernel +
+                v_heads                 // сдвиг под softplus
+                + v_heads               // логарифм скорости
+                + linear_v_head_dim();  // вес нормировки
 
-  const int64_t ffn_weights = ffn_matrix_count() * d_model * ffn_hidden;
+  // Свободные члены FFN: у каждой из матриц «вверх» — на ffn_hidden, у «вниз» —
+  // на d_model.
+  const int64_t ffn_weights =
+      ffn_matrix_count() * d_model * ffn_hidden +
+      (ffn_bias ? (ffn_matrix_count() - 1) * ffn_hidden + d_model : 0);
   const int64_t sparse_ffn_weights = moe_parameter_count();
   const int64_t block_norms = norms_per_layer() * norm_parameter_count();
 
@@ -739,12 +813,24 @@ std::string ModelConfig::to_string() const {
     oss << " lin=" << linear_k_heads() << "/" << linear_v_heads() << "x"
         << linear_k_head_dim() << "/" << linear_v_head_dim()
         << " conv=" << linear_conv_kernel;
+    if (linear_kind == LinearKind::kRgLru) {
+      oss << " rglru=" << rg_lru_width();
+    }
   }
   if (qk_norm) {
     oss << " qk_norm";
   }
   if (attention_qkv_bias) {
     oss << " qkv_bias";
+  }
+  if (attention_out_bias) {
+    oss << " out_bias";
+  }
+  if (ffn_bias) {
+    oss << " ffn_bias";
+  }
+  if (embedding_multiplier_bf16) {
+    oss << " embed_bf16";
   }
   if (sliding_window != 0) {
     oss << " window=" << sliding_window;
@@ -965,6 +1051,10 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.attention_output_gate == rhs.attention_output_gate &&
          lhs.attention_sinks == rhs.attention_sinks &&
          lhs.attention_qkv_bias == rhs.attention_qkv_bias &&
+         lhs.attention_out_bias == rhs.attention_out_bias &&
+         lhs.ffn_bias == rhs.ffn_bias &&
+         lhs.embedding_multiplier_bf16 == rhs.embedding_multiplier_bf16 &&
+         lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.sliding_window == rhs.sliding_window &&
          lhs.full_attention_layers == rhs.full_attention_layers &&
          lhs.sliding_window_period == rhs.sliding_window_period &&

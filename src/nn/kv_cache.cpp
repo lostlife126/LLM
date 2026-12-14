@@ -21,9 +21,12 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
   LLM_CHECK_GT(batch, static_cast<int64_t>(0));
   const Shape key_shape({batch_, kv_heads_, capacity_, key_dim_});
   const Shape value_shape({batch_, kv_heads_, capacity_, value_dim_});
-  const Shape recurrent_shape({batch_, config.linear_v_heads(),
-                               config.linear_k_head_dim(),
-                               config.linear_v_head_dim()});
+  // У RG-LRU состояние — вектор ширины рекуррентности, а не матрица на голову.
+  const Shape recurrent_shape =
+      config.linear_kind == LinearKind::kRgLru
+          ? Shape({batch_, config.rg_lru_width()})
+          : Shape({batch_, config.linear_v_heads(), config.linear_k_head_dim(),
+                   config.linear_v_head_dim()});
   const Shape window_shape(
       {batch_, config.linear_conv_kernel - 1, config.linear_conv_dim()});
 

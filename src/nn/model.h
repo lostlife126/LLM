@@ -657,6 +657,62 @@ class LinearAttention {
   autograd::Var norm_weight_;  // вес вентильной нормировки
 };
 
+// Рекуррентный блок RG-LRU (Griffin, RecurrentGemma).
+//
+// Две ветви от одного входа. Ветвь y — линейная проекция и GELU. Ветвь x —
+// линейная проекция, короткая причинная свёртка по времени (со свободным
+// членом) и рекуррентность RG-LRU: состояние — вектор ширины lru_width, у
+// каждого канала свой множитель забывания a, зависящий от входа через
+// блочно-диагональный гейт. Выход — ветвь x, умноженная на ветвь y, и
+// выходная проекция.
+//
+//   r = сигмоида(гейт_r(x))        i = сигмоида(гейт_i(x))
+//   a = exp(-8 * r * softplus(p))  (p — обучаемый параметр на канал)
+//   h[t] = a[t] * h[t-1] + sqrt(1 - a[t]^2) * (i[t] * x[t])
+//
+// Множитель sqrt(1 - a^2) держит дисперсию состояния: чем дольше помнится
+// прошлое, тем меньше впускается нового. На первой позиции документа (позиция
+// ноль) и то и другое сброшено: a = 0, множитель 1 — состояние равно входу.
+// Гейты блочно-диагональные: каналы делятся на n_heads блоков, и каждый блок
+// смешивает только свои каналы своей матрицей.
+//
+// Источник — modeling_recurrent_gemma.py (RecurrentGemmaRglru,
+// RecurrentGemmaRecurrentBlock; прочитан). Дообучения адаптерами нет, как и у
+// LinearAttention.
+class RgLru {
+ public:
+  RgLru() {}
+  RgLru(const ModelConfig& config, Rng* rng,
+        WeightStorage storage = WeightStorage::kFloat);
+
+  // position_offset нужен ради сброса: на позиции ноль состояние не
+  // переносится. state и final_state — как у LinearAttention; recurrent здесь
+  // (batch, ширина).
+  autograd::Var forward(const autograd::Var& input, int64_t position_offset,
+                        const LinearState& state = LinearState(),
+                        LinearState* final_state = nullptr) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+  void freeze();
+  void pack_half();
+  int64_t pack_int8();
+
+ private:
+  ModelConfig config_;
+  Linear linear_y_;
+  Linear linear_x_;
+  Linear linear_out_;
+  autograd::Var conv_weight_;  // (ширина, окно)
+  autograd::Var conv_bias_;    // (ширина)
+  // Гейты: (блоки, блок, блок), матрица «вход, выход» на каждый блок — так же
+  // лежит у чужой реализации (baddbmm с весом (блоки, вход, выход)).
+  autograd::Var input_gate_weight_;
+  autograd::Var input_gate_bias_;  // (блоки, блок)
+  autograd::Var recurrent_gate_weight_;
+  autograd::Var recurrent_gate_bias_;
+  autograd::Var recurrent_param_;  // (ширина)
+};
+
 // Разреженный FFN: роутер, эксперты и, если он есть, общий эксперт.
 //
 // Устройство. Роутер — это одна матрица (d_model, экспертов) без свободного
@@ -774,6 +830,7 @@ class Block {
   Attention attention_;
   LatentAttention latent_attention_;
   LinearAttention linear_attention_;
+  RgLru rg_lru_;
   // Как и у смешивания позиций: заведены оба, веса получает только тот, чей
   // вид выбран для этого слоя.
   Mlp mlp_;

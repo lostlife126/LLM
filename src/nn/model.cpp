@@ -408,7 +408,7 @@ Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage)
   // Вход выходной проекции — то, что отдаёт внимание, а не d_model. У Llama
   // это одно и то же, а при самостоятельной размерности головы — нет.
   output_ = Linear(config.attention_dim(), d_model, residual_init_std(config),
-                   rng, false, storage);
+                   rng, config.attention_out_bias, storage);
 
   // Таблица частот заводится только при растяжении: пустая означает, что ядро
   // посчитает частоты само, тем же выражением, что и всегда.
@@ -1491,11 +1491,13 @@ Mlp::Mlp(const ModelConfig& config, Rng* rng, int64_t hidden,
   const int64_t width = hidden != 0 ? hidden : config.ffn_hidden;
   LLM_CHECK_MSG(width > 0, "ширина FFN " << width << " пуста");
   if (gated()) {
-    gate_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
+    gate_ = Linear(config.d_model, width, config.init_std, rng, config.ffn_bias,
+                   storage);
   }
-  up_ = Linear(config.d_model, width, config.init_std, rng, false, storage);
-  down_ = Linear(width, config.d_model, residual_init_std(config), rng, false,
-                 storage);
+  up_ = Linear(config.d_model, width, config.init_std, rng, config.ffn_bias,
+               storage);
+  down_ = Linear(width, config.d_model, residual_init_std(config), rng,
+                 config.ffn_bias, storage);
 }
 
 Var Mlp::forward(const Var& input, ForwardStats* stats) const {
@@ -1787,6 +1789,174 @@ int64_t LinearAttention::pack_int8() {
   // последовательности, а не по одному слою. ЧУВСТВИТЕЛЬНОСТЬ Я НЕ ИЗМЕРЯЛ: это
   // осторожность, а не результат. Квантовать их, чтобы выяснить, — одна строка.
   return qkv_.pack_int8() + gate_.pack_int8() + output_.pack_int8();
+}
+
+namespace {
+
+// Начальное значение параметра скорости забывания RG-LRU. У чужой реализации
+// оно получается из равномерного u на [0.9^2, 0.999^2] как log(u^(-1/2) - 1)
+// (_init_weights, RecurrentGemmaRglru), но log и степень через libm развели бы
+// машины уже на инициализации — а начальные веса определяют весь прогон. Как
+// и у дельта-правила, равномерное берётся сразу в шкале параметра, между двумя
+// константами, посчитанными заранее: log(0.999^-1 - 1) и log(0.9^-1 - 1) при
+// u = 0.999^2 + 1e-8 и 0.9^2 + 1e-8. Распределение выходит чуть другое, а
+// диапазон забывания тот же: от 0.9 до 0.999 на шаг при нулевом гейте.
+const float kRgParamLow = -6.906759789f;
+const float kRgParamHigh = -2.197224639f;
+
+}  // namespace
+
+RgLru::RgLru(const ModelConfig& config, Rng* rng, WeightStorage storage)
+    : config_(config) {
+  const int64_t d_model = config.d_model;
+  const int64_t width = config.rg_lru_width();
+  const int64_t blocks = config.n_heads;
+  const int64_t block = config.rg_lru_block_width();
+
+  linear_y_ = Linear(d_model, width, config.init_std, rng, true, storage);
+  linear_x_ = Linear(d_model, width, config.init_std, rng, true, storage);
+  linear_out_ =
+      Linear(width, d_model, residual_init_std(config), rng, true, storage);
+  conv_weight_ =
+      Var::leaf(normal_tensor(Shape({width, config.linear_conv_kernel}),
+                              config.init_std, rng),
+                true, "rg_lru.conv");
+  conv_bias_ =
+      Var::leaf(Tensor::zeros(Shape({width})), true, "rg_lru.conv_bias");
+  input_gate_weight_ = Var::leaf(
+      normal_tensor(Shape({blocks, block, block}), config.init_std, rng), true,
+      "rg_lru.input_gate");
+  input_gate_bias_ = Var::leaf(Tensor::zeros(Shape({blocks, block})), true,
+                               "rg_lru.input_gate_bias");
+  recurrent_gate_weight_ = Var::leaf(
+      normal_tensor(Shape({blocks, block, block}), config.init_std, rng), true,
+      "rg_lru.recurrent_gate");
+  recurrent_gate_bias_ = Var::leaf(Tensor::zeros(Shape({blocks, block})), true,
+                                   "rg_lru.recurrent_gate_bias");
+  Tensor param = Tensor::uninitialized(Shape({width}));
+  for (int64_t channel = 0; channel < width; ++channel) {
+    param.data()[channel] = rng->uniform(kRgParamLow, kRgParamHigh);
+  }
+  recurrent_param_ = Var::leaf(param, true, "rg_lru.recurrent_param");
+}
+
+Var RgLru::forward(const Var& input, int64_t position_offset,
+                   const LinearState& state, LinearState* final_state) const {
+  LLM_CHECK_MSG(
+      input.shape().rank() == 3,
+      "RG-LRU ждёт (батч, позиция, канал), получено " << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t width = config_.rg_lru_width();
+  const int64_t blocks = config_.n_heads;
+  const int64_t block = config_.rg_lru_block_width();
+
+  // Ветвь y: проекция и GELU.
+  const Var y_branch = autograd::gelu(linear_y_.forward(input));
+
+  // Ветвь x: проекция и причинная свёртка со свободным членом. Состояние
+  // свёртки — её ВХОД, поэтому окно забирается до свёртки.
+  Tensor* window_out = final_state != nullptr ? &final_state->window : nullptr;
+  const Var convolved = autograd::add(
+      autograd::causal_conv1d(linear_x_.forward(input), conv_weight_,
+                              state.window, window_out),
+      autograd::reshape(conv_bias_, Shape({1, 1, width})));
+
+  // Блочно-диагональный гейт: (b, t, W) -> (блоки, b*t, блок), матрица на
+  // каждый блок, обратно.
+  const Var by_block = autograd::permute(
+      autograd::reshape(convolved, Shape({batch * seq, blocks, block})),
+      {1, 0, 2});
+  const auto gate = [&](const Var& weight, const Var& bias) {
+    const Var product =
+        autograd::add(autograd::matmul(by_block, weight),
+                      autograd::reshape(bias, Shape({blocks, 1, block})));
+    return autograd::sigmoid(autograd::reshape(
+        autograd::permute(product, {1, 0, 2}), Shape({batch, seq, width})));
+  };
+  const Var input_gate = gate(input_gate_weight_, input_gate_bias_);
+  const Var recurrent_gate = gate(recurrent_gate_weight_, recurrent_gate_bias_);
+
+  // a = exp(-8 * r * softplus(p)); экспонента своя, как у дельта-правила.
+  const Var log_decay = autograd::mul_scalar(
+      autograd::mul(recurrent_gate,
+                    autograd::softplus(autograd::reshape(
+                        recurrent_param_, Shape({1, 1, width})))),
+      -8.0f);
+  Var decay = autograd::exp_own(log_decay);
+  const Var decay_square =
+      autograd::exp_own(autograd::mul_scalar(log_decay, 2.0f));
+
+  // Множитель sqrt(1 - a^2) с ограниченной производной.
+  Var multiplier = autograd::sqrt_bounded(
+      autograd::add_scalar(autograd::neg(decay_square), 1.0f));
+
+  // Сброс на позиции ноль: там a = 0 (состояние не переносится), а множитель
+  // равен единице. Вне позиции ноль маска — единица, и ничего не меняется.
+  if (position_offset == 0 && seq > 0) {
+    Tensor keep = Tensor::full(Shape({1, seq, 1}), 1.0f);
+    keep.data()[0] = 0.0f;
+    Tensor reset = Tensor::zeros(Shape({1, seq, 1}));
+    reset.data()[0] = 1.0f;
+    decay = autograd::mul(decay, Var::constant(keep));
+    multiplier = autograd::add(autograd::mul(multiplier, Var::constant(keep)),
+                               Var::constant(reset));
+  }
+
+  const Var normalized =
+      autograd::mul(autograd::mul(convolved, input_gate), multiplier);
+  Tensor* recurrent_out =
+      final_state != nullptr ? &final_state->recurrent : nullptr;
+  const Var hidden = autograd::diagonal_scan(decay, normalized, state.recurrent,
+                                             recurrent_out);
+  return linear_out_.forward(autograd::mul(hidden, y_branch));
+}
+
+void RgLru::collect(const std::string& prefix, std::vector<NamedParameter>* out,
+                    Prepared prepared) {
+  linear_y_.collect(prefix + ".linear_y", out, prepared);
+  linear_x_.collect(prefix + ".linear_x", out, prepared);
+  linear_out_.collect(prefix + ".linear_out", out, prepared);
+  const auto add = [&](const char* name, Var* value) {
+    NamedParameter parameter;
+    parameter.name = prefix + name;
+    parameter.value = value;
+    out->push_back(parameter);
+  };
+  add(".conv", &conv_weight_);
+  add(".conv_bias", &conv_bias_);
+  add(".input_gate", &input_gate_weight_);
+  add(".input_gate_bias", &input_gate_bias_);
+  add(".recurrent_gate", &recurrent_gate_weight_);
+  add(".recurrent_gate_bias", &recurrent_gate_bias_);
+  add(".recurrent_param", &recurrent_param_);
+}
+
+void RgLru::freeze() {
+  linear_y_.freeze();
+  linear_x_.freeze();
+  linear_out_.freeze();
+  conv_weight_ = Var::constant(conv_weight_.value());
+  conv_bias_ = Var::constant(conv_bias_.value());
+  input_gate_weight_ = Var::constant(input_gate_weight_.value());
+  input_gate_bias_ = Var::constant(input_gate_bias_.value());
+  recurrent_gate_weight_ = Var::constant(recurrent_gate_weight_.value());
+  recurrent_gate_bias_ = Var::constant(recurrent_gate_bias_.value());
+  recurrent_param_ = Var::constant(recurrent_param_.value());
+}
+
+void RgLru::pack_half() {
+  linear_y_.pack_half();
+  linear_x_.pack_half();
+  linear_out_.pack_half();
+}
+
+int64_t RgLru::pack_int8() {
+  // Гейты и параметр забывания не квантуются: это те же рекуррентные
+  // коэффициенты, что у дельта-правила, и шум в них копится по всей длине.
+  // Чувствительность не измерялась.
+  return linear_y_.pack_int8() + linear_x_.pack_int8() +
+         linear_out_.pack_int8();
 }
 
 namespace {
@@ -2180,7 +2350,11 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   // есть модель с линейным слоем и модель без него расходились бы в весах
   // FFN, стоящего ПОСЛЕ.
   if (kind_ == LayerKind::kLinearAttention) {
-    linear_attention_ = LinearAttention(config, rng, storage);
+    if (config.linear_kind == LinearKind::kRgLru) {
+      rg_lru_ = RgLru(config, rng, storage);
+    } else {
+      linear_attention_ = LinearAttention(config, rng, storage);
+    }
   } else if (config.mla()) {
     latent_attention_ = LatentAttention(config, rng, storage);
   } else {
@@ -2209,19 +2383,24 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
-    (void)position_offset;
     (void)layer;
     (void)stats;
+    const bool rg = config_.linear_kind == LinearKind::kRgLru;
     if (cache == nullptr) {
-      return linear_attention_.forward(input);
+      // Без кэша проход идёт с начала последовательности. Смещение позиции
+      // RG-LRU нужно ради сброса на позиции ноль, дельта-правилу — нет.
+      return rg ? rg_lru_.forward(input, position_offset)
+                : linear_attention_.forward(input);
     }
     // С кэшем слою достаётся только новый блок позиций, а всё прошлое
     // приходит состоянием: матрицей дельта-правила и окном свёртки. Сдвиг
     // длины кэша здесь не делается — его делает advance, один раз после всех
     // слоёв, ровно как у ключей со значениями.
     LinearState next;
-    const Var output =
-        linear_attention_.forward(input, cache->linear_state(layer), &next);
+    const Var output = rg ? rg_lru_.forward(input, position_offset,
+                                            cache->linear_state(layer), &next)
+                          : linear_attention_.forward(
+                                input, cache->linear_state(layer), &next);
     cache->store_linear_state(layer, next);
     return output;
   }
@@ -2313,7 +2492,11 @@ void Block::freeze() {
     mlp_post_norm_.freeze();
   }
   if (kind_ == LayerKind::kLinearAttention) {
-    linear_attention_.freeze();
+    if (config_.linear_kind == LinearKind::kRgLru) {
+      rg_lru_.freeze();
+    } else {
+      linear_attention_.freeze();
+    }
   } else if (config_.mla()) {
     latent_attention_.freeze();
   } else {
@@ -2334,7 +2517,11 @@ void Block::update_router_bias(const std::vector<float>& assignments,
 
 void Block::pack_half() {
   if (kind_ == LayerKind::kLinearAttention) {
-    linear_attention_.pack_half();
+    if (config_.linear_kind == LinearKind::kRgLru) {
+      rg_lru_.pack_half();
+    } else {
+      linear_attention_.pack_half();
+    }
   } else if (config_.mla()) {
     latent_attention_.pack_half();
   } else {
@@ -2349,7 +2536,9 @@ void Block::pack_half() {
 
 int64_t Block::pack_int8() {
   int64_t bytes = kind_ == LayerKind::kLinearAttention
-                      ? linear_attention_.pack_int8()
+                      ? (config_.linear_kind == LinearKind::kRgLru
+                             ? rg_lru_.pack_int8()
+                             : linear_attention_.pack_int8())
                       : (config_.mla() ? latent_attention_.pack_int8()
                                        : attention_.pack_int8());
   bytes += sparse_ ? moe_mlp_.pack_int8() : mlp_.pack_int8();
@@ -2363,7 +2552,11 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
     attention_post_norm_.collect(prefix + ".attention_post_norm", out);
   }
   if (kind_ == LayerKind::kLinearAttention) {
-    linear_attention_.collect(prefix + ".linear_attention", out, prepared);
+    if (config_.linear_kind == LinearKind::kRgLru) {
+      rg_lru_.collect(prefix + ".recurrent", out, prepared);
+    } else {
+      linear_attention_.collect(prefix + ".linear_attention", out, prepared);
+    }
   } else if (config_.mla()) {
     latent_attention_.collect(prefix + ".attention", out, prepared);
   } else {

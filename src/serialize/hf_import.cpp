@@ -228,7 +228,16 @@ namespace {
 // Проверка общая у чтения и записи. Разойдясь, они дали бы модель, которая
 // записывается одним набором имён, а читается другим, — и круговая проверка,
 // на которой здесь всё держится, перестала бы что-либо значить.
-enum class Layout { kLlama, kQwen2, kQwen3, kQwen35, kGemma, kGemma2, kGemma3 };
+enum class Layout {
+  kLlama,
+  kQwen2,
+  kQwen3,
+  kQwen35,
+  kGemma,
+  kGemma2,
+  kGemma3,
+  kRecurrentGemma
+};
 
 bool is_gemma(Layout layout) {
   return layout == Layout::kGemma || layout == Layout::kGemma2 ||
@@ -450,7 +459,53 @@ Layout check_gemma(const nn::ModelConfig& shape, const char* what) {
   return Layout::kGemma3;
 }
 
+// RecurrentGemma (Griffin): набор развилок, который выражает только этот класс.
+// Читается и только читается: описание и веса в его раскладку мы не пишем
+// (имена тензоров и config.json выписаны для чтения, круговой проверки у них
+// нет).
+Layout check_recurrent_gemma(const nn::ModelConfig& shape, const char* what) {
+  LLM_CHECK_MSG(shape.norm == nn::NormKind::kRmsNorm &&
+                    shape.position == nn::PositionKind::kRope &&
+                    shape.ffn == nn::FfnKind::kGeGlu && !shape.post_norm &&
+                    !shape.sandwich_norm && shape.zero_centered_norm &&
+                    shape.scale_embeddings && shape.embedding_multiplier_bf16 &&
+                    shape.ffn_bias && shape.attention_out_bias,
+                what << ": у RecurrentGemma RMS-нормировка с нулевым центром, "
+                        "GeGLU со свободными членами, свободный член у "
+                        "выходной проекции внимания и множитель эмбеддингов, "
+                        "округлённый до bfloat16; без любого из них набор "
+                        "развилок не RecurrentGemma");
+  LLM_CHECK_MSG(!shape.qk_norm && !shape.attention_output_gate &&
+                    !shape.attention_sinks && !shape.mla() && !shape.dca() &&
+                    !shape.mrope() && shape.moe_experts == 0 &&
+                    shape.mtp_depth == 0 && shape.attn_logit_softcap == 0.0f &&
+                    shape.rope_local_theta == 0.0f &&
+                    shape.query_pre_attn_scalar == 0.0f &&
+                    shape.rope_scaling == ops::RopeScaling::kNone,
+                what << ": нормировка запросов с ключами, вентиль внимания, "
+                        "стоки, MLA, DCA, M-RoPE, эксперты, MTP, предел оценок "
+                        "внимания, свой масштаб, локальное основание и "
+                        "растяжение позиций в описании RecurrentGemma "
+                        "не выражаются");
+  LLM_CHECK_MSG(shape.sliding_window > 0 && shape.sliding_window_period == 0 &&
+                    shape.full_attention_layers == 0,
+                what << ": у RecurrentGemma окно одно на все слои внимания");
+  LLM_CHECK_MSG(shape.full_attention_period == 0
+                    ? shape.linear_kind == nn::LinearKind::kDeltaRule
+                    : shape.linear_kind == nn::LinearKind::kRgLru,
+                what << ": рекуррентные слои RecurrentGemma — RG-LRU, и "
+                        "других у неё нет");
+  return Layout::kRecurrentGemma;
+}
+
 Layout check_layout_core(const nn::ModelConfig& shape, const char* what) {
+  // Признаки RecurrentGemma идут набором: любой из них — это её раскладка, а
+  // полнота набора проверяется там.
+  if (shape.ffn_bias || shape.attention_out_bias ||
+      shape.embedding_multiplier_bf16 ||
+      shape.linear_kind == nn::LinearKind::kRgLru) {
+    return check_recurrent_gemma(shape, what);
+  }
   // GeGLU — признак Gemma; все остальные раскладки читают только SwiGLU.
   if (shape.ffn == nn::FfnKind::kGeGlu) {
     return check_gemma(shape, what);
@@ -812,6 +867,12 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.full_attention_period == config.model.full_attention_period &&
           shape.rope_rotary_dim == config.model.rope_rotary_dim &&
           shape.attention_qkv_bias == config.model.attention_qkv_bias &&
+          shape.attention_out_bias == config.model.attention_out_bias &&
+          shape.ffn_bias == config.model.ffn_bias &&
+          shape.embedding_multiplier_bf16 ==
+              config.model.embedding_multiplier_bf16 &&
+          shape.linear_kind == config.model.linear_kind &&
+          shape.lru_width == config.model.lru_width &&
           shape.sliding_window == config.model.sliding_window &&
           shape.full_attention_layers == config.model.full_attention_layers &&
           shape.moe_experts == config.model.moe_experts &&
@@ -944,10 +1005,44 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   const auto import_block = [&](const std::string& source,
                                 const std::string& target, nn::LayerKind kind,
                                 bool sparse) {
+    // У RecurrentGemma другие имена (temporal_pre_norm, temporal_block,
+    // channel_pre_norm, mlp_block, final_norm): modeling_recurrent_gemma.py,
+    // RecurrentGemmaDecoderLayer. Признак один на всю модель.
+    const bool rg = shape.ffn_bias;
     // Нормировки подслоёв стоят у слоя любого вида и зовутся одинаково.
-    plain(source + "input_layernorm.weight", target + "attention_norm.weight");
+    plain(source + (rg ? "temporal_pre_norm.weight" : "input_layernorm.weight"),
+          target + "attention_norm.weight");
 
-    if (kind == nn::LayerKind::kLinearAttention) {
+    if (kind == nn::LayerKind::kLinearAttention && rg) {
+      // Рекуррентный блок: RecurrentGemmaRecurrentBlock и RecurrentGemmaRglru.
+      // Матрицы линейных слоёв лежат как (выход, вход) и транспонируются;
+      // свёртка — Conv1d по каналам, вес (каналы, 1, окно), как у линейного
+      // внимания; гейты — (блоки, вход, выход) и совпадают с нашими как есть
+      // (baddbmm(bias, x, weight) у них, matmul(x, weight) у нас).
+      const std::string from = source + "temporal_block.";
+      const std::string to = target + "recurrent.";
+      const char* const projections[3] = {"linear_y", "linear_x", "linear_out"};
+      for (int i = 0; i < 3; ++i) {
+        transposed(from + projections[i] + ".weight",
+                   to + projections[i] + ".weight");
+        plain(from + projections[i] + ".bias", to + projections[i] + ".bias");
+      }
+      const std::string conv = from + "conv_1d.weight";
+      copy_into(conv_to_rows(file.read(conv), conv),
+                find_parameter(&parameters, to + "conv"), conv,
+                &report.values_copied);
+      used.push_back(conv);
+      plain(from + "conv_1d.bias", to + "conv_bias");
+      const char* const gates[5][2] = {
+          {"rg_lru.input_gate_weight", "input_gate"},
+          {"rg_lru.input_gate_bias", "input_gate_bias"},
+          {"rg_lru.recurrent_gate_weight", "recurrent_gate"},
+          {"rg_lru.recurrent_gate_bias", "recurrent_gate_bias"},
+          {"rg_lru.recurrent_param", "recurrent_param"}};
+      for (int i = 0; i < 5; ++i) {
+        plain(from + gates[i][0], to + gates[i][1]);
+      }
+    } else if (kind == nn::LayerKind::kLinearAttention) {
       const std::string from = source + "linear_attn.";
       const std::string to = target + "linear_attention.";
       if (config.fused_linear_projections) {
@@ -1092,7 +1187,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         transposed(idx + "weights_proj.weight", idx_to + "weights_proj.weight");
       }
     } else {
-      const std::string from = source + "self_attn.";
+      const std::string from = source + (rg ? "temporal_block." : "self_attn.");
       const std::string to = target + "attention.";
       // Запросы и ключи поворачиваются, значения и выходная проекция нет.
       rotated(from + "q_proj.weight", to + "query.weight", shape.n_heads,
@@ -1101,6 +1196,9 @@ HfImportReport import_hf_weights(const SafeTensors& file,
               head_dim);
       transposed(from + "v_proj.weight", to + "value.weight");
       transposed(from + "o_proj.weight", to + "output.weight");
+      if (shape.attention_out_bias) {
+        plain(from + "o_proj.bias", to + "output.bias");
+      }
       if (shape.attention_qkv_bias) {
         // Свободные члены запроса и ключа переставляются вместе со своими
         // строками, а у значения — нет: значения не вращаются вовсе, и
@@ -1149,7 +1247,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       plain(source + "post_feedforward_layernorm.weight",
             target + "mlp_post_norm.weight");
     } else {
-      plain(source + "post_attention_layernorm.weight",
+      plain(source + (rg ? "channel_pre_norm.weight"
+                         : "post_attention_layernorm.weight"),
             target + "mlp_norm.weight");
     }
 
@@ -1157,7 +1256,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // разреженный он у этого слоя или плотный. В разнородном стеке бывают оба,
     // и имена у них разные: плотный лежит прямо в mlp, а у разреженного под
     // mlp оказываются роутер, эксперты и общий эксперт.
-    const std::string mlp_from = source + "mlp.";
+    const std::string mlp_from = source + (rg ? "mlp_block." : "mlp.");
     if (sparse) {
       const std::string mlp_to = target + "moe.";
       // Роутер у них зовётся gate, и это ловушка: gate_proj внутри эксперта —
@@ -1201,6 +1300,13 @@ HfImportReport import_hf_weights(const SafeTensors& file,
            i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
         transposed(mlp_from + kFfnMatrices[i].theirs,
                    target + "mlp." + kFfnMatrices[i].ours);
+        if (shape.ffn_bias) {
+          // Свободный член лежит рядом: gate_proj.weight -> gate_proj.bias.
+          const std::string theirs = kFfnMatrices[i].theirs;
+          const std::string ours = kFfnMatrices[i].ours;
+          plain(mlp_from + theirs.substr(0, theirs.size() - 6) + "bias",
+                target + "mlp." + ours.substr(0, ours.size() - 6) + "bias");
+        }
       }
     }
   };
@@ -1298,7 +1404,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         config.tie_embeddings ? "model.embed_tokens.weight" : "lm_head.weight");
   }
 
-  plain("model.norm.weight", "final_norm.weight");
+  plain(shape.ffn_bias ? "model.final_norm.weight" : "model.norm.weight",
+        "final_norm.weight");
 
   if (!config.tie_embeddings) {
     transposed("lm_head.weight", "lm_head.weight");
@@ -1323,7 +1430,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
-  check_layout(shape, "запись весов");
+  LLM_CHECK_MSG(check_layout(shape, "запись весов") != Layout::kRecurrentGemma,
+                "запись весов: раскладку RecurrentGemma мы только читаем");
   LLM_CHECK_MSG(shape.mtp_depth <= 1, "запись весов: модулей MTP "
                                           << shape.mtp_depth
                                           << ", а у Qwen3.5 склейка fc и "
@@ -1696,6 +1804,8 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
+  LLM_CHECK_MSG(layout != Layout::kRecurrentGemma,
+                "описание модели: config.json RecurrentGemma мы только читаем");
   LLM_CHECK_MSG(!config.mrope(),
                 "описание модели: M-RoPE записывается в config.json моделей "
                 "с изображениями (qwen2_vl, qwen3_vl), а их описания мы не "
