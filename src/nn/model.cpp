@@ -1314,21 +1314,27 @@ int64_t LinearAttention::pack_int8() {
 
 namespace {
 
-// Что видит выбор лучших у роутера на сигмоидах: оценка плюс сдвиг эксперта, а
-// при групповом выборе — ещё и обнулённые (минус бесконечность) эксперты тех
-// групп, которые не прошли. Порядок и формулы — DeepseekV3TopkRouter
-// (modeling_deepseek_v3.py:135-152):
+// Что видит выбор лучших у роутера: оценка плюс сдвиг эксперта (его нет у
+// softmax-роутера — тогда bias не определён), а при групповом выборе — ещё и
+// обнулённые (минус бесконечность) эксперты тех групп, которые не прошли.
+// Порядок и формулы — DeepseekV3TopkRouter (modeling_deepseek_v3.py:135-152):
 //
 //   выбор            = оценки + сдвиг
 //   оценка группы    = сумма двух лучших значений выбора внутри группы
 //   прошедшие группы = top-groups по оценке группы
 //   эксперты вне прошедших групп получают минус бесконечность.
 //
+// У DeepSeek-V2 (group_limited_greedy, modeling_deepseek_v2.py:104-115) оценка
+// группы — наибольшая оценка в ней (group_by_max), а эксперты вне прошедших
+// групп получают нуль, а не минус бесконечность. Разницы нет: оценки softmax
+// положительны, а в прошедших группах экспертов хватает (проверяет validate),
+// так что вне групп никто не окажется выше внутри.
+//
 // Равенства разрешаются меньшим номером, как везде у нас (ops::top_k_rows): у
 // чужого torch.topk правило не читалось, и воспроизводимость нам важнее
 // совпадения на равенстве, которого у настоящих весов практически не бывает.
 Tensor router_selection(const Tensor& scores, const Tensor& bias,
-                        int64_t groups, int64_t top_groups) {
+                        int64_t groups, int64_t top_groups, bool group_by_max) {
   const int64_t tokens = scores.dim(0);
   const int64_t experts = scores.dim(1);
   const Tensor dense = scores.contiguous();
@@ -1336,7 +1342,8 @@ Tensor router_selection(const Tensor& scores, const Tensor& bias,
   for (int64_t token = 0; token < tokens; ++token) {
     for (int64_t expert = 0; expert < experts; ++expert) {
       selection.data()[token * experts + expert] =
-          dense.data()[token * experts + expert] + bias.data()[expert];
+          dense.data()[token * experts + expert] +
+          (bias.defined() ? bias.data()[expert] : 0.0f);
     }
   }
   if (groups == 0) {
@@ -1359,7 +1366,8 @@ Tensor router_selection(const Tensor& scores, const Tensor& bias,
           second = value;
         }
       }
-      group_scores.data()[token * groups + group] = first + second;
+      group_scores.data()[token * groups + group] =
+          group_by_max ? first : first + second;
     }
   }
   std::vector<std::int32_t> passed;
@@ -1461,11 +1469,13 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
       sigmoid_router ? autograd::sigmoid(logits) : autograd::softmax(logits);
 
   std::vector<std::int32_t> choice;
-  if (sigmoid_router) {
-    ops::top_k_rows(
-        router_selection(probabilities.value(), bias_.value(),
-                         config_.moe_groups, config_.moe_top_groups),
-        chosen, &choice);
+  if (sigmoid_router || config_.moe_groups > 0) {
+    // У softmax-роутера сдвига нет: пустой тензор вместо него.
+    ops::top_k_rows(router_selection(probabilities.value(),
+                                     sigmoid_router ? bias_.value() : Tensor(),
+                                     config_.moe_groups, config_.moe_top_groups,
+                                     config_.moe_group_score_max),
+                    chosen, &choice);
   } else {
     ops::top_k_rows(probabilities.value(), chosen, &choice);
   }

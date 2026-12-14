@@ -56,6 +56,10 @@ struct Spec {
   double scale = 2.5;
   bool normalize = true;  // только V3
   bool use_bias = true;  // только V3: ненулевой сдвиг в файле
+  bool limited = false;  // только V2: group_limited_greedy
+  // Только для сторожей: оценка группы суммой двух лучших, как у V3, а не
+  // максимумом — чтобы видеть, что различие между ними заметно на этих данных.
+  bool sum_scores = false;
   bool yarn = false;
   double factor = 4.0;
   int64_t original = 8;
@@ -122,6 +126,11 @@ std::string config_json(const Spec& s) {
     out << "  \"topk_method\": \"noaux_tc\",\n";
     out << "  \"scoring_func\": \"sigmoid\",\n";
     out << "  \"num_nextn_predict_layers\": " << s.mtp_file << ",\n";
+  } else if (s.limited) {
+    out << "  \"n_group\": " << s.groups << ",\n";
+    out << "  \"topk_group\": " << s.top_groups << ",\n";
+    out << "  \"topk_method\": \"group_limited_greedy\",\n";
+    out << "  \"scoring_func\": \"softmax\",\n";
   } else {
     out << "  \"topk_method\": \"greedy\",\n";
     out << "  \"scoring_func\": \"softmax\",\n";
@@ -445,6 +454,31 @@ void route(const Spec& s, const Weights& w, const std::string& p, const Vec& x,
     for (std::size_t e = 0; e < n; ++e) {
       scores[e] /= sum;
       choice[e] = scores[e];
+    }
+    if (s.limited) {
+      // group_limited_greedy, modeling_deepseek_v2.py:104-115: оценка группы —
+      // наибольшая вероятность в ней; вне прошедших групп — нуль.
+      const std::size_t per_group = n / static_cast<std::size_t>(s.groups);
+      std::vector<std::pair<double, int64_t>> group_scores;
+      for (int64_t g = 0; g < s.groups; ++g) {
+        Vec inside(scores.begin() + static_cast<long>(g * per_group),
+                   scores.begin() + static_cast<long>((g + 1) * per_group));
+        std::sort(inside.begin(), inside.end(), std::greater<double>());
+        group_scores.push_back(std::make_pair(
+            s.sum_scores ? inside[0] + inside[1] : inside[0], g));
+      }
+      std::sort(group_scores.begin(), group_scores.end(),
+                std::greater<std::pair<double, int64_t>>());
+      std::vector<bool> allowed(static_cast<std::size_t>(s.groups), false);
+      for (int64_t k = 0; k < s.top_groups; ++k) {
+        allowed[static_cast<std::size_t>(
+            group_scores[static_cast<std::size_t>(k)].second)] = true;
+      }
+      for (std::size_t e = 0; e < n; ++e) {
+        if (!allowed[e / per_group]) {
+          choice[e] = 0.0;
+        }
+      }
     }
   }
   std::vector<std::pair<double, int64_t>> order;
@@ -782,6 +816,23 @@ std::vector<Variant> variants() {
   v2_scaled.yarn = true;
   out.push_back(
       {"V2 greedy с множителем 2, сжатием запроса и YaRN", v2_scaled});
+  Spec v2_limited = v2_scaled;
+  v2_limited.limited = true;
+  v2_limited.groups = 4;
+  v2_limited.top_groups = 2;
+  out.push_back({"V2 group_limited_greedy, четыре группы", v2_limited});
+  Spec v2_single_groups = v2_limited;
+  v2_single_groups.groups = 8;
+  v2_single_groups.top_groups = 4;
+  out.push_back(
+      {"V2 group_limited_greedy, группы по одному эксперту", v2_single_groups});
+  // Данные, на которых максимум и сумма двух лучших выбирают РАЗНЫЕ группы
+  // (проверяется в GroupLimitedRoutingOfV2IsVisibleAndMapped): модель с суммой
+  // вместо максимума здесь разошлась бы с эталоном.
+  Spec v2_wide = v2_limited;
+  v2_wide.experts = 32;
+  v2_wide.top_groups = 1;
+  out.push_back({"V2 group_limited_greedy, 32 эксперта, одна группа", v2_wide});
   return out;
 }
 
@@ -881,6 +932,56 @@ LLM_TEST(DeepSeekImport, ReferenceIsSensitiveToEveryMechanismItChecks) {
     moved += a != b ? 1 : 0;
   }
   LLM_CHECK_MSG(moved > 0, "группы ни разу не изменили выбор");
+}
+
+LLM_TEST(DeepSeekImport, GroupLimitedRoutingOfV2IsVisibleAndMapped) {
+  Spec s;
+  s.v3 = false;
+  s.q_rank = 0;
+  s.scale = 1.0;
+  s.limited = true;
+  s.groups = 4;
+  s.top_groups = 1;  // одна группа: тогда выбор целиком зависит от её оценки
+  // Больше экспертов в группе: у групп из двух максимум и сумма двух лучших
+  // различаются редко.
+  s.experts = 32;
+  const llm::nn::ModelConfig m =
+      llm::serialize::parse_hf_config(config_json(s), "v2", 16).model;
+  LLM_CHECK(!m.moe_sigmoid_router && m.moe_groups == 4 &&
+            m.moe_top_groups == 1 && m.moe_group_score_max &&
+            !m.moe_normalize_weights);
+  // Сторож: у greedy групп нет.
+  Spec greedy = s;
+  greedy.limited = false;
+  const llm::nn::ModelConfig g =
+      llm::serialize::parse_hf_config(config_json(greedy), "v2", 16).model;
+  LLM_CHECK(g.moe_groups == 0 && g.moe_top_groups == 0 &&
+            !g.moe_group_score_max);
+
+  // Групповой выбор меняет выбранных экспертов; и именно по максимуму, а не по
+  // сумме двух лучших, — на этих данных они расходятся.
+  const Weights w = make_weights(s, 61);
+  const auto picks = [&](const Spec& spec) {
+    std::vector<std::vector<int64_t>> log;
+    reference_logits(spec, w, kIds, &log);
+    for (std::size_t i = 0; i < log.size(); ++i) {
+      std::sort(log[i].begin(), log[i].end());
+    }
+    return log;
+  };
+  const std::vector<std::vector<int64_t>> limited = picks(s);
+  const std::vector<std::vector<int64_t>> free_choice = picks(greedy);
+  Spec by_sum = s;
+  by_sum.sum_scores = true;
+  const std::vector<std::vector<int64_t>> summed = picks(by_sum);
+  int against_greedy = 0;
+  int against_sum = 0;
+  for (std::size_t i = 0; i < limited.size(); ++i) {
+    against_greedy += limited[i] != free_choice[i] ? 1 : 0;
+    against_sum += limited[i] != summed[i] ? 1 : 0;
+  }
+  LLM_CHECK_MSG(against_greedy > 0, "группы ни разу не изменили выбор");
+  LLM_CHECK_MSG(against_sum > 0, "максимум ни разу не разошёлся с суммой");
 }
 
 LLM_TEST(DeepSeekImport, ConfigFieldsMapToOursByHand) {
@@ -996,6 +1097,11 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
   Spec v2_spec;
   v2_spec.v3 = false;
   const std::string v2 = config_json(v2_spec);
+  Spec limited_spec = v2_spec;
+  limited_spec.limited = true;
+  limited_spec.groups = 4;
+  limited_spec.top_groups = 2;
+  const std::string limited = config_json(limited_spec);
   const struct {
     const char* what;
     std::string text;
@@ -1004,9 +1110,18 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
        replaced(v3, "\"rope_interleave\": true", "\"rope_interleave\": false")},
       {"topk_method другой у V3", replaced(v3, "\"topk_method\": \"noaux_tc\"",
                                            "\"topk_method\": \"greedy\"")},
-      {"групповой выбор V2",
+      {"group_limited_greedy без групп",
        replaced(v2, "\"topk_method\": \"greedy\"",
                 "\"topk_method\": \"group_limited_greedy\"")},
+      {"неизвестный способ V2", replaced(v2, "\"topk_method\": \"greedy\"",
+                                         "\"topk_method\": \"noaux_tc\"")},
+      {"групп больше, чем выбирается",
+       replaced(limited, "\"topk_group\": 2", "\"topk_group\": 5")},
+      {"выбираемых групп нуль",
+       replaced(limited, "\"topk_group\": 2", "\"topk_group\": 0")},
+      {"одна группа и две выбираемые",
+       replaced(replaced(limited, "\"n_group\": 4", "\"n_group\": 1"),
+                "\"topk_group\": 2", "\"topk_group\": 2")},
       {"scoring_func другой у V3", replaced(v3, "\"scoring_func\": \"sigmoid\"",
                                             "\"scoring_func\": \"softmax\"")},
       {"FP8",
@@ -1047,6 +1162,7 @@ LLM_TEST(DeepSeekImport, ConfigRefusesWhatItCannotRepresent) {
   // Сторожа: те же файлы без правок читаются.
   llm::serialize::parse_hf_config(v3, "v3", 16);
   llm::serialize::parse_hf_config(v2, "v2", 16);
+  llm::serialize::parse_hf_config(limited, "limited", 16);
 }
 
 LLM_TEST(DeepSeekImport, ExtraLayerOfTheFileIsReportedNotSilentlyTaken) {

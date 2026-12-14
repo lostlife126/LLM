@@ -302,7 +302,7 @@ void check_moe(const nn::ModelConfig& shape, Layout layout, const char* what) {
   // полей, ни тензоров: прочитав такой файл, чужой код посчитал бы другой
   // роутер. Читаем DeepSeek мы пока не умеем: у него другое внимание (MLA).
   LLM_CHECK_MSG(!shape.moe_sigmoid_router && shape.moe_groups == 0 &&
-                    shape.moe_top_groups == 0 &&
+                    shape.moe_top_groups == 0 && !shape.moe_group_score_max &&
                     shape.moe_routed_scale == 1.0f &&
                     shape.moe_bias_rate == 0.0f && shape.moe_shared_gate,
                 what << ": сигмоидный роутер со сдвигом, групповой выбор, "
@@ -719,6 +719,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.moe_sigmoid_router == config.model.moe_sigmoid_router &&
           shape.moe_groups == config.model.moe_groups &&
           shape.moe_top_groups == config.model.moe_top_groups &&
+          shape.moe_group_score_max == config.model.moe_group_score_max &&
           shape.moe_routed_scale == config.model.moe_routed_scale &&
           shape.moe_shared_gate == config.model.moe_shared_gate &&
           shape.mla_kv_rank == config.model.mla_kv_rank &&

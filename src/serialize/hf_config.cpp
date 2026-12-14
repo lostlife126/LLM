@@ -293,17 +293,41 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
                     origin << ": topk_group=" << kept << " при одной группе");
     }
   } else {
-    // V2: softmax по всем экспертам и просто top-k, без групп и без деления
-    // на сумму (DeepseekV2TopkRouter, ветка greedy). Групповой выбор V2 —
-    // максимум в группе, а не сумма двух лучших, и у нас его нет.
-    LLM_CHECK_MSG(!given(method) || method.text() == "greedy",
-                  origin << ": topk_method=\"" << method.text()
-                         << "\". Групповой выбор V2 (оценка группы — её "
-                            "максимум) у нас не реализован, только greedy");
+    // V2: softmax по всем экспертам и top-k, без деления на сумму
+    // (DeepseekV2TopkRouter, modeling_deepseek_v2.py:98-117). Два способа:
+    // greedy — просто top-k; group_limited_greedy — сначала лучшие группы по
+    // МАКСИМУМУ оценки в группе (у V3 — сумма двух лучших), потом top-k внутри
+    // них.
+    const bool limited =
+        given(method) && method.text() == "group_limited_greedy";
+    LLM_CHECK_MSG(
+        !given(method) || method.text() == "greedy" || limited,
+        origin << ": topk_method=\"" << method.text()
+               << "\", а у V2 известны greedy и group_limited_greedy");
     LLM_CHECK_MSG(!given(scoring) || scoring.text() == "softmax",
                   origin << ": scoring_func=\"" << scoring.text() << "\"");
-    // n_group, topk_group и norm_topk_prob у greedy ничего не значат: код V2
-    // их при greedy не читает (modeling_deepseek_v2.py:98-103, 116).
+    if (limited) {
+      // У класса V2 n_group и topk_group по умолчанию None, и для группового
+      // способа они обязательны.
+      LLM_CHECK_MSG(given(n_group) && given(top_group),
+                    origin << ": group_limited_greedy без n_group и "
+                              "topk_group");
+      const int64_t groups = n_group.integer();
+      const int64_t kept = top_group.integer();
+      LLM_CHECK_MSG(
+          groups >= 1 && kept >= 1 && kept <= groups,
+          origin << ": n_group=" << groups << ", topk_group=" << kept);
+      if (groups > 1) {
+        model.moe_groups = groups;
+        model.moe_top_groups = kept;
+        model.moe_group_score_max = true;
+      } else {
+        LLM_CHECK_MSG(kept == 1,
+                      origin << ": topk_group=" << kept << " при одной группе");
+      }
+    }
+    // При greedy n_group и topk_group ничего не значат: код V2 их там не читает
+    // (modeling_deepseek_v2.py:102-103). norm_topk_prob V2 не читает вовсе.
     take("norm_topk_prob");
     model.moe_normalize_weights = false;
   }

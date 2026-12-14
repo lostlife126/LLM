@@ -507,7 +507,7 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   // плотные первые слои, роутер на сигмоидах, две размерности групп,
   // множитель весов, скорость сдвига и байт вентиля общего эксперта, версия
   // 21 — пять размерностей MLA и множитель масштаба, версия 22 — глубина MTP
-  // и вес его потери.
+  // и вес его потери, версия 23 — байт оценки группы по максимуму.
   const std::size_t v2_fields = 4;
   const std::size_t v3_fields = 1 + 4;
   const std::size_t v4_fields = 4;
@@ -529,11 +529,13 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   const std::size_t v20_fields = 8 + 1 + 8 + 8 + 4 + 4 + 1;
   const std::size_t v21_fields = 5 * 8 + 4;
   const std::size_t v22_fields = 8 + 4;
-  const std::size_t added =
-      v2_fields + v3_fields + v4_fields + v5_fields + v6_fields + v7_fields +
-      v8_fields + v9_fields + v10_fields + v11_fields + v12_fields +
-      v13_fields + v14_fields + v15_fields + v16_fields + v17_fields +
-      v18_fields + v19_fields + v20_fields + v21_fields + v22_fields;
+  const std::size_t v23_fields = 1;
+  const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
+                            v6_fields + v7_fields + v8_fields + v9_fields +
+                            v10_fields + v11_fields + v12_fields + v13_fields +
+                            v14_fields + v15_fields + v16_fields + v17_fields +
+                            v18_fields + v19_fields + v20_fields + v21_fields +
+                            v22_fields + v23_fields;
   LLM_CHECK_GT(bytes.size(), after_v1 + added);
   bytes[4] = 1;  // версия 1
   bytes[5] = 0;

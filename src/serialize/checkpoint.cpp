@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 22;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 23;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -37,7 +37,8 @@ const uint32_t kVersion = 22;  // 2 — развилки, 3 — QK-норма и
                                // масштаб внимания, локальное основание RoPE,
                                // 20 — роутер на сигмоидах, плотные первые слои,
                                // 21 — внимание со скрытым представлением,
-                               // 22 — предсказание нескольких токенов
+                               // 22 — предсказание нескольких токенов,
+                               // 23 — оценка группы экспертов по максимуму
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -159,6 +160,7 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<float>(file, config.mla_score_multiplier);
   write_pod<int64_t>(file, config.mtp_depth);
   write_pod<float>(file, config.mtp_loss_coef);
+  write_pod<uint8_t>(file, config.moe_group_score_max ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -333,6 +335,12 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // поймает это сравнение конфигураций.
     config.mtp_depth = read_pod<int64_t>(file, path);
     config.mtp_loss_coef = read_pod<float>(file, path);
+  }
+  if (version >= 23) {
+    // Ложь — сумма двух лучших, как было всегда; максимум меняет только
+    // выбор экспертов, а не набор весов, поэтому чекпоинт без поля читается
+    // как с ложью.
+    config.moe_group_score_max = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;

@@ -1742,10 +1742,32 @@ LLM_TEST(Moe, RouterFieldsAreValidatedAndPartOfConfigIdentity) {
   }
 
   // Отказы. Группы и скорость сдвига без сигмоидного роутера ничего не значат.
+  // Группы с softmax-роутером законны (V2); а скорость сдвига — нет.
   llm::nn::ModelConfig groups_alone = base;
   groups_alone.moe_groups = 4;
   groups_alone.moe_top_groups = 2;
-  LLM_EXPECT_THROWS(groups_alone.validate());
+  groups_alone.validate();
+  // Оценка группы по максимуму без групп ничего не значит и при экспертах, и
+  // без них.
+  llm::nn::ModelConfig max_alone = base;
+  max_alone.moe_group_score_max = true;
+  LLM_EXPECT_THROWS(max_alone.validate());
+  llm::nn::ModelConfig max_without_experts;
+  max_without_experts.moe_group_score_max = true;
+  LLM_EXPECT_THROWS(max_without_experts.validate());
+  // По максимуму группа из одного эксперта законна, по сумме двух лучших — нет.
+  llm::nn::ModelConfig singles_max = groups_alone;
+  singles_max.moe_groups = 16;
+  singles_max.moe_top_groups = 4;
+  singles_max.moe_group_score_max = true;
+  singles_max.validate();
+  llm::nn::ModelConfig singles_sum = singles_max;
+  singles_sum.moe_group_score_max = false;
+  LLM_EXPECT_THROWS(singles_sum.validate());
+  // Признак входит в тождество конфигурации и в строку описания.
+  LLM_CHECK(singles_max != singles_sum);
+  LLM_CHECK(singles_max.to_string().find("group_max") != std::string::npos);
+  LLM_CHECK(singles_sum.to_string().find("group_max") == std::string::npos);
   llm::nn::ModelConfig rate_alone = base;
   rate_alone.moe_bias_rate = 0.1f;
   LLM_EXPECT_THROWS(rate_alone.validate());

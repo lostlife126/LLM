@@ -225,8 +225,9 @@ void ModelConfig::validate() const {
                       moe_shared_hidden == 0 && !moe_normalize_weights &&
                       moe_balance_coef == 0.0f && moe_first_dense == 0 &&
                       !moe_sigmoid_router && moe_groups == 0 &&
-                      moe_top_groups == 0 && moe_routed_scale == 1.0f &&
-                      moe_bias_rate == 0.0f && moe_shared_gate,
+                      moe_top_groups == 0 && !moe_group_score_max &&
+                      moe_routed_scale == 1.0f && moe_bias_rate == 0.0f &&
+                      moe_shared_gate,
                   "заданы размеры или развилки разреженного FFN, но экспертов "
                   "нет — они ни на что не влияют");
   } else {
@@ -278,11 +279,12 @@ void ModelConfig::validate() const {
     LLM_CHECK_MSG(
         moe_groups >= 0 && moe_top_groups >= 0,
         "числа групп отрицательны: " << moe_groups << ", " << moe_top_groups);
-    LLM_CHECK_MSG(
-        moe_sigmoid_router ||
-            (moe_groups == 0 && moe_top_groups == 0 && moe_bias_rate == 0.0f),
-        "групповой выбор и скорость сдвига заданы, а роутера на "
-        "сигмоидах нет — они ни на что не влияют");
+    LLM_CHECK_MSG(moe_sigmoid_router || moe_bias_rate == 0.0f,
+                  "скорость сдвига задана, а роутера на сигмоидах нет — сдвиг "
+                  "есть только у него");
+    LLM_CHECK_MSG(moe_groups > 0 || !moe_group_score_max,
+                  "оценка группы по максимуму задана, а групп нет — она ни на "
+                  "что не влияет");
     if (moe_groups == 0) {
       LLM_CHECK_MSG(moe_top_groups == 0, "задано число выбираемых групп "
                                              << moe_top_groups
@@ -293,11 +295,11 @@ void ModelConfig::validate() const {
                                  << moe_groups);
       const int64_t group_size = moe_experts / moe_groups;
       // Оценка группы — сумма двух лучших оценок в ней: в группе из одного
-      // эксперта второй взять неоткуда.
-      LLM_CHECK_MSG(group_size >= 2, "в группе "
-                                         << group_size
-                                         << " эксперт: оценка группы — сумма "
-                                            "двух лучших, и второго нет");
+      // эксперта второй взять неоткуда. По максимуму второй не нужен.
+      LLM_CHECK_MSG(moe_group_score_max || group_size >= 2,
+                    "в группе " << group_size
+                                << " эксперт: оценка группы — сумма "
+                                   "двух лучших, и второго нет");
       LLM_CHECK_MSG(moe_top_groups >= 1 && moe_top_groups <= moe_groups,
                     "выбираемых групп " << moe_top_groups << " при "
                                         << moe_groups << " группах");
@@ -664,11 +666,14 @@ std::string ModelConfig::to_string() const {
     }
     if (moe_sigmoid_router) {
       oss << " sigmoid";
-      if (moe_groups != 0) {
-        oss << " groups=" << moe_top_groups << "/" << moe_groups;
-      }
       if (moe_bias_rate > 0.0f) {
         oss << " bias_rate=" << moe_bias_rate;
+      }
+    }
+    if (moe_groups != 0) {
+      oss << " groups=" << moe_top_groups << "/" << moe_groups;
+      if (moe_group_score_max) {
+        oss << " group_max";
       }
     }
     if (moe_routed_scale != 1.0f) {
@@ -851,6 +856,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.moe_sigmoid_router == rhs.moe_sigmoid_router &&
          lhs.moe_groups == rhs.moe_groups &&
          lhs.moe_top_groups == rhs.moe_top_groups &&
+         lhs.moe_group_score_max == rhs.moe_group_score_max &&
          lhs.moe_routed_scale == rhs.moe_routed_scale &&
          lhs.moe_bias_rate == rhs.moe_bias_rate &&
          lhs.moe_shared_gate == rhs.moe_shared_gate &&

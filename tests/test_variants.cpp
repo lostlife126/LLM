@@ -161,6 +161,16 @@ std::vector<ModelConfig> all_variants() {
   moe_sigmoid.moe_bias_rate = 0.01f;
   variants.push_back(moe_sigmoid);
 
+  // Групповой выбор V2: softmax-роутер, оценка группы — максимум. Группа из
+  // одного эксперта здесь законна, и берётся именно она (четыре группы по
+  // одному эксперту): сумму двух лучших такая конфигурация не пропустила бы.
+  ModelConfig moe_group_max = moe;
+  moe_group_max.moe_groups = 4;
+  moe_group_max.moe_top_groups = 3;
+  moe_group_max.moe_group_score_max = true;
+  moe_group_max.moe_routed_scale = 2.0f;
+  variants.push_back(moe_group_max);
+
   // Плотный первый слой при периоде один: в стеке оба вида FFN, но по другой
   // причине, чем у периода два.
   ModelConfig moe_first_dense = moe;
