@@ -25,6 +25,7 @@
 #include "serialize/hf_import.h"
 #include "serialize/safetensors.h"
 #include "testing.h"
+#include "tokenizer/hf_tokenizer.h"
 
 namespace {
 
@@ -109,6 +110,24 @@ Meta meta_str_array(const std::string& key, const std::vector<std::string>& v) {
   put32(&m.encoded, 8);
   put64(&m.encoded, v.size());
   for (std::size_t i = 0; i < v.size(); ++i) put_string(&m.encoded, v[i]);
+  return m;
+}
+
+Meta meta_bool(const std::string& key, bool v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 7);
+  m.encoded.push_back(v ? 1 : 0);
+  return m;
+}
+Meta meta_i32_array(const std::string& key, const std::vector<int32_t>& v) {
+  Meta m;
+  m.key = key;
+  put32(&m.encoded, 9);
+  put32(&m.encoded, 5);
+  put64(&m.encoded, v.size());
+  for (std::size_t i = 0; i < v.size(); ++i)
+    put32(&m.encoded, static_cast<uint32_t>(v[i]));
   return m;
 }
 
@@ -1331,4 +1350,312 @@ LLM_TEST(Gguf, RopeDivisorsAreValidatedSerializedAndNotWrittenToHfConfig) {
   stretch.divisors = {1.0, 2.0, 3.0, 4.0};
   LLM_CHECK_EQ(llm::ops::rope_frequencies(10000.0f, 8, stretch).size(),
                static_cast<std::size_t>(4));
+}
+
+// ---------------------------------------------------------------------------
+// Токенизатор из метаданных.
+//
+// Эталон — tokenizer.json, записанный в тесте руками в том виде, в каком его
+// пишет HuggingFace (пары слияний массивами, предтокенизатор Sequence из Split
+// и ByteLevel, шаблон TemplateProcessing), и разобранный штатным
+// HfTokenizer::parse. Выражения предтокенизаторов выписаны здесь же дословно,
+// а не берутся из pretokenizer_pattern.
+
+std::string utf8_of(uint32_t code) {
+  std::string out;
+  if (code < 0x80) {
+    out.push_back(static_cast<char>(code));
+  } else {
+    out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+    out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+  }
+  return out;
+}
+
+// Байтовый алфавит GPT-2: печатные байты — сами себя, остальные — подряд с
+// U+0100.
+std::string byte_char(int byte) {
+  const bool printable = (byte >= 33 && byte <= 126) ||
+                         (byte >= 161 && byte <= 172) || (byte >= 174);
+  if (printable) return utf8_of(static_cast<uint32_t>(byte));
+  int shifted = 0;
+  for (int b = 0; b < byte; ++b) {
+    const bool p = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+    if (!p) ++shifted;
+  }
+  return utf8_of(static_cast<uint32_t>(256 + shifted));
+}
+
+std::string json_quote(const std::string& text) {
+  std::string out = "\"";
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '"' || text[i] == '\\') out.push_back('\\');
+    if (static_cast<unsigned char>(text[i]) < 0x20) {
+      // Управляющий символ — \u00XX (в тесте их только два: табуляция и
+      // перевод строки).
+      out += text[i] == '\t' ? "\\u0009" : "\\u000a";
+      continue;
+    }
+    out.push_back(text[i]);
+  }
+  return out + "\"";
+}
+
+struct TinyVocab {
+  std::vector<std::string> tokens;
+  std::vector<std::pair<std::string, std::string>> merges;
+  std::vector<int32_t> types;
+  int32_t id(const std::string& token) const {
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+      if (tokens[i] == token) return static_cast<int32_t>(i);
+    return -1;
+  }
+  void add(const std::string& token, int32_t type) {
+    tokens.push_back(token);
+    types.push_back(type);
+  }
+  void merge(const std::string& left, const std::string& right) {
+    merges.push_back(std::make_pair(left, right));
+    add(left + right, 1);
+  }
+};
+
+TinyVocab tiny_vocab() {
+  TinyVocab v;
+  for (int b = 0; b < 256; ++b) v.add(byte_char(b), 1);
+  v.merge("1", "2");
+  v.merge("12", "3");
+  v.merge("t", "h");
+  v.merge("th", "e");
+  v.add("ab", 1);  // слова нет в слияниях: его берёт только ignore_merges
+  v.add("<|endoftext|>", 3);
+  v.add("<|bos|>", 3);
+  v.add("<unk>", 2);  // неизвестный: тоже вырезается из текста
+  v.add("<|user|>", 4);
+  v.add("<|tab\t|>", 4);  // управляющий символ внутри добавленного токена
+  return v;
+}
+
+const char kLlama3Regex[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| "
+    "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const char kQwen2Regex[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| "
+    "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const char kGpt2Regex[] =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!"
+    "\\S)|\\s+";
+
+std::string reference_json(const TinyVocab& v, const std::string& regex,
+                           bool ignore_merges, bool bos) {
+  std::string out = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":";
+  out += ignore_merges ? "true" : "false";
+  out += ",\"vocab\":{";
+  for (std::size_t i = 0; i < v.tokens.size(); ++i) {
+    out += (i ? "," : "") + json_quote(v.tokens[i]) + ":" + std::to_string(i);
+  }
+  out += "},\"merges\":[";
+  for (std::size_t i = 0; i < v.merges.size(); ++i) {
+    out += (i ? "," : "") + std::string("[") + json_quote(v.merges[i].first) +
+           "," + json_quote(v.merges[i].second) + "]";
+  }
+  out += "]},\"added_tokens\":[";
+  bool first = true;
+  for (std::size_t i = 0; i < v.tokens.size(); ++i) {
+    if (v.types[i] == 1) continue;
+    out += (first ? "" : ",") + std::string("{\"id\":") + std::to_string(i) +
+           ",\"content\":" + json_quote(v.tokens[i]) +
+           ",\"special\":" + (v.types[i] == 3 ? "true" : "false") + "}";
+    first = false;
+  }
+  out +=
+      "],\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+      "{\"type\":\"Split\",\"pattern\":{\"Regex\":" +
+      json_quote(regex) +
+      "},\"behavior\":\"Isolated\",\"invert\":false},"
+      "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":"
+      "false}]},\"decoder\":{\"type\":\"ByteLevel\"}";
+  if (bos) {
+    out +=
+        ",\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":["
+        "{\"SpecialToken\":{\"id\":\"<|bos|>\",\"type_id\":0}},"
+        "{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}]}";
+  }
+  return out + "}";
+}
+
+std::vector<Meta> tokenizer_meta(const TinyVocab& v, const std::string& model,
+                                 const std::string& pre) {
+  std::vector<std::string> merge_lines;
+  for (std::size_t i = 0; i < v.merges.size(); ++i) {
+    merge_lines.push_back(v.merges[i].first + " " + v.merges[i].second);
+  }
+  std::vector<Meta> meta;
+  meta.push_back(meta_str("general.architecture", "llama"));
+  meta.push_back(meta_str("tokenizer.ggml.model", model));
+  if (!pre.empty()) meta.push_back(meta_str("tokenizer.ggml.pre", pre));
+  meta.push_back(meta_str_array("tokenizer.ggml.tokens", v.tokens));
+  meta.push_back(meta_i32_array("tokenizer.ggml.token_type", v.types));
+  meta.push_back(meta_str_array("tokenizer.ggml.merges", merge_lines));
+  meta.push_back(meta_u32("tokenizer.ggml.bos_token_id",
+                          static_cast<uint32_t>(v.id("<|bos|>"))));
+  return meta;
+}
+
+llm::HfTokenizer tokenizer_from(const std::vector<Meta>& meta) {
+  const std::string path = "/tmp/llm_gguf_tokenizer.gguf";
+  write_gguf(path, meta, {}, 32);
+  const GgufFile file = GgufFile::load(path);
+  std::remove(path.c_str());
+  return llm::HfTokenizer::parse(llm::serialize::gguf_tokenizer_json(file),
+                                 "gguf");
+}
+
+LLM_TEST(Gguf, TokenizerMatchesTheHandWrittenTokenizerJson) {
+  struct Case {
+    const char* pre;
+    const char* regex;
+    bool ignore_merges;
+    bool bos;  // умолчание add_bos у этого pre
+  };
+  const Case cases[] = {{"llama-bpe", kLlama3Regex, true, true},
+                        {"llama3", kLlama3Regex, true, true},
+                        {"qwen2", kQwen2Regex, false, false},
+                        {"gpt-2", kGpt2Regex, false, false}};
+  const TinyVocab v = tiny_vocab();
+  const std::string texts[] = {"the 12345 ab abc",
+                               "The  12 ab\n\n 3",
+                               "<|user|>the<|endoftext|>12",
+                               "ab<|tab\t|>ab",
+                               "a<unk>b",
+                               "",
+                               "x1234y",
+                               "ab",
+                               "it's 99 THE",
+                               "é 𝒳 … 0123456789",
+                               "  \n  th"};
+
+  for (std::size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+    const llm::HfTokenizer reference = llm::HfTokenizer::parse(
+        reference_json(v, cases[c].regex, cases[c].ignore_merges, cases[c].bos),
+        "эталон");
+    const llm::HfTokenizer read =
+        tokenizer_from(tokenizer_meta(v, "gpt2", cases[c].pre));
+    LLM_CHECK_EQ(read.vocab_size(), reference.vocab_size());
+    LLM_CHECK(read.template_prefix() == reference.template_prefix());
+    for (std::size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); ++i) {
+      const std::vector<int32_t> expected = reference.encode(texts[i]);
+      LLM_CHECK_MSG(read.encode(texts[i]) == expected,
+                    cases[c].pre << ": текст " << i << " разбит иначе");
+      LLM_CHECK_EQ(read.decode(expected), texts[i]);
+    }
+  }
+}
+
+LLM_TEST(Gguf, TokenizerPreSelectsDigitsMergesAndStartToken) {
+  // Эталонные номера выбраны по таблице в самом тесте, а не получены
+  // разбором: если бы pre выбирал не то правило, они бы разошлись.
+  const TinyVocab v = tiny_vocab();
+  const int32_t d123 = v.id("123");
+  const int32_t d4 = v.id("4");
+  const int32_t d5 = v.id("5");
+  const int32_t ab = v.id("ab");
+  const int32_t a = v.id("a");
+  const int32_t b = v.id("b");
+  const int32_t d1 = v.id("1");
+  const int32_t d2 = v.id("2");
+  const int32_t d3 = v.id("3");
+  const int32_t bos = v.id("<|bos|>");
+  LLM_CHECK(d123 > 255 && ab > 255 && bos > 255);
+
+  // llama3: три цифры в куске, ignore_merges берёт «ab» целиком, начало по
+  // умолчанию ставится.
+  const llm::HfTokenizer llama3 =
+      tokenizer_from(tokenizer_meta(v, "gpt2", "llama-bpe"));
+  LLM_CHECK((llama3.encode("12345") == std::vector<int32_t>{d123, d4, d5}));
+  LLM_CHECK((llama3.encode("ab") == std::vector<int32_t>{ab}));
+  LLM_CHECK((llama3.template_prefix() == std::vector<int32_t>{bos}));
+  LLM_CHECK(llama3.ignore_merges());
+
+  // qwen2: каждая цифра отдельно, слияние «12» по этой причине недостижимо,
+  // «ab» собирается из букв, начала нет.
+  const llm::HfTokenizer qwen2 =
+      tokenizer_from(tokenizer_meta(v, "gpt2", "qwen2"));
+  LLM_CHECK(
+      (qwen2.encode("12345") == std::vector<int32_t>{d1, d2, d3, d4, d5}));
+  LLM_CHECK((qwen2.encode("ab") == std::vector<int32_t>{a, b}));
+  LLM_CHECK(qwen2.template_prefix().empty());
+  LLM_CHECK(!qwen2.ignore_merges());
+
+  // add_bos_token в файле побеждает умолчание в обе стороны.
+  {
+    std::vector<Meta> meta = tokenizer_meta(v, "gpt2", "llama-bpe");
+    meta.push_back(meta_bool("tokenizer.ggml.add_bos_token", false));
+    LLM_CHECK(tokenizer_from(meta).template_prefix().empty());
+    meta = tokenizer_meta(v, "gpt2", "qwen2");
+    meta.push_back(meta_bool("tokenizer.ggml.add_bos_token", true));
+    LLM_CHECK(
+        (tokenizer_from(meta).template_prefix() == std::vector<int32_t>{bos}));
+  }
+
+  // Управляющие и пользовательские токены вырезаются из текста.
+  LLM_CHECK((qwen2.encode("<|user|><|endoftext|>") ==
+             std::vector<int32_t>{v.id("<|user|>"), v.id("<|endoftext|>")}));
+}
+
+LLM_TEST(Gguf, TokenizerRefusesWhatItCannotReproduce) {
+  const TinyVocab v = tiny_vocab();
+  // Сторож: исходный набор читается.
+  tokenizer_from(tokenizer_meta(v, "gpt2", "qwen2"));
+
+  // SentencePiece-модель, незнакомый pre и отсутствие pre.
+  LLM_EXPECT_THROWS(tokenizer_from(tokenizer_meta(v, "llama", "qwen2")));
+  LLM_EXPECT_THROWS(tokenizer_from(tokenizer_meta(v, "gpt2", "tekken")));
+  LLM_EXPECT_THROWS(tokenizer_from(tokenizer_meta(v, "gpt2", "")));
+
+  // Повтор токена: в словаре JSON ключ один.
+  {
+    TinyVocab twice = v;
+    twice.tokens[257] = twice.tokens[256];
+    LLM_EXPECT_THROWS(tokenizer_from(tokenizer_meta(twice, "gpt2", "qwen2")));
+  }
+  // Слияние без пробела.
+  {
+    TinyVocab broken = v;
+    broken.merges[0] = std::make_pair(std::string("1"), std::string(""));
+    std::vector<Meta> meta = tokenizer_meta(broken, "gpt2", "qwen2");
+    for (std::size_t i = 0; i < meta.size(); ++i) {
+      if (meta[i].key == "tokenizer.ggml.merges") {
+        meta[i] = meta_str_array("tokenizer.ggml.merges", {"nospace"});
+      }
+    }
+    LLM_EXPECT_THROWS(tokenizer_from(meta));
+  }
+  // Типы токенов не той длины.
+  {
+    std::vector<Meta> meta = tokenizer_meta(v, "gpt2", "qwen2");
+    for (std::size_t i = 0; i < meta.size(); ++i) {
+      if (meta[i].key == "tokenizer.ggml.token_type") {
+        meta[i] = meta_i32_array("tokenizer.ggml.token_type", {1, 1});
+      }
+    }
+    LLM_EXPECT_THROWS(tokenizer_from(meta));
+  }
+  // Начало последовательности вне словаря.
+  {
+    std::vector<Meta> meta = tokenizer_meta(v, "gpt2", "qwen2");
+    meta.push_back(meta_bool("tokenizer.ggml.add_bos_token", true));
+    for (std::size_t i = 0; i < meta.size(); ++i) {
+      if (meta[i].key == "tokenizer.ggml.bos_token_id") {
+        meta[i] = meta_u32("tokenizer.ggml.bos_token_id", 100000);
+      }
+    }
+    LLM_EXPECT_THROWS(tokenizer_from(meta));
+  }
+  // Файла без токенизатора.
+  {
+    std::vector<Meta> meta;
+    meta.push_back(meta_str("general.architecture", "llama"));
+    LLM_EXPECT_THROWS(tokenizer_from(meta));
+  }
 }

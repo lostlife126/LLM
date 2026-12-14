@@ -10,6 +10,7 @@
 #include "core/check.h"
 #include "serialize/ggml_quants.h"
 #include "serialize/hf_import.h"
+#include "tokenizer/pretokenize.h"
 
 namespace llm {
 namespace serialize {
@@ -565,6 +566,174 @@ SafeTensors gguf_tensors(const GgufFile& file, const HfConfig& config) {
     added.push_back(made);
   }
   return SafeTensors::from_synthetic(file.path(), added);
+}
+
+namespace {
+
+// Строка в виде литерала JSON. Токены байтового BPE — печатные символы, но
+// добавленные («особые») бывают любыми, поэтому экранируется всё, что JSON
+// не допускает в строке как есть.
+void json_string(const std::string& text, std::ostringstream* out) {
+  *out << '"';
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c == '"' || c == '\\') {
+      *out << '\\' << static_cast<char>(c);
+    } else if (c < 0x20) {
+      static const char* const kHex = "0123456789abcdef";
+      *out << "\\u00" << kHex[c >> 4] << kHex[c & 15];
+    } else {
+      *out << static_cast<char>(c);
+    }
+  }
+  *out << '"';
+}
+
+}  // namespace
+
+std::string gguf_tokenizer_json(const GgufFile& file) {
+  const std::string origin = file.path();
+  LLM_CHECK_MSG(file.has("tokenizer.ggml.model"),
+                origin << ": в файле нет токенизатора (tokenizer.ggml.model)");
+  // llama.cpp называет байтовый BPE «gpt2». Модель «llama» — SentencePiece по
+  // оценкам токенов, без списка слияний: это другой алгоритм (слияние по
+  // наибольшей оценке), и подменять его слияниями по рангу значило бы
+  // разбивать текст иначе.
+  const std::string model = file.text("tokenizer.ggml.model");
+  LLM_CHECK_MSG(model == "gpt2",
+                origin << ": tokenizer.ggml.model=\"" << model
+                       << "\"; читается только gpt2 (байтовый BPE)");
+
+  // Предтокенизатор. Соответствие имён правилам взято из llama-vocab.cpp
+  // (ветка по tokenizer_pre и regex_exprs для каждого типа); перечислены те
+  // имена, чьё выражение у нас есть. Остальное — отказ: неверное разбиение
+  // ничем себя не выдаёт.
+  LLM_CHECK_MSG(file.has("tokenizer.ggml.pre"),
+                origin << ": нет tokenizer.ggml.pre; llama.cpp в этом случае "
+                          "берёт «default» и сам предупреждает о ухудшении "
+                          "качества — угадывать разбиение мы не будем");
+  const std::string pre = file.text("tokenizer.ggml.pre");
+  PretokenizeRule rule = PretokenizeRule::kGpt2;
+  bool ignore_merges = false;
+  bool add_bos_default = false;
+  if (pre == "llama3" || pre == "llama-v3" || pre == "llama-bpe" ||
+      pre == "falcon3" || pre == "falcon-h1" || pre == "midm-2.0" ||
+      pre == "jina-v5-nano") {
+    rule = PretokenizeRule::kGpt4;
+    ignore_merges = true;
+    add_bos_default = true;
+  } else if (pre == "qwen2" || pre == "deepseek-r1-qwen" || pre == "kormo" ||
+             pre == "f2llmv2" || pre == "domyn-edge") {
+    rule = PretokenizeRule::kQwen2;
+  } else if (pre == "qwen35") {
+    rule = PretokenizeRule::kQwen3;
+  } else if (pre == "qwen4") {
+    rule = PretokenizeRule::kQwen3;
+    ignore_merges = true;
+  } else if (pre == "gpt-2" || pre == "phi-2" || pre == "jina-es" ||
+             pre == "jina-de" || pre == "gigachat" || pre == "jina-v2-es" ||
+             pre == "jina-v2-de" || pre == "a.x-4.0" || pre == "mellum" ||
+             pre == "modern-bert" || pre == "jina-v1-en" ||
+             pre == "jina-v2-code" || pre == "roberta-bpe") {
+    rule = PretokenizeRule::kGpt2;
+  } else {
+    LLM_CHECK_MSG(false, origin << ": tokenizer.ggml.pre=\"" << pre
+                                << "\"; разбиение для него у нас не "
+                                   "реализовано");
+  }
+
+  LLM_CHECK_MSG(
+      file.has("tokenizer.ggml.tokens") && file.has("tokenizer.ggml.merges"),
+      origin << ": нет tokenizer.ggml.tokens или .merges");
+  const GgufValue& tokens = file.value("tokenizer.ggml.tokens");
+  const GgufValue& merges = file.value("tokenizer.ggml.merges");
+  LLM_CHECK_MSG(tokens.kind == GgufValue::kArray && !tokens.items.empty() &&
+                    merges.kind == GgufValue::kArray,
+                origin << ": tokens и merges должны быть массивами строк");
+  const std::size_t count = tokens.items.size();
+  std::vector<int64_t> types(count, 1);  // 1 — обычный токен
+  if (file.has("tokenizer.ggml.token_type")) {
+    const GgufValue& listed = file.value("tokenizer.ggml.token_type");
+    LLM_CHECK_MSG(
+        listed.kind == GgufValue::kArray && listed.items.size() == count,
+        origin << ": token_type не массив длины словаря");
+    for (std::size_t i = 0; i < count; ++i) {
+      types[i] = listed.items[i].integer;
+    }
+  }
+
+  std::ostringstream json;
+  json << "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":"
+       << (ignore_merges ? "true" : "false") << ",\"vocab\":{";
+  std::map<std::string, std::size_t> seen;
+  for (std::size_t i = 0; i < count; ++i) {
+    LLM_CHECK_MSG(tokens.items[i].kind == GgufValue::kString,
+                  origin << ": токен " << i << " не строка");
+    const std::string& content = tokens.items[i].text;
+    LLM_CHECK_MSG(seen.insert(std::make_pair(content, i)).second,
+                  origin << ": токен " << i << " повторяет токен "
+                         << seen[content]
+                         << ": в словаре JSON ключ единственный");
+    json << (i == 0 ? "" : ",");
+    json_string(content, &json);
+    json << ':' << i;
+  }
+  json << "},\"merges\":[";
+  for (std::size_t i = 0; i < merges.items.size(); ++i) {
+    LLM_CHECK_MSG(merges.items[i].kind == GgufValue::kString &&
+                      merges.items[i].text.find(' ') != std::string::npos,
+                  origin << ": слияние " << i << " не вида «левое правое»");
+    json << (i == 0 ? "" : ",");
+    json_string(merges.items[i].text, &json);
+  }
+  json << "]}";
+
+  // Токены, которые llama.cpp вырезает из текста до разбиения: неизвестный,
+  // управляющие и пользовательские (cache_special_tokens в llama-vocab.cpp:
+  // LLAMA_TOKEN_ATTR_CONTROL | USER_DEFINED | UNKNOWN; номера типов — из
+  // llama.h: 2 неизвестный, 3 управляющий, 4 пользовательский). Вырезаются
+  // они при parse_special, а у llama-cli это включено для запроса.
+  json << ",\"added_tokens\":[";
+  bool first = true;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (types[i] < 2 || types[i] > 4) {
+      continue;
+    }
+    json << (first ? "" : ",") << "{\"id\":" << i << ",\"content\":";
+    json_string(tokens.items[i].text, &json);
+    json << ",\"special\":" << (types[i] == 4 ? "false" : "true") << "}";
+    first = false;
+  }
+  json << "],\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+          "{\"type\":\"Split\",\"pattern\":{\"Regex\":";
+  json_string(pretokenizer_pattern(rule), &json);
+  json << "},\"behavior\":\"Isolated\",\"invert\":false},"
+          "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+          "\"use_regex\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}";
+
+  // Начало последовательности. add_bos_token в файле побеждает умолчание
+  // (llama-vocab.cpp: ml.get_key(LLM_KV_TOKENIZER_ADD_BOS, ...)); у семейства
+  // llama3 умолчание «да».
+  bool add_bos = add_bos_default;
+  if (file.has("tokenizer.ggml.add_bos_token")) {
+    const GgufValue& flag = file.value("tokenizer.ggml.add_bos_token");
+    LLM_CHECK_MSG(flag.kind == GgufValue::kBool,
+                  origin << ": add_bos_token не логическое значение");
+    add_bos = flag.flag;
+  }
+  if (add_bos) {
+    LLM_CHECK_MSG(file.has("tokenizer.ggml.bos_token_id"),
+                  origin << ": add_bos_token без bos_token_id");
+    const int64_t bos = file.integer("tokenizer.ggml.bos_token_id");
+    LLM_CHECK_MSG(bos >= 0 && static_cast<std::size_t>(bos) < count,
+                  origin << ": bos_token_id " << bos << " вне словаря");
+    json << ",\"post_processor\":{\"type\":\"TemplateProcessing\","
+            "\"single\":[{\"SpecialToken\":{\"id\":";
+    json_string(tokens.items[static_cast<std::size_t>(bos)].text, &json);
+    json << ",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}]}";
+  }
+  json << "}";
+  return json.str();
 }
 
 }  // namespace serialize

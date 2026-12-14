@@ -14,8 +14,10 @@
 // нужен. В таком режиме сравнения скоростей (без кэша, половинная
 // разрядность) не делаются: float-весов, с которыми сравнивать, нет.
 //
-// Словарь бывает двух видов: наш .bpe и чужой tokenizer.json от модели
-// HuggingFace, перенесённой через import_hf. Вид определяется по имени файла.
+// Словарь бывает трёх видов: наш .bpe, чужой tokenizer.json от модели
+// HuggingFace, перенесённой через import_hf, и файл .gguf, из метаданных
+// которого токенизатор собирается заново (gguf_tokenizer_json). Вид
+// определяется по имени файла.
 // Различаются они ровно двумя действиями — превратить текст в номера и номер
 // обратно в байты, — поэтому вместо иерархии классов здесь две функции.
 //
@@ -34,6 +36,7 @@
 #include "core/check.h"
 #include "nn/model.h"
 #include "serialize/checkpoint.h"
+#include "serialize/gguf.h"
 #include "tokenizer/bpe.h"
 #include "tokenizer/hf_tokenizer.h"
 
@@ -77,7 +80,8 @@ int main(int argc, char** argv) {
     force_table = mode == "int8-table";
   }
 
-  const bool foreign = ends_with(vocab_path, ".json");
+  const bool from_gguf = ends_with(vocab_path, ".gguf");
+  const bool foreign = from_gguf || ends_with(vocab_path, ".json");
 
   // Оба словаря живут до конца работы: функции ниже держат на них ссылки.
   llm::Bpe own;
@@ -88,7 +92,11 @@ int main(int argc, char** argv) {
   int32_t stop_token = -1;
 
   if (foreign) {
-    other = llm::HfTokenizer::load(vocab_path);
+    other = from_gguf ? llm::HfTokenizer::parse(
+                            llm::serialize::gguf_tokenizer_json(
+                                llm::serialize::GgufFile::load(vocab_path)),
+                            vocab_path)
+                      : llm::HfTokenizer::load(vocab_path);
     vocab_size = other.vocab_size();
     encode = [&other](const std::string& text) { return other.encode(text); };
     piece = [&other](int32_t token) {

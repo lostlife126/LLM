@@ -593,3 +593,24 @@ LLM_TEST(Pretokenize, QwenSplitsWhereItsPatternDiffersFromGpt4) {
   expect_split("don't  stop\n\n", kQwen3, {"don", "'t", " ", " stop", "\n\n"});
   expect_split("don't  stop\n\n", kGpt4, {"don", "'t", " ", " stop", "\n\n"});
 }
+
+LLM_TEST(Pretokenize, Qwen2PatternIsItsOwnRule) {
+  // Образец Qwen2 выписан здесь дословно (так он записан в комментарии к
+  // LLAMA_VOCAB_PRE_TYPE_QWEN2 в llama-vocab.cpp) и обязан опознаваться своим
+  // правилом, а не GPT-4 и не Qwen3.
+  const std::string qwen2 =
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| "
+      "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  llm::PretokenizeRule rule = kGpt2;
+  LLM_CHECK(llm::recognize_pretokenizer(qwen2, &rule));
+  LLM_CHECK(rule == llm::PretokenizeRule::kQwen2);
+  LLM_CHECK_EQ(std::string(llm::pretokenizer_pattern(rule)), qwen2);
+
+  // От GPT-4 — цифры по одной; больше ничем. Тексты без цифр режутся так же.
+  expect_split("1234567", llm::PretokenizeRule::kQwen2,
+               {"1", "2", "3", "4", "5", "6", "7"});
+  expect_split("x 42y", llm::PretokenizeRule::kQwen2,
+               {"x", " ", "4", "2", "y"});
+  const std::string plain = "It's  a (test)\n\n  of   things.";
+  LLM_CHECK(split(plain, llm::PretokenizeRule::kQwen2) == split(plain, kGpt4));
+}

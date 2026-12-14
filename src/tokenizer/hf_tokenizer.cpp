@@ -163,6 +163,10 @@ HfTokenizer HfTokenizer::parse(const std::string& text,
                     model.field("fuse_unk").boolean();
   }
 
+  out.ignore_merges_ = model.has("ignore_merges") &&
+                       model.field("ignore_merges").is_bool() &&
+                       model.field("ignore_merges").boolean();
+
   const JsonValue vocab = model.field("vocab");
   LLM_CHECK_MSG(vocab.is_object(), origin << ": model.vocab не объект");
 
@@ -676,6 +680,21 @@ std::vector<int32_t> HfTokenizer::encode(StrView text) const {
             std::string symbol;
             append_utf8(byte_to_code_[byte], &symbol);
             symbols.push_back(symbol);
+          }
+          // ignore_merges: кусок, целиком лежащий в словаре, — готовый токен.
+          // Без этого признака тот же кусок собирается слияниями и обычно
+          // даёт тот же номер, но не обязан: список слияний может не доводить
+          // до него (у словарей, переведённых из tiktoken, так бывает).
+          if (ignore_merges_) {
+            std::string whole;
+            for (std::size_t s = 0; s < symbols.size(); ++s) {
+              whole += symbols[s];
+            }
+            const int32_t id = token_id(whole);
+            if (id >= 0) {
+              out.push_back(id);
+              continue;
+            }
           }
           apply_merges(&symbols);
 

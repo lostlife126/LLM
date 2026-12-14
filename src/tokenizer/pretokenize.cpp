@@ -25,6 +25,10 @@ const char kQwen3Pattern[] =
     "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|"
     "\\s+";
 
+const char kQwen2Pattern[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| "
+    "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 bool is_space_code(uint32_t code) {
   // \s в этих выражениях — свойство Unicode White_Space целиком, как его
   // понимает библиотека регулярных выражений эталонного токенизатора. Список
@@ -250,7 +254,9 @@ std::size_t match_space_tail(StrView text, std::size_t at) {
   return 0;
 }
 
-std::size_t match_gpt4(StrView text, std::size_t at) {
+// Образцы GPT-4 и Qwen2 различаются только числом цифр в одном куске: три у
+// первого, одна у второго. Остальное совпадает дословно, поэтому и разбор один.
+std::size_t match_gpt4(StrView text, std::size_t at, int max_digits) {
   const std::size_t contraction = match_contraction(text, at, true);
   if (contraction != 0) {
     return contraction;
@@ -278,11 +284,11 @@ std::size_t match_gpt4(StrView text, std::size_t at) {
     }
   }
 
-  // \p{N}{1,3} — не больше трёх цифр подряд.
+  // \p{N}{1,3} (у Qwen2 — \p{N}) — не больше max_digits цифр подряд.
   {
     std::size_t position = at;
     int taken = 0;
-    while (position < text.size() && taken < 3) {
+    while (position < text.size() && taken < max_digits) {
       const Utf8Char ch =
           decode_utf8(text.data() + position, text.size() - position);
       if (!is_number(ch)) {
@@ -380,7 +386,10 @@ std::vector<StrView> pretokenize(StrView text, PretokenizeRule rule) {
         length = match_gpt2(text, at);
         break;
       case PretokenizeRule::kGpt4:
-        length = match_gpt4(text, at);
+        length = match_gpt4(text, at, 3);
+        break;
+      case PretokenizeRule::kQwen2:
+        length = match_gpt4(text, at, 1);
         break;
       case PretokenizeRule::kQwen3:
         length = match_qwen3(text, at);
@@ -415,6 +424,10 @@ bool recognize_pretokenizer(const std::string& pattern, PretokenizeRule* rule) {
     *rule = PretokenizeRule::kQwen3;
     return true;
   }
+  if (pattern == kQwen2Pattern) {
+    *rule = PretokenizeRule::kQwen2;
+    return true;
+  }
   return false;
 }
 
@@ -426,6 +439,8 @@ const char* pretokenizer_pattern(PretokenizeRule rule) {
       return kGpt4Pattern;
     case PretokenizeRule::kQwen3:
       return kQwen3Pattern;
+    case PretokenizeRule::kQwen2:
+      return kQwen2Pattern;
   }
   return kGpt2Pattern;
 }

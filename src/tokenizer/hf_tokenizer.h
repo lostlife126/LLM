@@ -84,6 +84,10 @@ class HfTokenizer {
   // Символьный (SentencePiece-подобный) режим, а не байтовый.
   bool sentencepiece() const { return sentencepiece_; }
 
+  // Признак ignore_merges: кусок после предтокенизации, целиком лежащий в
+  // словаре, берётся готовым токеном без слияний. У Llama 3 он включён.
+  bool ignore_merges() const { return ignore_merges_; }
+
   // Номера, которые шаблон post_processor ставит перед одной
   // последовательностью (у Gemma — <bos>). encode() их не добавляет, но
   // вызывающий должен знать, что модель ждёт их на входе.
@@ -128,6 +132,7 @@ class HfTokenizer {
   std::unordered_map<uint32_t, int> code_to_byte_;
 
   bool sentencepiece_ = false;
+  bool ignore_merges_ = false;
   bool fuse_unk_ = false;
   std::string unk_token_;
   // «<0xXX>» для каждого байта; пусто, если такого токена в словаре нет.

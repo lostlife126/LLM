@@ -91,6 +91,12 @@ HfConfig read_gguf_config(const GgufFile& file, int64_t max_seq_len);
 // тензоры остаются под своими именами и попадут в report.unused.
 SafeTensors gguf_tensors(const GgufFile& file, const HfConfig& config);
 
+// Токенизатор из метаданных: текст tokenizer.json, который читает
+// HfTokenizer::parse. Читается байтовый BPE (tokenizer.ggml.model = gpt2) с
+// предтокенизатором из tokenizer.ggml.pre — тот, чьё выражение у нас есть;
+// SentencePiece-модель («llama») и незнакомый pre — отказ.
+std::string gguf_tokenizer_json(const GgufFile& file);
+
 }  // namespace serialize
 }  // namespace llm
 
