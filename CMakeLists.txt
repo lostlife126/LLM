@@ -106,6 +106,7 @@ add_library(llm_core
   src/nn/kv_cache.cpp
   src/nn/model.cpp
   src/tokenizer/bpe.cpp
+  src/tokenizer/char_bpe.cpp
   src/data/dataset.cpp
   src/serialize/checkpoint.cpp
   src/tokenizer/hf_tokenizer.cpp
@@ -167,6 +168,9 @@ target_link_libraries(fingerprint PRIVATE llm_core)
 add_executable(bpe_train apps/bpe_train.cpp)
 target_link_libraries(bpe_train PRIVATE llm_core)
 
+add_executable(char_bpe_train apps/char_bpe_train.cpp)
+target_link_libraries(char_bpe_train PRIVATE llm_core)
+
 add_executable(bench_generate apps/bench_generate.cpp)
 target_link_libraries(bench_generate PRIVATE llm_core)
 
@@ -209,6 +213,7 @@ add_executable(llm_tests
   tests/test_grad.cpp
   tests/test_half.cpp
   tests/test_hf.cpp
+  tests/test_char_bpe.cpp
   tests/test_hf_tokenizer.cpp
   tests/test_infer.cpp
   tests/test_int8.cpp
