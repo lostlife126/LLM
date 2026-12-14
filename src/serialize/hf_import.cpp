@@ -714,6 +714,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           shape.moe_shared_hidden == config.model.moe_shared_hidden &&
           shape.moe_period == config.model.moe_period &&
           shape.moe_normalize_weights == config.model.moe_normalize_weights &&
+          shape.mtp_depth == config.model.mtp_depth &&
           shape.moe_first_dense == config.model.moe_first_dense &&
           shape.moe_sigmoid_router == config.model.moe_sigmoid_router &&
           shape.moe_groups == config.model.moe_groups &&
@@ -821,16 +822,16 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // линейный слой, а таблица строк.
   plain("model.embed_tokens.weight", "token_embedding");
 
-  for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
-    const std::string source = layer_prefix(layer);
-    std::ostringstream ours;
-    ours << "block." << layer << ".";
-    const std::string target = ours.str();
-
+  // Блок слоя: нормировки, внимание, FFN. Вынесен в функцию, потому что тот же
+  // набор тензоров лежит и у основных слоёв, и у блока модуля MTP — под другим
+  // префиксом и с другим номером слоя для выбора плотного/разреженного FFN.
+  const auto import_block = [&](const std::string& source,
+                                const std::string& target, nn::LayerKind kind,
+                                bool sparse) {
     // Нормировки подслоёв стоят у слоя любого вида и зовутся одинаково.
     plain(source + "input_layernorm.weight", target + "attention_norm.weight");
 
-    if (shape.layer_kind(layer) == nn::LayerKind::kLinearAttention) {
+    if (kind == nn::LayerKind::kLinearAttention) {
       const std::string from = source + "linear_attn.";
       const std::string to = target + "linear_attention.";
       for (std::size_t i = 0;
@@ -936,7 +937,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // и имена у них разные: плотный лежит прямо в mlp, а у разреженного под
     // mlp оказываются роутер, эксперты и общий эксперт.
     const std::string mlp_from = source + "mlp.";
-    if (shape.layer_is_sparse(layer)) {
+    if (sparse) {
       const std::string mlp_to = target + "moe.";
       // Роутер у них зовётся gate, и это ловушка: gate_proj внутри эксперта —
       // совсем другая матрица, вентиль SwiGLU. Здесь именно роутер, матрица
@@ -981,6 +982,82 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                    target + "mlp." + kFfnMatrices[i].ours);
       }
     }
+  };
+
+  for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
+    std::ostringstream ours;
+    ours << "block." << layer << ".";
+    import_block(layer_prefix(layer), ours.str(), shape.layer_kind(layer),
+                 shape.layer_is_sparse(layer));
+  }
+
+  // Модули MTP (DeepSeek-V3): слой с номером n_layers + глубина - 1, и весь он
+  // лежит в файле под этим номером. Состав — по vLLM (deepseek_mtp.py:71-139 и
+  // _rewrite_spec_layer_name): enorm, hnorm, eh_proj (d x 2d, эмбеддинг
+  // первым), блок слоя, shared_head.norm. Сам исходник DeepSeek мы не читали.
+  for (int64_t depth = 1; depth <= shape.mtp_depth; ++depth) {
+    const int64_t source_layer = shape.n_layers + depth - 1;
+    const std::string source = layer_prefix(source_layer);
+    const std::string target = "mtp" + std::to_string(depth) + ".";
+    plain(source + "enorm.weight", target + "embed_norm.weight");
+    plain(source + "hnorm.weight", target + "hidden_norm.weight");
+    plain(source + "shared_head.norm.weight", target + "out_norm.weight");
+
+    // eh_proj — одна матрица (d, 2d) на склейке [эмбеддинг, состояние]. У нас
+    // две матрицы d x d, сумма результатов которых равна ей (см. MtpModule), и
+    // хранятся они (вход, выход): каждая половина столбцов файла — это
+    // транспонированная наша.
+    const std::string joined_name = source + "eh_proj.weight";
+    const Tensor joined = read_float(joined_name).contiguous();
+    const int64_t d = shape.d_model;
+    LLM_CHECK_MSG(
+        joined.rank() == 2 && joined.dim(0) == d && joined.dim(1) == 2 * d,
+        joined_name << ": форма в файле не (" << d << ", " << 2 * d << ")");
+    const char* const halves[2] = {"from_embedding.weight",
+                                   "from_hidden.weight"};
+    for (int64_t half = 0; half < 2; ++half) {
+      Tensor ours_half = Tensor::uninitialized(Shape({d, d}));
+      for (int64_t out_channel = 0; out_channel < d; ++out_channel) {
+        for (int64_t in_channel = 0; in_channel < d; ++in_channel) {
+          ours_half.data()[in_channel * d + out_channel] =
+              joined.data()[out_channel * 2 * d + half * d + in_channel];
+        }
+      }
+      copy_into(ours_half, find_parameter(&parameters, target + halves[half]),
+                joined_name, &report.values_copied);
+    }
+    used.push_back(joined_name);
+
+    import_block(source, target + "block.", nn::LayerKind::kAttention,
+                 shape.layer_is_sparse(source_layer));
+
+    // Своя таблица эмбеддингов и своя голова у слоя в файле есть, а у нас они
+    // общие с основной моделью (так задумано и у DeepSeek, и в нашем модуле).
+    // Совпадение проверяется, а не предполагается: расходящаяся копия значила
+    // бы, что модуль обучен на другой голове, и подмена её общей — тихая
+    // потеря.
+    const auto must_equal_main = [&](const std::string& copy,
+                                     const std::string& main_name) {
+      if (!file.has(copy)) {
+        return;
+      }
+      const Tensor a = read_float(copy).contiguous();
+      const Tensor b = read_float(main_name).contiguous();
+      bool same = a.shape() == b.shape();
+      for (int64_t i = 0; same && i < a.numel(); ++i) {
+        same = a.data()[i] == b.data()[i];
+      }
+      LLM_CHECK_MSG(same, copy << " не совпадает с " << main_name
+                               << ": у нас таблица и голова общие с основной "
+                                  "моделью, и расходящуюся копию выразить "
+                                  "нечем");
+      used.push_back(copy);
+    };
+    must_equal_main(source + "embed_tokens.weight",
+                    "model.embed_tokens.weight");
+    must_equal_main(
+        source + "shared_head.head.weight",
+        config.tie_embeddings ? "model.embed_tokens.weight" : "lm_head.weight");
   }
 
   plain("model.norm.weight", "final_norm.weight");

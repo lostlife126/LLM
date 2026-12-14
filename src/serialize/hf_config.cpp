@@ -327,8 +327,20 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
   take("aux_loss_alpha");
   take("seq_aux");
   take("ep_size");
-  take("num_nextn_predict_layers");
-  take("num_mtp_layers");
+  // Число модулей MTP: поле зовётся num_nextn_predict_layers в файлах и
+  // num_mtp_layers в классе (configuration_deepseek_v3.py, attribute_map);
+  // умолчание класса V3 — один модуль.
+  const JsonValue nextn = take("num_nextn_predict_layers");
+  const JsonValue mtp_layers = take("num_mtp_layers");
+  LLM_CHECK_MSG(!given(nextn) || !given(mtp_layers) ||
+                    nextn.integer() == mtp_layers.integer(),
+                origin << ": num_nextn_predict_layers и num_mtp_layers — два "
+                          "имени одного числа, и они разошлись");
+  result.mtp_modules_in_file =
+      given(nextn) ? nextn.integer()
+                   : (given(mtp_layers) ? mtp_layers.integer() : (v3 ? 1 : 0));
+  LLM_CHECK_MSG(result.mtp_modules_in_file >= 0,
+                origin << ": число модулей MTP отрицательно");
 
   // --- поворот и растяжение (YaRN) ---
 
@@ -1591,6 +1603,18 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   return result;
+}
+
+void request_mtp(HfConfig* config, int64_t depth, float loss_coef) {
+  LLM_CHECK(config != nullptr);
+  LLM_CHECK_MSG(depth >= 1 && depth <= config->mtp_modules_in_file,
+                "запрошено модулей MTP: " << depth << ", а в файле объявлено "
+                                          << config->mtp_modules_in_file);
+  LLM_CHECK_MSG(loss_coef > 0.0f && std::isfinite(loss_coef),
+                "вес потери MTP " << loss_coef << " должен быть положительным");
+  config->model.mtp_depth = depth;
+  config->model.mtp_loss_coef = loss_coef;
+  config->model.validate();
 }
 
 HfConfig read_hf_config(const std::string& path, int64_t max_seq_len) {

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "autograd/node.h"
+#include "autograd/ops.h"
 #include "nn/model.h"
 #include "serialize/hf_config.h"
 #include "serialize/hf_import.h"
@@ -65,6 +66,12 @@ struct Spec {
   // Нули — файл не квантован.
   int64_t block_rows = 0;
   int64_t block_cols = 0;
+  // Модули MTP: сколько объявлено в config.json и сколько лежит в файле весов.
+  int64_t mtp_file = 1;
+  int64_t mtp_weights = 0;
+  bool mtp_head_differs = false;
+  // Связанные эмбеддинги: отдельной головы нет, её роль играет таблица.
+  bool tied = false;
 };
 
 std::string number(double value) {
@@ -103,7 +110,7 @@ std::string config_json(const Spec& s) {
   out << "  \"hidden_act\": \"silu\",\n";
   out << "  \"max_position_embeddings\": 32,\n";
   out << "  \"rms_norm_eps\": 1e-06,\n";
-  out << "  \"tie_word_embeddings\": false,\n";
+  out << "  \"tie_word_embeddings\": " << (s.tied ? "true" : "false") << ",\n";
   out << "  \"attention_bias\": false,\n";
   out << "  \"moe_layer_freq\": 1,\n";
   if (s.v3) {
@@ -114,7 +121,7 @@ std::string config_json(const Spec& s) {
     out << "  \"rope_interleave\": true,\n";
     out << "  \"topk_method\": \"noaux_tc\",\n";
     out << "  \"scoring_func\": \"sigmoid\",\n";
-    out << "  \"num_nextn_predict_layers\": 1,\n";
+    out << "  \"num_nextn_predict_layers\": " << s.mtp_file << ",\n";
   } else {
     out << "  \"topk_method\": \"greedy\",\n";
     out << "  \"scoring_func\": \"softmax\",\n";
@@ -191,53 +198,78 @@ bool is_moe_layer(const Spec& s, int64_t layer) {
   return layer >= s.first_dense;
 }
 
+// Веса одного слоя в раскладке transformers; номер слоя определяет, плотный он
+// или разреженный. Те же тензоры лежат у блока модуля MTP.
+void add_layer(Weights& w, const Spec& s, int64_t l) {
+  const int64_t qk = s.nope + s.rope;
+  const std::string p = "model.layers." + std::to_string(l) + ".";
+  w.vector_of(p + "input_layernorm.weight", s.d, 1.0, 0.4);
+  w.vector_of(p + "post_attention_layernorm.weight", s.d, 1.0, 0.4);
+  if (s.q_rank > 0) {
+    w.matrix(p + "self_attn.q_a_proj.weight", s.q_rank, s.d);
+    w.vector_of(p + "self_attn.q_a_layernorm.weight", s.q_rank, 1.0, 0.4);
+    w.matrix(p + "self_attn.q_b_proj.weight", s.heads * qk, s.q_rank);
+  } else {
+    w.matrix(p + "self_attn.q_proj.weight", s.heads * qk, s.d);
+  }
+  w.matrix(p + "self_attn.kv_a_proj_with_mqa.weight", s.kv_rank + s.rope, s.d);
+  w.vector_of(p + "self_attn.kv_a_layernorm.weight", s.kv_rank, 1.0, 0.4);
+  w.matrix(p + "self_attn.kv_b_proj.weight", s.heads * (s.nope + s.value),
+           s.kv_rank);
+  w.matrix(p + "self_attn.o_proj.weight", s.d, s.heads * s.value);
+  if (is_moe_layer(s, l)) {
+    w.matrix(p + "mlp.gate.weight", s.experts, s.d, 4.0);
+    if (s.v3) {
+      w.vector_of(p + "mlp.gate.e_score_correction_bias", s.experts, 0.0,
+                  s.use_bias ? 1.2 : 0.0);
+    }
+    for (int64_t e = 0; e < s.experts; ++e) {
+      const std::string q = p + "mlp.experts." + std::to_string(e) + ".";
+      w.matrix(q + "gate_proj.weight", s.moe_hidden, s.d);
+      w.matrix(q + "up_proj.weight", s.moe_hidden, s.d);
+      w.matrix(q + "down_proj.weight", s.d, s.moe_hidden);
+    }
+    if (s.shared > 0) {
+      const std::string q = p + "mlp.shared_experts.";
+      w.matrix(q + "gate_proj.weight", s.shared * s.moe_hidden, s.d);
+      w.matrix(q + "up_proj.weight", s.shared * s.moe_hidden, s.d);
+      w.matrix(q + "down_proj.weight", s.d, s.shared * s.moe_hidden);
+    }
+  } else {
+    w.matrix(p + "mlp.gate_proj.weight", s.ffn, s.d);
+    w.matrix(p + "mlp.up_proj.weight", s.ffn, s.d);
+    w.matrix(p + "mlp.down_proj.weight", s.d, s.ffn);
+  }
+}
+
 Weights make_weights(const Spec& s, uint32_t seed) {
   Weights w(seed);
-  const int64_t qk = s.nope + s.rope;
   w.matrix("model.embed_tokens.weight", s.vocab, s.d, 4.0);
   for (int64_t l = 0; l < s.layers; ++l) {
-    const std::string p = "model.layers." + std::to_string(l) + ".";
-    w.vector_of(p + "input_layernorm.weight", s.d, 1.0, 0.4);
-    w.vector_of(p + "post_attention_layernorm.weight", s.d, 1.0, 0.4);
-    if (s.q_rank > 0) {
-      w.matrix(p + "self_attn.q_a_proj.weight", s.q_rank, s.d);
-      w.vector_of(p + "self_attn.q_a_layernorm.weight", s.q_rank, 1.0, 0.4);
-      w.matrix(p + "self_attn.q_b_proj.weight", s.heads * qk, s.q_rank);
-    } else {
-      w.matrix(p + "self_attn.q_proj.weight", s.heads * qk, s.d);
-    }
-    w.matrix(p + "self_attn.kv_a_proj_with_mqa.weight", s.kv_rank + s.rope,
-             s.d);
-    w.vector_of(p + "self_attn.kv_a_layernorm.weight", s.kv_rank, 1.0, 0.4);
-    w.matrix(p + "self_attn.kv_b_proj.weight", s.heads * (s.nope + s.value),
-             s.kv_rank);
-    w.matrix(p + "self_attn.o_proj.weight", s.d, s.heads * s.value);
-    if (is_moe_layer(s, l)) {
-      w.matrix(p + "mlp.gate.weight", s.experts, s.d, 4.0);
-      if (s.v3) {
-        w.vector_of(p + "mlp.gate.e_score_correction_bias", s.experts, 0.0,
-                    s.use_bias ? 1.2 : 0.0);
-      }
-      for (int64_t e = 0; e < s.experts; ++e) {
-        const std::string q = p + "mlp.experts." + std::to_string(e) + ".";
-        w.matrix(q + "gate_proj.weight", s.moe_hidden, s.d);
-        w.matrix(q + "up_proj.weight", s.moe_hidden, s.d);
-        w.matrix(q + "down_proj.weight", s.d, s.moe_hidden);
-      }
-      if (s.shared > 0) {
-        const std::string q = p + "mlp.shared_experts.";
-        w.matrix(q + "gate_proj.weight", s.shared * s.moe_hidden, s.d);
-        w.matrix(q + "up_proj.weight", s.shared * s.moe_hidden, s.d);
-        w.matrix(q + "down_proj.weight", s.d, s.shared * s.moe_hidden);
-      }
-    } else {
-      w.matrix(p + "mlp.gate_proj.weight", s.ffn, s.d);
-      w.matrix(p + "mlp.up_proj.weight", s.ffn, s.d);
-      w.matrix(p + "mlp.down_proj.weight", s.d, s.ffn);
-    }
+    add_layer(w, s, l);
   }
   w.vector_of("model.norm.weight", s.d, 1.0, 0.4);
-  w.matrix("lm_head.weight", s.vocab, s.d, 2.0);
+  if (!s.tied) {
+    w.matrix("lm_head.weight", s.vocab, s.d, 2.0);
+  }
+  // Модули MTP — после всего остального, чтобы веса основной модели не
+  // зависели от их числа.
+  for (int64_t k = 1; k <= s.mtp_weights; ++k) {
+    const int64_t l = s.layers + k - 1;
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    add_layer(w, s, l);
+    w.vector_of(p + "enorm.weight", s.d, 1.0, 0.4);
+    w.vector_of(p + "hnorm.weight", s.d, 1.0, 0.4);
+    w.matrix(p + "eh_proj.weight", s.d, 2 * s.d);
+    w.vector_of(p + "shared_head.norm.weight", s.d, 1.0, 0.4);
+    // Копии таблицы и головы, как в файлах V3.
+    w.replace(p + "embed_tokens.weight", w.get("model.embed_tokens.weight"));
+    Raw head = w.get(s.tied ? "model.embed_tokens.weight" : "lm_head.weight");
+    if (s.mtp_head_differs) {
+      head.values[0] += 0.5;
+    }
+    w.replace(p + "shared_head.head.weight", head);
+  }
   return w;
 }
 
@@ -461,12 +493,12 @@ Vec moe_forward(const Spec& s, const Weights& w, const std::string& p,
   return out;
 }
 
-// Логиты всех позиций, (T, vocab). log получает выбор экспертов по токенам и
-// слоям — по нему видно, что групповой выбор и сдвиг что-то меняют.
-std::vector<Vec> reference_logits(const Spec& s, const Weights& w,
-                                  const std::vector<int32_t>& ids,
-                                  std::vector<std::vector<int64_t>>* log) {
-  const int64_t T = static_cast<int64_t>(ids.size());
+// Один слой по формулам transformers над xs (позиции по порядку). Тот же код
+// проходит основные слои и блок модуля MTP.
+void run_layer(const Spec& s, const Weights& w, int64_t l, std::vector<Vec>* xs,
+               std::vector<std::vector<int64_t>>* log) {
+  std::vector<Vec>& x = *xs;
+  const int64_t T = static_cast<int64_t>(x.size());
   const int64_t qk = s.nope + s.rope;
   const double eps = 1e-6;
   Vec inverse;
@@ -478,6 +510,118 @@ std::vector<Vec> reference_logits(const Spec& s, const Weights& w,
     scaling = scaling * m * m;
   }
 
+  const std::string p = "model.layers." + std::to_string(l) + ".";
+  // --- внимание ---
+  std::vector<Vec> q(static_cast<std::size_t>(T));
+  std::vector<Vec> latent(static_cast<std::size_t>(T));
+  std::vector<Vec> k_rot(static_cast<std::size_t>(T));
+  for (int64_t t = 0; t < T; ++t) {
+    const Vec h = rms_norm(x[static_cast<std::size_t>(t)],
+                           w.get(p + "input_layernorm.weight"), eps);
+    Vec query;
+    if (s.q_rank > 0) {
+      query =
+          matvec(w.get(p + "self_attn.q_b_proj.weight"),
+                 rms_norm(matvec(w.get(p + "self_attn.q_a_proj.weight"), h),
+                          w.get(p + "self_attn.q_a_layernorm.weight"), eps));
+    } else {
+      query = matvec(w.get(p + "self_attn.q_proj.weight"), h);
+    }
+    const Vec compressed =
+        matvec(w.get(p + "self_attn.kv_a_proj_with_mqa.weight"), h);
+    Vec lat(compressed.begin(), compressed.begin() + s.kv_rank);
+    Vec rot(compressed.begin() + s.kv_rank, compressed.end());
+    latent[static_cast<std::size_t>(t)] =
+        rms_norm(lat, w.get(p + "self_attn.kv_a_layernorm.weight"), eps);
+    k_rot[static_cast<std::size_t>(t)] =
+        rotate_interleaved(rot, t, inverse, attention_factor);
+    // Запрос: по головам [nope, rot], повёрнутая часть — как у ключа.
+    Vec rotated(query.size());
+    for (int64_t head = 0; head < s.heads; ++head) {
+      const std::size_t base = static_cast<std::size_t>(head * qk);
+      for (int64_t i = 0; i < s.nope; ++i) {
+        rotated[base + static_cast<std::size_t>(i)] =
+            query[base + static_cast<std::size_t>(i)];
+      }
+      const Vec part(query.begin() + static_cast<long>(base) + s.nope,
+                     query.begin() + static_cast<long>(base) + qk);
+      const Vec turned = rotate_interleaved(part, t, inverse, attention_factor);
+      for (int64_t i = 0; i < s.rope; ++i) {
+        rotated[base + static_cast<std::size_t>(s.nope + i)] =
+            turned[static_cast<std::size_t>(i)];
+      }
+    }
+    q[static_cast<std::size_t>(t)] = rotated;
+  }
+  std::vector<Vec> expanded(static_cast<std::size_t>(T));
+  for (int64_t t = 0; t < T; ++t) {
+    expanded[static_cast<std::size_t>(t)] =
+        matvec(w.get(p + "self_attn.kv_b_proj.weight"),
+               latent[static_cast<std::size_t>(t)]);
+  }
+  for (int64_t t = 0; t < T; ++t) {
+    Vec joined(static_cast<std::size_t>(s.heads * s.value), 0.0);
+    for (int64_t head = 0; head < s.heads; ++head) {
+      Vec score(static_cast<std::size_t>(t + 1));
+      double top = -1e300;
+      for (int64_t u = 0; u <= t; ++u) {
+        const Vec& e = expanded[static_cast<std::size_t>(u)];
+        double dot = 0.0;
+        for (int64_t i = 0; i < s.nope; ++i) {
+          dot += q[static_cast<std::size_t>(t)]
+                  [static_cast<std::size_t>(head * qk + i)] *
+                 e[static_cast<std::size_t>(head * (s.nope + s.value) + i)];
+        }
+        for (int64_t i = 0; i < s.rope; ++i) {
+          dot +=
+              q[static_cast<std::size_t>(t)]
+               [static_cast<std::size_t>(head * qk + s.nope + i)] *
+              k_rot[static_cast<std::size_t>(u)][static_cast<std::size_t>(i)];
+        }
+        score[static_cast<std::size_t>(u)] = dot * scaling;
+        top = std::max(top, score[static_cast<std::size_t>(u)]);
+      }
+      double sum = 0.0;
+      for (int64_t u = 0; u <= t; ++u) {
+        score[static_cast<std::size_t>(u)] =
+            std::exp(score[static_cast<std::size_t>(u)] - top);
+        sum += score[static_cast<std::size_t>(u)];
+      }
+      for (int64_t u = 0; u <= t; ++u) {
+        const double probability = score[static_cast<std::size_t>(u)] / sum;
+        const Vec& e = expanded[static_cast<std::size_t>(u)];
+        for (int64_t i = 0; i < s.value; ++i) {
+          joined[static_cast<std::size_t>(head * s.value + i)] +=
+              probability * e[static_cast<std::size_t>(
+                                head * (s.nope + s.value) + s.nope + i)];
+        }
+      }
+    }
+    const Vec attended = matvec(w.get(p + "self_attn.o_proj.weight"), joined);
+    for (std::size_t i = 0; i < attended.size(); ++i) {
+      x[static_cast<std::size_t>(t)][i] += attended[i];
+    }
+  }
+  // --- FFN ---
+  for (int64_t t = 0; t < T; ++t) {
+    const Vec h = rms_norm(x[static_cast<std::size_t>(t)],
+                           w.get(p + "post_attention_layernorm.weight"), eps);
+    const Vec y = is_moe_layer(s, l) ? moe_forward(s, w, p, h, log)
+                                     : mlp_forward(w, p + "mlp.", h);
+    for (std::size_t i = 0; i < y.size(); ++i) {
+      x[static_cast<std::size_t>(t)][i] += y[i];
+    }
+  }
+}
+
+// Логиты всех позиций, (T, vocab). log получает выбор экспертов по токенам и
+// слоям — по нему видно, что групповой выбор и сдвиг что-то меняют.
+std::vector<Vec> reference_logits(const Spec& s, const Weights& w,
+                                  const std::vector<int32_t>& ids,
+                                  std::vector<std::vector<int64_t>>* log,
+                                  std::vector<Vec>* hidden = nullptr) {
+  const int64_t T = static_cast<int64_t>(ids.size());
+  const double eps = 1e-6;
   std::vector<Vec> x;
   const Raw& embed = w.get("model.embed_tokens.weight");
   for (int64_t t = 0; t < T; ++t) {
@@ -490,117 +634,62 @@ std::vector<Vec> reference_logits(const Spec& s, const Weights& w,
   }
 
   for (int64_t l = 0; l < s.layers; ++l) {
-    const std::string p = "model.layers." + std::to_string(l) + ".";
-    // --- внимание ---
-    std::vector<Vec> q(static_cast<std::size_t>(T));
-    std::vector<Vec> latent(static_cast<std::size_t>(T));
-    std::vector<Vec> k_rot(static_cast<std::size_t>(T));
-    for (int64_t t = 0; t < T; ++t) {
-      const Vec h = rms_norm(x[static_cast<std::size_t>(t)],
-                             w.get(p + "input_layernorm.weight"), eps);
-      Vec query;
-      if (s.q_rank > 0) {
-        query =
-            matvec(w.get(p + "self_attn.q_b_proj.weight"),
-                   rms_norm(matvec(w.get(p + "self_attn.q_a_proj.weight"), h),
-                            w.get(p + "self_attn.q_a_layernorm.weight"), eps));
-      } else {
-        query = matvec(w.get(p + "self_attn.q_proj.weight"), h);
-      }
-      const Vec compressed =
-          matvec(w.get(p + "self_attn.kv_a_proj_with_mqa.weight"), h);
-      Vec lat(compressed.begin(), compressed.begin() + s.kv_rank);
-      Vec rot(compressed.begin() + s.kv_rank, compressed.end());
-      latent[static_cast<std::size_t>(t)] =
-          rms_norm(lat, w.get(p + "self_attn.kv_a_layernorm.weight"), eps);
-      k_rot[static_cast<std::size_t>(t)] =
-          rotate_interleaved(rot, t, inverse, attention_factor);
-      // Запрос: по головам [nope, rot], повёрнутая часть — как у ключа.
-      Vec rotated(query.size());
-      for (int64_t head = 0; head < s.heads; ++head) {
-        const std::size_t base = static_cast<std::size_t>(head * qk);
-        for (int64_t i = 0; i < s.nope; ++i) {
-          rotated[base + static_cast<std::size_t>(i)] =
-              query[base + static_cast<std::size_t>(i)];
-        }
-        const Vec part(query.begin() + static_cast<long>(base) + s.nope,
-                       query.begin() + static_cast<long>(base) + qk);
-        const Vec turned =
-            rotate_interleaved(part, t, inverse, attention_factor);
-        for (int64_t i = 0; i < s.rope; ++i) {
-          rotated[base + static_cast<std::size_t>(s.nope + i)] =
-              turned[static_cast<std::size_t>(i)];
-        }
-      }
-      q[static_cast<std::size_t>(t)] = rotated;
-    }
-    std::vector<Vec> expanded(static_cast<std::size_t>(T));
-    for (int64_t t = 0; t < T; ++t) {
-      expanded[static_cast<std::size_t>(t)] =
-          matvec(w.get(p + "self_attn.kv_b_proj.weight"),
-                 latent[static_cast<std::size_t>(t)]);
-    }
-    for (int64_t t = 0; t < T; ++t) {
-      Vec joined(static_cast<std::size_t>(s.heads * s.value), 0.0);
-      for (int64_t head = 0; head < s.heads; ++head) {
-        Vec score(static_cast<std::size_t>(t + 1));
-        double top = -1e300;
-        for (int64_t u = 0; u <= t; ++u) {
-          const Vec& e = expanded[static_cast<std::size_t>(u)];
-          double dot = 0.0;
-          for (int64_t i = 0; i < s.nope; ++i) {
-            dot += q[static_cast<std::size_t>(t)]
-                    [static_cast<std::size_t>(head * qk + i)] *
-                   e[static_cast<std::size_t>(head * (s.nope + s.value) + i)];
-          }
-          for (int64_t i = 0; i < s.rope; ++i) {
-            dot +=
-                q[static_cast<std::size_t>(t)]
-                 [static_cast<std::size_t>(head * qk + s.nope + i)] *
-                k_rot[static_cast<std::size_t>(u)][static_cast<std::size_t>(i)];
-          }
-          score[static_cast<std::size_t>(u)] = dot * scaling;
-          top = std::max(top, score[static_cast<std::size_t>(u)]);
-        }
-        double sum = 0.0;
-        for (int64_t u = 0; u <= t; ++u) {
-          score[static_cast<std::size_t>(u)] =
-              std::exp(score[static_cast<std::size_t>(u)] - top);
-          sum += score[static_cast<std::size_t>(u)];
-        }
-        for (int64_t u = 0; u <= t; ++u) {
-          const double probability = score[static_cast<std::size_t>(u)] / sum;
-          const Vec& e = expanded[static_cast<std::size_t>(u)];
-          for (int64_t i = 0; i < s.value; ++i) {
-            joined[static_cast<std::size_t>(head * s.value + i)] +=
-                probability * e[static_cast<std::size_t>(
-                                  head * (s.nope + s.value) + s.nope + i)];
-          }
-        }
-      }
-      const Vec attended = matvec(w.get(p + "self_attn.o_proj.weight"), joined);
-      for (std::size_t i = 0; i < attended.size(); ++i) {
-        x[static_cast<std::size_t>(t)][i] += attended[i];
-      }
-    }
-    // --- FFN ---
-    for (int64_t t = 0; t < T; ++t) {
-      const Vec h = rms_norm(x[static_cast<std::size_t>(t)],
-                             w.get(p + "post_attention_layernorm.weight"), eps);
-      const Vec y = is_moe_layer(s, l) ? moe_forward(s, w, p, h, log)
-                                       : mlp_forward(w, p + "mlp.", h);
-      for (std::size_t i = 0; i < y.size(); ++i) {
-        x[static_cast<std::size_t>(t)][i] += y[i];
-      }
-    }
+    run_layer(s, w, l, &x, log);
   }
   std::vector<Vec> logits;
   for (int64_t t = 0; t < T; ++t) {
-    logits.push_back(matvec(w.get("lm_head.weight"),
-                            rms_norm(x[static_cast<std::size_t>(t)],
-                                     w.get("model.norm.weight"), eps)));
+    const Vec normed = rms_norm(x[static_cast<std::size_t>(t)],
+                                w.get("model.norm.weight"), eps);
+    if (hidden != nullptr) {
+      hidden->push_back(normed);
+    }
+    logits.push_back(
+        matvec(w.get(s.tied ? "model.embed_tokens.weight" : "lm_head.weight"),
+               normed));
   }
   return logits;
+}
+
+// Модуль MTP номер depth над скрытыми состояниями previous (после нормировки,
+// по позициям): в позиции t токен ids[t + depth], как в обучении (model.cpp,
+// цикл потери). Возвращает состояния модуля после его нормировки; логиты —
+// общей головой.
+std::vector<Vec> reference_mtp(const Spec& s, const Weights& w,
+                               const std::vector<int32_t>& ids, int64_t depth,
+                               const std::vector<Vec>& previous,
+                               std::vector<Vec>* logits) {
+  const double eps = 1e-6;
+  const int64_t length = static_cast<int64_t>(previous.size()) - 1;
+  const int64_t l = s.layers + depth - 1;
+  const std::string p = "model.layers." + std::to_string(l) + ".";
+  const Raw& embed = w.get("model.embed_tokens.weight");
+  const Raw& joined = w.get(p + "eh_proj.weight");
+  std::vector<Vec> x;
+  for (int64_t t = 0; t < length; ++t) {
+    Vec token(static_cast<std::size_t>(s.d));
+    for (int64_t i = 0; i < s.d; ++i) {
+      token[static_cast<std::size_t>(i)] =
+          embed.values[static_cast<std::size_t>(
+              ids[static_cast<std::size_t>(t + depth)] * s.d + i)];
+    }
+    Vec both = rms_norm(token, w.get(p + "enorm.weight"), eps);
+    const Vec state = rms_norm(previous[static_cast<std::size_t>(t)],
+                               w.get(p + "hnorm.weight"), eps);
+    both.insert(both.end(), state.begin(), state.end());
+    x.push_back(matvec(joined, both));
+  }
+  run_layer(s, w, l, &x, nullptr);
+  std::vector<Vec> out;
+  for (int64_t t = 0; t < length; ++t) {
+    out.push_back(rms_norm(x[static_cast<std::size_t>(t)],
+                           w.get(p + "shared_head.norm.weight"), eps));
+    if (logits != nullptr) {
+      logits->push_back(
+          matvec(w.get(s.tied ? "model.embed_tokens.weight" : "lm_head.weight"),
+                 out.back()));
+    }
+  }
+  return out;
 }
 
 const std::vector<int32_t> kIds = {3, 17, 5, 5, 11, 2, 19, 8};
@@ -1406,5 +1495,225 @@ LLM_TEST(DeepSeekImport, Fp8GoesIntoInt8OnlyModelThroughScales) {
   }
   std::fprintf(stderr, "  int8-only против float, оба из FP8: %.3e\n", worst);
   LLM_CHECK_MSG(worst < 6e-2, "разошлись на " << worst);
+  std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Модули MTP из файла.
+
+namespace {
+
+struct MtpRun {
+  double worst_hidden = 0.0;
+  double worst_logits = 0.0;
+  double spread = 0.0;
+  std::vector<std::string> unused;
+};
+
+// Читает файл с модулями, считает модули нашей моделью и эталоном и возвращает
+// наибольшие относительные расхождения по скрытым состояниям и логитам.
+MtpRun run_mtp(const Spec& s, int64_t depth, uint32_t seed) {
+  const Weights w = make_weights(s, seed);
+  const std::string path = "/tmp/llm_deepseek_mtp.safetensors";
+  llm::serialize::write_safetensors(path, to_tensors(w));
+  HfConfig read = llm::serialize::parse_hf_config(config_json(s), "mtp", 16);
+  llm::serialize::request_mtp(&read, depth, 0.3f);
+  llm::nn::Model model(read.model, 1);
+  const llm::serialize::SafeTensors file =
+      llm::serialize::SafeTensors::load(path);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(file, read, &model);
+
+  MtpRun run;
+  run.unused = report.unused;
+  const int64_t T = static_cast<int64_t>(kIds.size());
+  std::vector<Vec> previous;
+  reference_logits(s, w, kIds, nullptr, &previous);
+  llm::autograd::Var ours = model.hidden_states(kIds, 1, T);
+  for (int64_t k = 1; k <= depth; ++k) {
+    const int64_t length = T - k;
+    const llm::autograd::Var cut = llm::autograd::slice(ours, 1, 0, length);
+    const std::vector<int32_t> shifted(kIds.begin() + k,
+                                       kIds.begin() + k + length);
+    ours = model.mtp_hidden(k, cut, shifted, 1, length);
+    const llm::Tensor logits = model.output_logits(ours).value().contiguous();
+    const llm::Tensor states = ours.value().contiguous();
+
+    std::vector<Vec> theirs_logits;
+    previous = reference_mtp(s, w, kIds, k, previous, &theirs_logits);
+
+    double largest_state = 0.0;
+    double largest_logit = 0.0;
+    double low = 1e300;
+    double high = -1e300;
+    for (int64_t t = 0; t < length; ++t) {
+      for (std::size_t i = 0; i < previous[static_cast<std::size_t>(t)].size();
+           ++i) {
+        largest_state = std::max(
+            largest_state, std::fabs(previous[static_cast<std::size_t>(t)][i]));
+      }
+      for (std::size_t v = 0;
+           v < theirs_logits[static_cast<std::size_t>(t)].size(); ++v) {
+        const double value = theirs_logits[static_cast<std::size_t>(t)][v];
+        largest_logit = std::max(largest_logit, std::fabs(value));
+        low = std::min(low, value);
+        high = std::max(high, value);
+      }
+    }
+    for (int64_t t = 0; t < length; ++t) {
+      for (int64_t i = 0; i < s.d; ++i) {
+        run.worst_hidden = std::max(
+            run.worst_hidden, std::fabs(states.data()[t * s.d + i] -
+                                        previous[static_cast<std::size_t>(t)]
+                                                [static_cast<std::size_t>(i)]) /
+                                  largest_state);
+      }
+      for (int64_t v = 0; v < s.vocab; ++v) {
+        run.worst_logits =
+            std::max(run.worst_logits,
+                     std::fabs(logits.data()[t * s.vocab + v] -
+                               theirs_logits[static_cast<std::size_t>(t)]
+                                            [static_cast<std::size_t>(v)]) /
+                         largest_logit);
+      }
+    }
+    run.spread = std::max(run.spread, high - low);
+  }
+  std::remove(path.c_str());
+  return run;
+}
+
+}  // namespace
+
+LLM_TEST(DeepSeekImport, MtpModulesFromFileMatchReference) {
+  Spec s;
+  s.mtp_file = 2;
+  s.mtp_weights = 2;
+  for (int64_t depth = 1; depth <= 2; ++depth) {
+    const MtpRun run = run_mtp(s, depth, 41);
+    std::fprintf(
+        stderr,
+        "  MTP, глубина %lld: состояния %.2e, логиты %.2e, размах %.2f\n",
+        static_cast<long long>(depth), run.worst_hidden, run.worst_logits,
+        run.spread);
+    // Не запрошенные модули лежат в файле и остаются непрочитанными — и только
+    // они; запрошенные читаются целиком, вместе с копиями таблицы и головы.
+    for (std::size_t i = 0; i < run.unused.size(); ++i) {
+      LLM_CHECK_MSG(depth < 2 && run.unused[i].find("model.layers.4.") == 0,
+                    "не прочитано лишнее: " << run.unused[i]);
+    }
+    LLM_CHECK_MSG((depth == 2) == run.unused.empty(),
+                  "ожидали непрочитанный второй модуль только при глубине 1");
+    LLM_CHECK_MSG(run.spread > 0.5, "логиты модуля почти одинаковы");
+    LLM_CHECK_MSG(run.worst_hidden < kTolerance, run.worst_hidden);
+    LLM_CHECK_MSG(run.worst_logits < kTolerance, run.worst_logits);
+  }
+  // Вариант без сжатия запроса и V2-подобное разреженное: тот же код блока.
+  Spec direct = s;
+  direct.q_rank = 0;
+  direct.yarn = true;
+  const MtpRun other = run_mtp(direct, 2, 42);
+  // Связанные эмбеддинги: копия головы у модуля равна таблице.
+  Spec tied = s;
+  tied.tied = true;
+  const MtpRun shared = run_mtp(tied, 1, 43);
+  LLM_CHECK_MSG(
+      shared.worst_logits < kTolerance && shared.worst_hidden < kTolerance,
+      "связанные эмбеддинги: " << shared.worst_logits);
+  std::fprintf(stderr, "  MTP без сжатия запроса, YaRN: %.2e / %.2e\n",
+               other.worst_hidden, other.worst_logits);
+  LLM_CHECK(other.worst_hidden < kTolerance && other.worst_logits < kTolerance);
+}
+
+LLM_TEST(DeepSeekImport, MtpRequestAndFileMismatchesAreRefused) {
+  Spec s;
+  s.mtp_file = 1;
+  s.mtp_weights = 1;
+  const std::string text = config_json(s);
+  HfConfig read = llm::serialize::parse_hf_config(text, "mtp", 16);
+  LLM_CHECK(read.mtp_modules_in_file == 1 && read.model.mtp_depth == 0);
+
+  HfConfig too_deep = read;
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&too_deep, 2, 0.3f));
+  HfConfig none = read;
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&none, 0, 0.3f));
+  HfConfig no_weight = read;
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&no_weight, 1, 0.0f));
+  HfConfig on = read;
+  llm::serialize::request_mtp(&on, 1, 0.3f);
+  LLM_CHECK(on.model.mtp_depth == 1 && on.model.mtp_loss_coef == 0.3f);
+
+  // Два имени одного поля разошлись.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      replaced(text, "\"num_nextn_predict_layers\": 1",
+               "\"num_nextn_predict_layers\": 1, \"num_mtp_layers\": 2"),
+      "x", 16));
+  // Умолчание класса V3 — один модуль; у V2 модулей нет.
+  const HfConfig omitted = llm::serialize::parse_hf_config(
+      replaced(text, "  \"num_nextn_predict_layers\": 1,\n", ""), "x", 16);
+  LLM_CHECK(omitted.mtp_modules_in_file == 1);
+  Spec v2;
+  v2.v3 = false;
+  LLM_CHECK(llm::serialize::parse_hf_config(config_json(v2), "v2", 16)
+                .mtp_modules_in_file == 0);
+
+  const Weights w = make_weights(s, 5);
+  const std::string path = "/tmp/llm_deepseek_mtp_bad.safetensors";
+  llm::serialize::write_safetensors(path, to_tensors(w));
+  const llm::serialize::SafeTensors file =
+      llm::serialize::SafeTensors::load(path);
+
+  // Модель с модулем, описание без него — расхождение развилок.
+  llm::nn::Model with_module(on.model, 1);
+  LLM_EXPECT_THROWS(
+      llm::serialize::import_hf_weights(file, read, &with_module));
+  llm::nn::Model matching(on.model, 1);
+  llm::serialize::import_hf_weights(file, on, &matching);
+
+  // В файле модулей нет, а модуль запрошен.
+  Spec bare = s;
+  bare.mtp_weights = 0;
+  const Weights without = make_weights(bare, 5);
+  llm::serialize::write_safetensors(path, to_tensors(without));
+  const llm::serialize::SafeTensors lean =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model orphan(on.model, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(lean, on, &orphan));
+
+  // Своя голова модуля расходится с основной — отказ, а не молчаливая подмена.
+  Spec other_head = s;
+  other_head.mtp_head_differs = true;
+  llm::serialize::write_safetensors(path,
+                                    to_tensors(make_weights(other_head, 5)));
+  const llm::serialize::SafeTensors odd =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model headed(on.model, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(odd, on, &headed));
+
+  // То же с таблицей эмбеддингов модуля.
+  std::vector<NamedTensor> tensors = to_tensors(w);
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (tensors[i].name == "model.layers.3.embed_tokens.weight") {
+      tensors[i].value.data()[1] += 0.25f;
+    }
+  }
+  llm::serialize::write_safetensors(path, tensors);
+  const llm::serialize::SafeTensors table =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model tabled(on.model, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(table, on, &tabled));
+
+  // Склейка не той формы: (d, d) вместо (d, 2d).
+  std::vector<NamedTensor> narrow = to_tensors(w);
+  for (std::size_t i = 0; i < narrow.size(); ++i) {
+    if (narrow[i].name == "model.layers.3.eh_proj.weight") {
+      narrow[i].value = llm::Tensor::zeros(llm::Shape({s.d, s.d}));
+    }
+  }
+  llm::serialize::write_safetensors(path, narrow);
+  const llm::serialize::SafeTensors thin =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model slim(on.model, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(thin, on, &slim));
   std::remove(path.c_str());
 }

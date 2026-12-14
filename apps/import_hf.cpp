@@ -1,7 +1,7 @@
 // Перенос модели HuggingFace в наш формат.
 //
 // Запуск: import_hf <каталог модели> <выход.llmw | выход.llmq> [окно]
-//                   [int8-table]
+//                   [int8-table] [mtp=<глубина>] [mtp-loss=<вес>]
 //
 // Расширение выхода выбирает формат:
 //   .llmw — float-чекпоинт (4 байта на вес). Модель собирается в памяти целиком
@@ -88,12 +88,13 @@ namespace {
 
 int run(int argc, char** argv) {
   const char* const usage =
-      "<каталог модели> <выход.llmw|выход.llmq> [окно] [int8-table]";
+      "<каталог модели> <выход.llmw|выход.llmq> [окно] [int8-table] "
+      "[mtp=<глубина>] [mtp-loss=<вес>]";
   if (argc < 3) {
     std::fprintf(stderr, "использование: %s %s\n", argv[0], usage);
     return 1;
   }
-  bench::expect_at_most(argc, 4, usage);
+  bench::expect_at_most(argc, 6, usage);
   const std::string directory = argv[1];
   const std::string output = argv[2];
   const int64_t max_seq_len =
@@ -117,8 +118,39 @@ int run(int argc, char** argv) {
                                         << " нет ни model.safetensors, ни "
                                            "model.safetensors.index.json");
 
-  const llm::serialize::HfConfig config =
+  // Необязательные аргументы после окна — по приставке, в любом порядке:
+  // int8-table, mtp=<глубина>, mtp-loss=<вес>. Модули MTP включаются только по
+  // просьбе: для вывода они не нужны, а вес их потери, без которого модель с
+  // модулем не собирается, мы не выбираем за вызывающего (для одного вывода
+  // подойдёт любое положительное число).
+  bool with_table = false;
+  int64_t mtp_depth = 0;
+  double mtp_loss = 0.0;
+  for (int i = 4; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "int8-table") {
+      with_table = true;
+    } else if (arg.compare(0, 4, "mtp=") == 0) {
+      mtp_depth = bench::parse_positive_int64(argv[i] + 4, "глубина MTP");
+    } else if (arg.compare(0, 9, "mtp-loss=") == 0) {
+      mtp_loss = bench::parse_double(argv[i] + 9, "вес потери MTP");
+    } else {
+      LLM_CHECK_MSG(false, "аргумент '" << arg
+                                        << "' неизвестен: ожидалось "
+                                           "int8-table, mtp=<глубина> или "
+                                           "mtp-loss=<вес>");
+    }
+  }
+  LLM_CHECK_MSG((mtp_depth > 0) == (mtp_loss > 0.0),
+                "mtp= и mtp-loss= задаются вместе: вес потери нужен, чтобы "
+                "модель с модулем вообще собралась");
+
+  llm::serialize::HfConfig config =
       llm::serialize::read_hf_config(config_path, max_seq_len);
+  if (mtp_depth > 0) {
+    llm::serialize::request_mtp(&config, mtp_depth,
+                                static_cast<float>(mtp_loss));
+  }
 
   std::printf("модель: %s\n", config.architecture.empty()
                                   ? "(архитектура не указана)"
@@ -148,18 +180,10 @@ int run(int argc, char** argv) {
   // Зерно не важно: все веса будут перезаписаны. Важно, что модель создаётся
   // по прочитанной конфигурации, а не по какой-нибудь похожей.
   const bool quantized_output = ends_with(output, ".llmq");
-  // Четвёртый аргумент квантует и таблицу эмбеддингов; без него она float. Он
-  // имеет смысл только для .llmq: float-файл квантованной таблицы не хранит.
-  bool with_table = false;
-  if (argc > 4) {
-    LLM_CHECK_MSG(std::string(argv[4]) == "int8-table",
-                  "четвёртый аргумент '" << argv[4]
-                                         << "' неизвестен: ожидалось "
-                                            "int8-table");
-    LLM_CHECK_MSG(quantized_output,
-                  "int8-table имеет смысл только для выхода .llmq");
-    with_table = true;
-  }
+  // int8-table квантует и таблицу эмбеддингов; без него она float. Он имеет
+  // смысл только для .llmq: float-файл квантованной таблицы не хранит.
+  LLM_CHECK_MSG(!with_table || quantized_output,
+                "int8-table имеет смысл только для выхода .llmq");
   llm::nn::Model model(
       config.model, 1,
       !quantized_output ? llm::nn::WeightStorage::kFloat
