@@ -49,12 +49,15 @@ SafeDtype parse_dtype(const std::string& name, const std::string& tensor) {
   if (name == "F8_E4M3") {
     return SafeDtype::kF8E4M3;
   }
+  if (name == "I32") {
+    return SafeDtype::kI32;
+  }
   // Отдельным сообщением, а не общим «не поддерживается»: увидеть, что веса
   // лежат в I8 или F8_E5M2, — это сразу понять, что модель квантованная иначе,
   // а не гадать, почему файл не читается.
   LLM_CHECK_MSG(false, "тензор " << tensor << ": тип " << name
                                  << " не поддерживается, нужен F32, F16, "
-                                    "BF16 или F8_E4M3");
+                                    "BF16, F8_E4M3 или I32");
   return SafeDtype::kF32;
 }
 
@@ -64,7 +67,7 @@ std::size_t dtype_size(SafeDtype dtype) {
   if (dtype == SafeDtype::kF8E4M3) {
     return 1u;
   }
-  return dtype == SafeDtype::kF32 ? 4u : 2u;
+  return dtype == SafeDtype::kF32 || dtype == SafeDtype::kI32 ? 4u : 2u;
 }
 
 const char* dtype_name(SafeDtype dtype) {
@@ -77,6 +80,8 @@ const char* dtype_name(SafeDtype dtype) {
       return "BF16";
     case SafeDtype::kF8E4M3:
       return "F8_E4M3";
+    case SafeDtype::kI32:
+      return "I32";
   }
   return "?";
 }
@@ -371,8 +376,14 @@ SafeDtype SafeTensors::dtype(const std::string& name) const {
 SafeTensors SafeTensors::with_names(
     const std::function<std::string(const std::string&)>& rename) const {
   SafeTensors copy = *this;
+  copy.makers_.clear();
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
     copy.entries_[i].name = rename(entries_[i].name);
+    const std::map<std::string, std::function<Tensor()>>::const_iterator made =
+        makers_.find(entries_[i].name);
+    if (made != makers_.end()) {
+      copy.makers_[copy.entries_[i].name] = made->second;
+    }
   }
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
     for (std::size_t j = i + 1; j < copy.entries_.size(); ++j) {
@@ -434,6 +445,10 @@ void SafeTensors::fill(const SafeTensorEntry& found, int64_t first,
     return;
   }
 
+  LLM_CHECK_MSG(found.dtype != SafeDtype::kI32,
+                "тензор " << found.name
+                          << " целочисленный (I32): float-значение потеряло бы "
+                             "биты, читать его надо через read_int32");
   const std::string& path = paths_[found.file];
   const Source& source = sources_[found.file];
   std::ifstream file(path.c_str(), std::ios::binary);
@@ -503,7 +518,76 @@ void SafeTensors::fill(const SafeTensorEntry& found, int64_t first,
   }
 }
 
+std::vector<int32_t> SafeTensors::read_int32(const std::string& name) const {
+  const SafeTensorEntry& found = entry(name);
+  LLM_CHECK_MSG(found.dtype == SafeDtype::kI32 && !found.synthetic,
+                "тензор " << name << " не I32");
+  const int64_t count = found.numel();
+  std::vector<int32_t> out(static_cast<std::size_t>(count));
+  if (count == 0) {
+    return out;
+  }
+  const Source& source = sources_[found.file];
+  std::ifstream file(paths_[found.file].c_str(), std::ios::binary);
+  LLM_CHECK_MSG(file.good(), "не удалось открыть " << paths_[found.file]);
+  file.seekg(static_cast<std::streamoff>(source.data_begin + found.begin));
+  const std::size_t bytes = static_cast<std::size_t>(count) * 4;
+  // Порядок байт файла — младший первым; читается побайтно, а не приведением
+  // указателя: кусок в файле выровнен быть не обязан.
+  std::vector<unsigned char> raw(bytes);
+  file.read(reinterpret_cast<char*>(raw.data()),
+            static_cast<std::streamsize>(bytes));
+  LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == bytes,
+                paths_[found.file] << ": файл оборвался на тензоре " << name);
+  for (int64_t i = 0; i < count; ++i) {
+    const uint32_t value =
+        static_cast<uint32_t>(raw[static_cast<std::size_t>(4 * i)]) |
+        (static_cast<uint32_t>(raw[static_cast<std::size_t>(4 * i + 1)]) << 8) |
+        (static_cast<uint32_t>(raw[static_cast<std::size_t>(4 * i + 2)])
+         << 16) |
+        (static_cast<uint32_t>(raw[static_cast<std::size_t>(4 * i + 3)]) << 24);
+    out[static_cast<std::size_t>(i)] = static_cast<int32_t>(value);
+  }
+  return out;
+}
+
+SafeTensors SafeTensors::with_replaced(
+    const std::vector<std::string>& hidden,
+    const std::vector<Synthetic>& added) const {
+  SafeTensors copy = *this;
+  for (std::size_t i = 0; i < hidden.size(); ++i) {
+    bool found = false;
+    for (std::size_t j = 0; j < copy.entries_.size(); ++j) {
+      if (copy.entries_[j].name == hidden[i]) {
+        copy.entries_.erase(copy.entries_.begin() +
+                            static_cast<std::ptrdiff_t>(j));
+        found = true;
+        break;
+      }
+    }
+    LLM_CHECK_MSG(found,
+                  label_ << ": скрываемого тензора " << hidden[i] << " нет");
+  }
+  for (std::size_t i = 0; i < added.size(); ++i) {
+    LLM_CHECK_MSG(!copy.has(added[i].name),
+                  label_ << ": имя " << added[i].name << " уже занято");
+    SafeTensorEntry made;
+    made.name = added[i].name;
+    made.dtype = SafeDtype::kF32;
+    made.shape = added[i].shape;
+    made.synthetic = true;
+    copy.entries_.push_back(made);
+    copy.makers_[added[i].name] = added[i].make;
+  }
+  return copy;
+}
+
 Tensor SafeTensors::read(const std::string& name) const {
+  const std::map<std::string, std::function<Tensor()>>::const_iterator made =
+      makers_.find(name);
+  if (made != makers_.end()) {
+    return made->second();
+  }
   const SafeTensorEntry& found = entry(name);
   Tensor out = Tensor::uninitialized(Shape(found.shape));
   fill(found, 0, found.numel(), out.data());
@@ -513,6 +597,16 @@ Tensor SafeTensors::read(const std::string& name) const {
 Tensor SafeTensors::read_rows(const std::string& name, int64_t first_row,
                               int64_t count) const {
   const SafeTensorEntry& found = entry(name);
+  if (found.synthetic) {
+    // Вычисляемый тензор целиком, затем нужные строки: порционного пути у него
+    // нет, и память, в которую он целиком уложился бы, тратится ровно на одну
+    // матрицу.
+    const Tensor whole = read(name);
+    LLM_CHECK_MSG(whole.rank() == 2 && first_row >= 0 && count >= 0 &&
+                      first_row + count <= whole.dim(0),
+                  "тензор " << name << ": строки вне матрицы");
+    return whole.slice(0, first_row, count).contiguous();
+  }
   LLM_CHECK_MSG(found.shape.size() == 2,
                 "тензор " << name << " не матрица: читать строки нельзя");
   const int64_t rows = found.shape[0];

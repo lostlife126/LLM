@@ -79,6 +79,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 struct NamedTensor {
   std::string name;
   Tensor value;
+  // Целочисленный тензор (I32) вместо value: заполняется integer_shape и
+  // integers. Нужен проверкам квантованных форматов, где веса лежат
+  // упакованными целыми.
+  std::vector<int64_t> integer_shape;
+  std::vector<int32_t> integers;
 };
 
 std::vector<NamedTensor> export_hf_weights(nn::Model* model);

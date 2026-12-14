@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "nn/config.h"
+#include "serialize/quant_formats.h"
 
 namespace llm {
 namespace serialize {
@@ -47,6 +48,10 @@ struct HfConfig {
   // для этого нужно знать.
   int64_t fp8_block_rows = 0;
   int64_t fp8_block_cols = 0;
+
+  // Квантование из quantization_config. Для fp8 блочные масштабы в полях выше,
+  // для GPTQ и AWQ — упаковка целых (см. serialize/quant_formats.h).
+  QuantInfo quant;
 
   // Сколько модулей MTP объявлено в файле (num_nextn_predict_layers). Сами по
   // себе они не включаются: модуль нужен только генерации по черновикам или

@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,9 @@ enum class SafeDtype {
   // отдельных тензорах (у DeepSeek — <имя>_scale_inv), и применять их — дело
   // читателя модели, а не этого файла.
   kF8E4M3,
+  // int32: упакованные веса GPTQ и AWQ. Читаются только как целые
+  // (read_int32): через float они потеряли бы биты выше двадцать четвёртого.
+  kI32,
 };
 
 struct SafeTensorEntry {
@@ -63,6 +67,8 @@ struct SafeTensorEntry {
   uint64_t end = 0;
   // Номер файла в files(). У одиночного файла всегда ноль.
   std::size_t file = 0;
+  // Вычисляемый тензор (см. SafeTensors::with_replaced): в файле его нет.
+  bool synthetic = false;
 
   int64_t numel() const;
 };
@@ -96,6 +102,25 @@ class SafeTensors {
   // настоящий, решать не нам.
   SafeTensors with_names(
       const std::function<std::string(const std::string&)>& rename) const;
+
+  // Вычисляемый тензор: имя, форма (float) и способ получить значение. Нужен
+  // квантованным форматам: вместо упакованных qweight/qzeros/scales читатель
+  // модели видит обычную матрицу `<имя>.weight`.
+  struct Synthetic {
+    std::string name;
+    std::vector<int64_t> shape;
+    std::function<Tensor()> make;
+  };
+
+  // Копия набора, где перечисленные тензоры скрыты, а перечисленные вычисляемые
+  // добавлены. Скрытый тензор по-прежнему доступен самим вычисляемым (они
+  // захватывают исходный набор). Отказ, если скрываемого нет или имя
+  // вычисляемого уже занято.
+  SafeTensors with_replaced(const std::vector<std::string>& hidden,
+                            const std::vector<Synthetic>& added) const;
+
+  // Целочисленный тензор (I32) как есть, по элементам в порядке файла.
+  std::vector<int32_t> read_int32(const std::string& name) const;
 
   // Файлы, из которых собран набор, в том порядке, в каком они открывались.
   const std::vector<std::string>& files() const { return paths_; }
@@ -157,6 +182,8 @@ class SafeTensors {
   std::vector<Source> sources_;
   std::vector<SafeTensorEntry> entries_;
   std::vector<std::pair<std::string, std::string>> metadata_;
+  // Вычисляемые тензоры по именам; их записи в entries_ помечены synthetic.
+  std::map<std::string, std::function<Tensor()>> makers_;
 };
 
 // Преобразования половинной точности. Вынесены наружу ради тестов: ошибка

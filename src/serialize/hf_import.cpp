@@ -726,6 +726,16 @@ bool is_vision_tensor(const std::string& name) {
 HfImportReport import_hf_weights(const SafeTensors& file,
                                  const HfConfig& config, nn::Model* model) {
   LLM_CHECK(model != nullptr);
+  if (config.quant.method == QuantMethod::kGptq ||
+      config.quant.method == QuantMethod::kAwq) {
+    // Упакованные целые GPTQ/AWQ: вместо каждой тройки qweight/qzeros/scales
+    // читатель видит обычную матрицу <имя>.weight (формы «выход, вход»),
+    // которая разворачивается при чтении, по одной за раз.
+    const SafeTensors view = quantized_view(file, config.quant);
+    HfConfig plain = config;
+    plain.quant = QuantInfo();
+    return import_hf_weights(view, plain, model);
+  }
   if (config.vision_wrapper) {
     // Файл модели с изображениями. Текстовая часть названа
     // model.language_model.X (выкладка нынешнего transformers: Qwen2VLModel
@@ -1939,14 +1949,28 @@ void write_safetensors(const std::string& path,
   uint64_t offset = 0;
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     const Tensor& value = tensors[i].value;
+    const bool integer = !tensors[i].integer_shape.empty();
     if (i != 0) {
       header << ",";
     }
-    header << "\"" << tensors[i].name << "\":{\"dtype\":\"F32\",\"shape\":[";
-    for (int axis = 0; axis < value.rank(); ++axis) {
-      header << (axis == 0 ? "" : ",") << value.dim(axis);
+    header << "\"" << tensors[i].name << "\":{\"dtype\":\""
+           << (integer ? "I32" : "F32") << "\",\"shape\":[";
+    int64_t count = 1;
+    if (integer) {
+      for (std::size_t axis = 0; axis < tensors[i].integer_shape.size();
+           ++axis) {
+        header << (axis == 0 ? "" : ",") << tensors[i].integer_shape[axis];
+        count *= tensors[i].integer_shape[axis];
+      }
+      LLM_CHECK_MSG(count == static_cast<int64_t>(tensors[i].integers.size()),
+                    tensors[i].name << ": форма и число целых расходятся");
+    } else {
+      for (int axis = 0; axis < value.rank(); ++axis) {
+        header << (axis == 0 ? "" : ",") << value.dim(axis);
+      }
+      count = value.numel();
     }
-    const uint64_t bytes = static_cast<uint64_t>(value.numel()) * 4;
+    const uint64_t bytes = static_cast<uint64_t>(count) * 4;
     header << "],\"data_offsets\":[" << offset << "," << offset + bytes << "]}";
     offset += bytes;
   }
@@ -1983,6 +2007,17 @@ void write_safetensors(const std::string& path,
              static_cast<std::streamsize>(header_text.size()));
 
   for (std::size_t i = 0; i < tensors.size(); ++i) {
+    if (!tensors[i].integer_shape.empty()) {
+      for (std::size_t k = 0; k < tensors[i].integers.size(); ++k) {
+        const uint32_t word = static_cast<uint32_t>(tensors[i].integers[k]);
+        const char le[4] = {static_cast<char>(word & 0xFFu),
+                            static_cast<char>((word >> 8) & 0xFFu),
+                            static_cast<char>((word >> 16) & 0xFFu),
+                            static_cast<char>((word >> 24) & 0xFFu)};
+        file.write(le, 4);
+      }
+      continue;
+    }
     const Tensor dense = tensors[i].value.contiguous();
     file.write(reinterpret_cast<const char*>(dense.data()),
                static_cast<std::streamsize>(dense.numel() * sizeof(float)));

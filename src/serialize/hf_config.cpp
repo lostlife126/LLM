@@ -126,6 +126,175 @@ double yarn_mscale(double scale, double mscale) {
   return scale <= 1.0 ? 1.0 : 0.1 * mscale * std::log(scale) + 1.0;
 }
 
+// Квантование весов в quantization_config: fp8 (блочные масштабы DeepSeek),
+// GPTQ и AWQ (упакованные целые). Незнакомое в описании — отказ: если поле
+// меняет вычисление, модель загрузилась бы и выдавала связный мусор.
+void parse_quantization(const JsonValue& quantization,
+                        const std::string& origin, HfConfig* result) {
+  if (!given(quantization)) {
+    return;
+  }
+  LLM_CHECK_MSG(quantization.is_object(),
+                origin << ": quantization_config не объект");
+  const std::string method = quantization.field("quant_method").text();
+  const auto known = [&](const char* const* names, std::size_t count) {
+    for (std::size_t i = 0; i < quantization.size(); ++i) {
+      const std::string key = quantization.key_at(i);
+      bool ok = false;
+      for (std::size_t j = 0; j < count; ++j) {
+        ok = ok || key == names[j];
+      }
+      LLM_CHECK_MSG(ok, origin << ": в quantization_config поле \"" << key
+                               << "\", которого мы не разбираем");
+    }
+  };
+
+  if (method == "gptq" || method == "awq") {
+    const bool awq = method == "awq";
+    // Поля, которые вычисление не меняют: либо задают способ обучения
+    // квантования (sym, damp_percent, ...), либо видны по самим тензорам
+    // (desc_act: порядок групп лежит в g_idx; lm_head: голова квантована, если
+    // в файле есть её qweight; modules_to_not_convert: такие модули просто
+    // без qweight).
+    static const char* const kGptqKeys[] = {"quant_method",
+                                            "bits",
+                                            "group_size",
+                                            "desc_act",
+                                            "sym",
+                                            "true_sequential",
+                                            "damp_percent",
+                                            "damp_auto_increment",
+                                            "static_groups",
+                                            "lm_head",
+                                            "model_name_or_path",
+                                            "model_file_base_name",
+                                            "checkpoint_format",
+                                            "format",
+                                            "pack_dtype",
+                                            "meta",
+                                            "mse",
+                                            "uri",
+                                            "dynamic",
+                                            "is_marlin_format",
+                                            "tokenizer",
+                                            "use_cuda_fp16",
+                                            "block_name_to_quantize",
+                                            "modules_in_block_to_quantize",
+                                            "quant_type",
+                                            "backend",
+                                            "device"};
+    static const char* const kAwqKeys[] = {
+        "quant_method",   "bits",    "group_size",
+        "zero_point",     "version", "modules_to_not_convert",
+        "backend",        "do_fuse", "fuse_max_seq_len",
+        "exllama_config", "w_bit",   "q_group_size"};
+    if (awq) {
+      known(kAwqKeys, sizeof(kAwqKeys) / sizeof(kAwqKeys[0]));
+    } else {
+      known(kGptqKeys, sizeof(kGptqKeys) / sizeof(kGptqKeys[0]));
+    }
+    QuantInfo& info = result->quant;
+    info.method = awq ? QuantMethod::kAwq : QuantMethod::kGptq;
+    const JsonValue bits = quantization.find("bits");
+    const JsonValue size = quantization.find("group_size");
+    info.bits = given(bits) ? bits.integer() : (awq ? 4 : 0);
+    info.group_size = given(size) ? size.integer() : 128;
+    LLM_CHECK_MSG(info.bits > 0, origin << ": в quantization_config нет bits");
+    LLM_CHECK_MSG(info.group_size == -1 || info.group_size > 0,
+                  origin << ": group_size=" << info.group_size);
+    if (awq) {
+      LLM_CHECK_MSG(info.bits == 4,
+                    origin << ": AWQ в " << info.bits << " бит; читается 4");
+      const JsonValue version = quantization.find("version");
+      LLM_CHECK_MSG(!given(version) || version.text() == "gemm",
+                    origin << ": version=\"" << version.text()
+                           << "\": у AWQ читается раскладка GEMM; GEMV, "
+                              "Marlin и прочие упакованы иначе");
+      const JsonValue zero_point = quantization.find("zero_point");
+      LLM_CHECK_MSG(!given(zero_point) || truthy(zero_point),
+                    origin << ": zero_point=false: AWQ без нулей не читается");
+      LLM_CHECK_MSG(!truthy(quantization.find("do_fuse")),
+                    origin << ": do_fuse — слияние модулей при выводе, а не "
+                              "формат; в файле его быть не должно");
+      LLM_CHECK_MSG(!given(quantization.find("exllama_config")),
+                    origin << ": exllama_config: упаковка Exllama другая");
+      const JsonValue backend = quantization.find("backend");
+      LLM_CHECK_MSG(!given(backend) || backend.text() == "autoawq",
+                    origin << ": backend=\"" << backend.text()
+                           << "\", а читается раскладка AutoAWQ");
+      info.zero_minus_one = false;
+    } else {
+      LLM_CHECK_MSG(info.bits == 2 || info.bits == 4 || info.bits == 8,
+                    origin << ": GPTQ в " << info.bits
+                           << " бит; читаются 2, "
+                              "4 и 8");
+      const JsonValue pack = quantization.find("pack_dtype");
+      LLM_CHECK_MSG(
+          !given(pack) || pack.text() == "int32",
+          origin << ": pack_dtype=\"" << pack.text() << "\", а читается int32");
+      LLM_CHECK_MSG(!truthy(quantization.find("is_marlin_format")),
+                    origin << ": формат Marlin упакован иначе");
+      const JsonValue dynamic = quantization.find("dynamic");
+      LLM_CHECK_MSG(!given(dynamic),
+                    origin << ": dynamic — свои bits и group_size у отдельных "
+                              "модулей; мы читаем одни на все");
+      // Смещение нулей. Старый формат (checkpoint_format="gptq", он же
+      // умолчание) хранит нули уменьшенными на единицу
+      // (qlinear_cuda_old.py: «zeros -= 1» при упаковке и «zeros + 1» при
+      // разворачивании); "gptq_v2" хранит как есть. Что v2 именно такой, взято
+      // из torch-ветки GPTQModel, где при разворачивании прибавления нет;
+      // функцию преобразования v1 -> v2 мы не читали.
+      const JsonValue ck = quantization.find("checkpoint_format");
+      const JsonValue fm = quantization.find("format");
+      std::string format = "gptq";
+      if (given(ck)) {
+        format = ck.text();
+      }
+      if (given(fm)) {
+        LLM_CHECK_MSG(!given(ck) || fm.text() == format,
+                      origin << ": checkpoint_format и format расходятся");
+        format = fm.text();
+      }
+      LLM_CHECK_MSG(
+          format == "gptq" || format == "gptq_v2",
+          origin << ": формат \"" << format << "\": читаются gptq и gptq_v2");
+      info.zero_minus_one = format == "gptq";
+    }
+    return;
+  }
+
+  // fp8 (DeepSeek): формат выложенных файлов V3 известен по памяти, а не по
+  // исходнику: веса E4M3, к каждой матрице — тензор <имя>_scale_inv формы
+  // (ceil(строк / B0), ceil(столбцов / B1)), и значение равно fp8 * scale_inv.
+  //
+  // activation_scheme="dynamic" говорит о том, что при выводе у них квантуются
+  // и активации. Мы считаем активации в float, и расхождение с настоящим
+  // выводом будет порядка шага решётки E4M3 на активациях; оно в README
+  // названо, а не скрыто.
+  static const char* const kFp8Keys[] = {
+      "quant_method", "fmt", "activation_scheme", "weight_block_size"};
+  known(kFp8Keys, sizeof(kFp8Keys) / sizeof(kFp8Keys[0]));
+  LLM_CHECK_MSG(method == "fp8", origin << ": quant_method=\"" << method
+                                        << "\", а читаются fp8, gptq и awq");
+  const JsonValue format = quantization.find("fmt");
+  LLM_CHECK_MSG(
+      !given(format) || format.text() == "e4m3",
+      origin << ": fmt=\"" << format.text() << "\", а читается только e4m3");
+  const JsonValue scheme = quantization.find("activation_scheme");
+  LLM_CHECK_MSG(!given(scheme) || scheme.text() == "dynamic",
+                origin << ": activation_scheme=\"" << scheme.text()
+                       << "\", а известен только dynamic");
+  const JsonValue block = quantization.find("weight_block_size");
+  LLM_CHECK_MSG(given(block) && block.is_array() && block.size() == 2 &&
+                    block.at(0).integer() > 0 && block.at(1).integer() > 0,
+                origin << ": weight_block_size должен быть парой "
+                          "положительных чисел; масштаб на тензор целиком или "
+                          "на строку мы не читаем");
+  result->quant.method = QuantMethod::kFp8;
+  result->fp8_block_rows = block.at(0).integer();
+  result->fp8_block_cols = block.at(1).integer();
+}
+
 HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
                         int64_t max_seq_len, bool v3, bool v32) {
   HfConfig result;
@@ -537,40 +706,7 @@ HfConfig parse_deepseek(const JsonValue& root, const std::string& origin,
   // квантуются и активации. Мы считаем активации в float, и расхождение с
   // настоящим выводом будет порядка шага решётки E4M3 на активациях; оно в
   // README названо, а не скрыто.
-  const JsonValue quantization = take("quantization_config");
-  if (given(quantization)) {
-    LLM_CHECK_MSG(quantization.is_object(),
-                  origin << ": quantization_config не объект");
-    for (std::size_t i = 0; i < quantization.size(); ++i) {
-      const std::string name = quantization.key_at(i);
-      LLM_CHECK_MSG(name == "quant_method" || name == "fmt" ||
-                        name == "activation_scheme" ||
-                        name == "weight_block_size",
-                    origin << ": в quantization_config поле \"" << name
-                           << "\", которого мы не разбираем");
-    }
-    LLM_CHECK_MSG(quantization.field("quant_method").text() == "fp8",
-                  origin << ": quant_method=\""
-                         << quantization.field("quant_method").text()
-                         << "\", а читается только fp8");
-    const JsonValue format = quantization.find("fmt");
-    LLM_CHECK_MSG(
-        !given(format) || format.text() == "e4m3",
-        origin << ": fmt=\"" << format.text() << "\", а читается только e4m3");
-    const JsonValue scheme = quantization.find("activation_scheme");
-    LLM_CHECK_MSG(!given(scheme) || scheme.text() == "dynamic",
-                  origin << ": activation_scheme=\"" << scheme.text()
-                         << "\", а известен только dynamic");
-    const JsonValue block = quantization.find("weight_block_size");
-    LLM_CHECK_MSG(
-        given(block) && block.is_array() && block.size() == 2 &&
-            block.at(0).integer() > 0 && block.at(1).integer() > 0,
-        origin << ": weight_block_size должен быть парой положительных "
-                  "чисел; масштаб на тензор целиком или на строку мы не "
-                  "читаем");
-    result.fp8_block_rows = block.at(0).integer();
-    result.fp8_block_cols = block.at(1).integer();
-  }
+  parse_quantization(take("quantization_config"), origin, &result);
 
   for (std::size_t i = 0; i < root.size(); ++i) {
     const std::string name = root.key_at(i);
@@ -621,13 +757,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     // уровня могло бы менять вычисление, и пропустить его молча нельзя.
     for (std::size_t i = 0; i < file_root.size(); ++i) {
       const std::string name = file_root.key_at(i);
-      const bool known = name == "model_type" || name == "architectures" ||
-                         name == "text_config" || name == "vision_config" ||
-                         name == "image_token_id" || name == "video_token_id" ||
-                         name == "vision_start_token_id" ||
-                         name == "vision_end_token_id" ||
-                         name == "vision_token_id" ||
-                         name == "tie_word_embeddings" || is_harmless(name);
+      const bool known =
+          name == "model_type" || name == "architectures" ||
+          name == "text_config" || name == "vision_config" ||
+          name == "image_token_id" || name == "video_token_id" ||
+          name == "vision_start_token_id" || name == "vision_end_token_id" ||
+          name == "vision_token_id" || name == "tie_word_embeddings" ||
+          name == "quantization_config" || is_harmless(name);
       LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
                                   << "\", которого мы не разбираем");
     }
@@ -882,6 +1018,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   result.fused_linear_projections = next;
+  // Квантование GPTQ/AWQ. У моделей с изображениями поле бывает и снаружи
+  // text_config.
+  parse_quantization(nested_text ? file_root.find("quantization_config")
+                                 : take("quantization_config"),
+                     origin, &result);
   if (family == Family::kQwen35 && !next) {
     const JsonValue mtp_layers = take("mtp_num_hidden_layers");
     result.mtp_modules_in_file = given(mtp_layers) ? mtp_layers.integer() : 1;
