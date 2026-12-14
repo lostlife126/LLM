@@ -695,6 +695,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   Family family = Family::kLlama;
   // Разреженный ли FFN. Признак отдельный; разбор у объявления Family.
   bool moe = false;
+  // Qwen3-Next: вычисление Qwen3.5 (гибрид линейного и полного внимания с
+  // вентилем), но поля описания у класса другие: как у Qwen2-MoE (шаг
+  // разреженных слоёв, норма весов роутера, список плотных слоёв), и
+  // проекции линейного слоя в файле слиты. Сравнение двух modeling-файлов
+  // показало, что классы внимания, нормировок и дельта-правила совпадают
+  // построчно.
+  bool next = false;
   if (model_type == "llama") {
     family = Family::kLlama;
   } else if (model_type == "qwen2") {
@@ -703,6 +710,10 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     family = Family::kQwen2;
   } else if (model_type == "qwen3") {
     family = Family::kQwen3;
+  } else if (model_type == "qwen3_next") {
+    family = Family::kQwen35;
+    moe = true;
+    next = true;
   } else if (model_type == "qwen3_5_text") {
     family = Family::kQwen35;
   } else if (model_type == "qwen2_moe") {
@@ -728,17 +739,19 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   } else if (model_type == "gemma3_text") {
     family = Family::kGemma3;
   } else {
-    LLM_CHECK_MSG(false,
-                  origin << ": model_type=\"" << model_type
-                         << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
-                            "(это же и Qwen2.5), \"qwen3\", "
-                            "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
-                            "\"qwen3_moe\", \"qwen3_5_moe_text\", а также "
-                            "\"gemma\", \"gemma2\" и \"gemma3_text\", а также "
-                            "\"deepseek_v2\" и \"deepseek_v3\". "
-                            "Другие семейства отличаются не только именами "
-                            "весов, и принять их по имени значило бы "
-                            "собрать не ту модель");
+    LLM_CHECK_MSG(
+        false,
+        origin
+            << ": model_type=\"" << model_type
+            << "\", а прочитать мы умеем \"llama\", \"qwen2\" "
+               "(это же и Qwen2.5), \"qwen3\", "
+               "\"qwen3_5_text\" и разреженные \"qwen2_moe\", "
+               "\"qwen3_moe\", \"qwen3_5_moe_text\", \"qwen3_next\", а также "
+               "\"gemma\", \"gemma2\" и \"gemma3_text\", а также "
+               "\"deepseek_v2\" и \"deepseek_v3\". "
+               "Другие семейства отличаются не только именами "
+               "весов, и принять их по имени значило бы "
+               "собрать не ту модель");
   }
 
   const JsonValue architectures =
@@ -776,7 +789,12 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // шириной эксперта; здесь поле не отмечается прочитанным намеренно — если
   // оно в файле есть, общая проверка в конце его отвергнет, и это правильно:
   // в описании этого семейства его быть не может.
-  if (!(family == Family::kQwen35 && moe)) {
+  if (next) {
+    // Ширина плотного FFN нужна слоям вне шага разреженных; умолчание класса
+    // (configuration_qwen3_next.py) — 5632.
+    const JsonValue dense_width = take("intermediate_size");
+    model.ffn_hidden = given(dense_width) ? dense_width.integer() : 5632;
+  } else if (!(family == Family::kQwen35 && moe)) {
     model.ffn_hidden = require("intermediate_size").integer();
   }
   model.norm_eps = static_cast<float>(require("rms_norm_eps").number());
@@ -863,7 +881,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     }
   }
 
-  if (family == Family::kQwen35) {
+  result.fused_linear_projections = next;
+  if (family == Family::kQwen35 && !next) {
     const JsonValue mtp_layers = take("mtp_num_hidden_layers");
     result.mtp_modules_in_file = given(mtp_layers) ? mtp_layers.integer() : 1;
     LLM_CHECK_MSG(result.mtp_modules_in_file >= 0,
@@ -1264,7 +1283,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     // только для файла, где поля опущены, а веса в таком случае всё равно не
     // сойдутся по форме — то есть ошибка будет видна, а не молчалива.
     const bool qwen2_moe = family == Family::kQwen2;
-    const bool qwen35_moe = family == Family::kQwen35;
+    const bool qwen35_moe = family == Family::kQwen35 && !next;
     LLM_CHECK_MSG(family != Family::kLlama,
                   origin << ": разреженного FFN у Llama не бывает");
 
@@ -1284,7 +1303,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                            << " — это два имени одного числа, и они "
                               "разошлись");
     }
-    const int64_t default_experts = qwen2_moe ? 60 : (qwen35_moe ? 256 : 128);
+    const int64_t default_experts =
+        next ? 512 : (qwen2_moe ? 60 : (qwen35_moe ? 256 : 128));
     if (given(experts)) {
       model.moe_experts = experts.integer();
     } else if (given(local_experts)) {
@@ -1299,11 +1319,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                             "блок без всяких условий");
 
     const JsonValue per_token = take("num_experts_per_tok");
-    model.moe_experts_per_token =
-        given(per_token) ? per_token.integer() : (qwen2_moe ? 4 : 8);
+    model.moe_experts_per_token = given(per_token)
+                                      ? per_token.integer()
+                                      : (next ? 10 : (qwen2_moe ? 4 : 8));
 
     const JsonValue expert_width = take("moe_intermediate_size");
-    const int64_t default_width = qwen2_moe ? 1408 : (qwen35_moe ? 512 : 768);
+    const int64_t default_width =
+        next ? 512 : (qwen2_moe ? 1408 : (qwen35_moe ? 512 : 768));
     model.moe_hidden =
         given(expert_width) ? expert_width.integer() : default_width;
 
@@ -1312,7 +1334,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     // условий (modeling_qwen2_moe.py:337, modeling_qwen3_5_moe.py:1000). А у
     // Qwen3-MoE его нет вовсе — в их блоке только роутер и эксперты
     // (modeling_qwen3_moe.py:271-275), — и поля такого их класс не объявляет.
-    if (qwen2_moe || qwen35_moe) {
+    if (qwen2_moe || qwen35_moe || next) {
       const JsonValue shared = take("shared_expert_intermediate_size");
       model.moe_shared_hidden =
           given(shared) ? shared.integer() : (qwen2_moe ? 5632 : 512);
@@ -1352,7 +1374,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                               "одном слое» не выражается");
 
       const JsonValue norm_topk = take("norm_topk_prob");
-      model.moe_normalize_weights = truthy(norm_topk);
+      // Умолчание класса Qwen3-Next — истина (configuration_qwen3_next.py),
+      // у Qwen2-MoE и Qwen3-MoE — ложь.
+      model.moe_normalize_weights = given(norm_topk) ? truthy(norm_topk) : next;
 
       // Список слоёв, которым разреженный FFN не достаётся, несмотря на шаг
       // (modeling_qwen3_moe.py:310-315). Пустой список — их значение по

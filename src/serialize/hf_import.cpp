@@ -646,6 +646,27 @@ Tensor permute_norm_weight(const Tensor& input, int64_t rotary, bool to_pairs) {
   return permute_channel_vector(input, 1, input.dim(0), rotary, to_pairs);
 }
 
+// Строки матрицы в заданном порядке: строка i результата — строка rows[i]
+// исходной. Нужна слитым проекциям Qwen3-Next, где выходные каналы перемешаны
+// по группам.
+Tensor gather_rows(const Tensor& input, const std::vector<int64_t>& rows,
+                   const std::string& name) {
+  LLM_CHECK_MSG(input.rank() == 2, name << ": ждали матрицу");
+  const int64_t columns = input.dim(1);
+  const Tensor source = input.contiguous();
+  Tensor out = Tensor::uninitialized(
+      Shape({static_cast<int64_t>(rows.size()), columns}));
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    LLM_CHECK_MSG(rows[i] >= 0 && rows[i] < input.dim(0),
+                  name << ": строка " << rows[i] << " вне матрицы из "
+                       << input.dim(0) << " строк");
+    for (int64_t c = 0; c < columns; ++c) {
+      out(static_cast<int64_t>(i), c) = source(rows[i], c);
+    }
+  }
+  return out;
+}
+
 // Имена чужой стороны. Собраны в одном месте не ради краткости: приставка
 // слоя линейного внимания у них другая, чем у полного, и перепутать их значит
 // получить «нет такого тензора» в лучшем случае и чужой тензор в худшем.
@@ -740,7 +761,27 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // У DeepSeek своя раскладка имён (внимание со скрытым представлением), и
   // общая проверка семейств её отвергает: она описывает только выразимое в
   // обе стороны, а запись DeepSeek не написана. Чтение — отдельно.
-  if (!shape.mla()) {
+  if (config.fused_linear_projections) {
+    // Qwen3-Next: модель та же, что у Qwen3.5 (признаки те же), но описание
+    // другое — с шагом разреженных слоёв, нормой весов роутера и широким
+    // плотным FFN, — и общая проверка «набор признаков = семейство» её
+    // отвергла бы. Здесь проверяется только то, что читать умеем.
+    LLM_CHECK_MSG(
+        shape.qk_norm && shape.zero_centered_norm &&
+            shape.attention_output_gate && shape.full_attention_period != 0 &&
+            !shape.mla() && !shape.dca() && !shape.mrope() &&
+            shape.sliding_window == 0 && shape.mtp_depth == 0 &&
+            !shape.moe_sigmoid_router && shape.moe_groups == 0 &&
+            shape.moe_shared_hidden > 0 && shape.moe_shared_gate,
+        "чтение весов: модель не того вида, что Qwen3-Next (нужны вентиль, "
+        "нулевой центр, линейные слои и общий эксперт с вентилем, без MLA, "
+        "DCA, окна и MTP)");
+    LLM_CHECK_MSG(shape.linear_v_heads() % shape.linear_k_heads() == 0,
+                  "чтение весов: голов значений "
+                      << shape.linear_v_heads() << " не кратно голов ключей "
+                      << shape.linear_k_heads()
+                      << ": проекции Qwen3-Next слиты по группам ключей");
+  } else if (!shape.mla()) {
     check_layout(shape, "чтение весов");
   }
   LLM_CHECK_MSG(shape.vocab_size == config.model.vocab_size &&
@@ -899,10 +940,83 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     if (kind == nn::LayerKind::kLinearAttention) {
       const std::string from = source + "linear_attn.";
       const std::string to = target + "linear_attention.";
-      for (std::size_t i = 0;
-           i < sizeof(kLinearTransposed) / sizeof(kLinearTransposed[0]); ++i) {
-        transposed(from + kLinearTransposed[i].theirs,
-                   to + kLinearTransposed[i].ours);
+      if (config.fused_linear_projections) {
+        // Слитые проекции Qwen3-Next. fix_query_key_value_ordering
+        // (modeling_qwen3_next.py:~690): выход in_proj_qkvz режется на группы
+        // по числу голов ключей, в группе подряд идут q (head_k_dim), k
+        // (head_k_dim), v и z (по голов-значений/групп * head_v_dim каждый);
+        // in_proj_ba — на те же группы, в каждой b, затем a (по
+        // голов-значений/групп). Наши матрицы раздельные: qkv — все q, все k,
+        // все v подряд, как у Qwen3.5, и отдельно z, b, a, с головами в
+        // естественном порядке (группа * голов-в-группе + номер).
+        const int64_t groups = shape.linear_k_heads();
+        const int64_t per_group = shape.linear_v_heads() / groups;
+        const int64_t dk = shape.linear_k_head_dim();
+        const int64_t dv = shape.linear_v_head_dim();
+        const int64_t block = 2 * dk + 2 * per_group * dv;
+        std::vector<int64_t> qkv_rows;
+        std::vector<int64_t> z_rows;
+        for (int64_t g = 0; g < groups; ++g) {
+          for (int64_t i = 0; i < dk; ++i) {
+            qkv_rows.push_back(g * block + i);
+          }
+        }
+        for (int64_t g = 0; g < groups; ++g) {
+          for (int64_t i = 0; i < dk; ++i) {
+            qkv_rows.push_back(g * block + dk + i);
+          }
+        }
+        for (int64_t g = 0; g < groups; ++g) {
+          for (int64_t i = 0; i < per_group * dv; ++i) {
+            qkv_rows.push_back(g * block + 2 * dk + i);
+            z_rows.push_back(g * block + 2 * dk + per_group * dv + i);
+          }
+        }
+        std::vector<int64_t> beta_rows;
+        std::vector<int64_t> decay_rows;
+        for (int64_t g = 0; g < groups; ++g) {
+          for (int64_t j = 0; j < per_group; ++j) {
+            beta_rows.push_back(g * 2 * per_group + j);
+            decay_rows.push_back(g * 2 * per_group + per_group + j);
+          }
+        }
+        const std::string qkvz = from + "in_proj_qkvz.weight";
+        const std::string ba = from + "in_proj_ba.weight";
+        const Tensor qkvz_value = read_float(qkvz);
+        const Tensor ba_value = read_float(ba);
+        LLM_CHECK_MSG(
+            qkvz_value.rank() == 2 && qkvz_value.dim(0) == groups * block &&
+                ba_value.rank() == 2 &&
+                ba_value.dim(0) == groups * 2 * per_group,
+            from << ": слитые проекции формы " << qkvz_value.shape() << " и "
+                 << ba_value.shape() << ", а по размерностям линейного "
+                 << "внимания ждали " << groups * block << " и "
+                 << groups * 2 * per_group << " строк");
+        const struct {
+          const Tensor* source;
+          const std::string* name;
+          const std::vector<int64_t>* rows;
+          const char* ours;
+        } pieces[4] = {{&qkvz_value, &qkvz, &qkv_rows, "qkv.weight"},
+                       {&qkvz_value, &qkvz, &z_rows, "gate.weight"},
+                       {&ba_value, &ba, &beta_rows, "beta.weight"},
+                       {&ba_value, &ba, &decay_rows, "decay.weight"}};
+        for (int i = 0; i < 4; ++i) {
+          copy_into(transpose_matrix(gather_rows(
+                        *pieces[i].source, *pieces[i].rows, *pieces[i].name)),
+                    find_parameter(&parameters, to + pieces[i].ours),
+                    *pieces[i].name, &report.values_copied);
+        }
+        used.push_back(qkvz);
+        used.push_back(ba);
+        transposed(from + "out_proj.weight", to + "output.weight");
+      } else {
+        for (std::size_t i = 0;
+             i < sizeof(kLinearTransposed) / sizeof(kLinearTransposed[0]);
+             ++i) {
+          transposed(from + kLinearTransposed[i].theirs,
+                     to + kLinearTransposed[i].ours);
+        }
       }
       for (std::size_t i = 0;
            i < sizeof(kLinearPlain) / sizeof(kLinearPlain[0]); ++i) {
