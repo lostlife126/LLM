@@ -44,24 +44,33 @@ struct GgufTensorInfo {
   std::vector<int64_t> dims;
   uint32_t type = 0;
   uint64_t offset = 0;  // от начала файла
+  // Число элементов: произведение измерений (1 у скаляра без измерений).
   int64_t numel() const;
 };
 
 class GgufFile {
  public:
+  // Читает заголовок, метаданные и перечень тензоров; сами значения тензоров
+  // не читаются (их отдаёт read). Нет файла или формат не наш — исключение с
+  // путём и причиной.
   static GgufFile load(const std::string& path);
 
   const std::string& path() const { return path_; }
   uint32_t version() const { return version_; }
 
+  // Есть ли такой ключ метаданных (например, "general.architecture").
   bool has(const std::string& key) const;
+  // Значение ключа как есть; нет ключа — исключение с именем.
   const GgufValue& value(const std::string& key) const;
   // Типизированный доступ: несоответствие вида — отказ с именем ключа.
   int64_t integer(const std::string& key) const;
+  // number принимает и вещественные, и целые значения (целое приводится к
+  // double); text — только строку.
   double number(const std::string& key) const;
   std::string text(const std::string& key) const;
 
   const std::vector<GgufTensorInfo>& tensors() const { return tensors_; }
+  // Описание тензора по имени или nullptr, если такого нет.
   const GgufTensorInfo* find(const std::string& name) const;
 
   // Тензор целиком во float, формой «с медленного к быстрому» (обратной

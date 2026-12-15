@@ -29,13 +29,22 @@
 
 namespace llm {
 
+// Многомерный массив float с шагами. Владеет хранилищем через счётчик ссылок,
+// поэтому копия Tensor дешёвая и делит данные с оригиналом: виды (reshape,
+// transpose, permute, slice, select, expand) тоже делят буфер, а независимую
+// копию делают clone() и contiguous() (если размещение не плотное). Изменять
+// содержимое через один из таких тензоров значит менять его у всех остальных.
+// Все элементы — float32; другие типы в проекте хранятся отдельными
+// структурами (core/fp8.h, core/int8.h, core/int4.h).
 class Tensor {
  public:
+  // Неопределённый тензор: без хранилища (см. defined()).
   Tensor() {}
 
   // Содержимое не определено: для буферов, которые тут же будут заполнены.
   static Tensor uninitialized(const Shape& shape);
   static Tensor zeros(const Shape& shape);
+  // Все элементы равны value.
   static Tensor full(const Shape& shape, float value);
 
   // Значения перечисляются в порядке плотного размещения. Нужно в тестах,
@@ -59,6 +68,8 @@ class Tensor {
   int64_t numel() const { return shape_.numel(); }
   bool empty() const { return numel() == 0; }
 
+  // Шаг по оси в элементах (не в байтах); отрицательная ось считается с
+  // конца.
   int64_t stride(int axis) const {
     return strides_[shape_.normalize_axis(axis)];
   }
@@ -81,11 +92,15 @@ class Tensor {
   float* data() { return data_; }
   const float* data() const { return data_; }
 
+  // Все элементы одним отрезком памяти — только для плотного размещения
+  // (иначе проверка падает): так тензор отдают ядрам, которым нужен массив.
   Span<float> flat();
   Span<const float> flat() const;
 
   // Доступ по индексам с учётом шагов. Для горячих циклов слишком медленно —
   // там берут data() и шаги напрямую, — но в тестах и при отладке незаменим.
+  // Число индексов обязано равняться рангу (проверяется всегда); выход
+  // индекса за пределы оси ловится только в отладочной сборке (LLM_DCHECK).
   float& operator()(int64_t i0);
   float& operator()(int64_t i0, int64_t i1);
   float& operator()(int64_t i0, int64_t i1, int64_t i2);
@@ -95,6 +110,8 @@ class Tensor {
   const float& operator()(int64_t i0, int64_t i1, int64_t i2) const;
   const float& operator()(int64_t i0, int64_t i1, int64_t i2, int64_t i3) const;
 
+  // То же, что operator(), для рангов, которых нет среди перегрузок выше, и для
+  // индекса, собранного во время работы.
   float& at(const std::vector<int64_t>& index);
   const float& at(const std::vector<int64_t>& index) const;
 
@@ -130,6 +147,8 @@ class Tensor {
   // Всегда новая плотная копия.
   Tensor clone() const;
 
+  // Записывает value во все элементы вида (с учётом шагов), а не только в
+  // плотную часть буфера; затрагивает всех, кто делит буфер с этим тензором.
   void fill(float value);
   void zero() { fill(0.0f); }
 
@@ -147,6 +166,8 @@ class Tensor {
                storage_->nbytes();
   }
 
+  // Лежат ли оба тензора в одном буфере (например, вид и его источник). Нужно
+  // тестам, чтобы убедиться, что операция не скопировала данные.
   bool shares_storage_with(const Tensor& other) const {
     return storage_ && storage_ == other.storage_;
   }

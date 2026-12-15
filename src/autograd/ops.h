@@ -22,25 +22,47 @@ namespace llm {
 namespace autograd {
 
 // --- Поэлементные, с растяжением по правилам numpy ---
-Var add(const Var& a, const Var& b);
-Var sub(const Var& a, const Var& b);
-Var mul(const Var& a, const Var& b);
-Var div(const Var& a, const Var& b);
+//
+// Формы выравниваются справа; ось размера 1 растягивается до размера другого
+// операнда. Обратный проход растяжение учитывает сам: градиент операнда,
+// который растягивали, суммируется по размноженным осям (как у expand).
+Var add(const Var& a, const Var& b);  // a + b
+Var sub(const Var& a, const Var& b);  // a - b
+Var mul(const Var& a, const Var& b);  // a * b поэлементно (не матрично)
+Var div(const Var& a, const Var& b);  // a / b поэлементно
 
-Var add_scalar(const Var& input, float scalar);
-Var mul_scalar(const Var& input, float scalar);
-Var neg(const Var& input);
+// Операции с числом: форма сохраняется, скаляр градиента не получает (он не
+// узел графа).
+Var add_scalar(const Var& input, float scalar);  // x + scalar
+Var mul_scalar(const Var& input, float scalar);  // x * scalar
+// Одноместные поэлементные функции. Градиент exp и sqrt берётся через
+// сохранённый ВЫХОД, а не вход, чтобы не пересчитывать функцию; у log и sqrt
+// область определения та же, что у math.h: на нуле и отрицательных значениях
+// получится бесконечность или NaN, и защиты от этого здесь нет (там, где она
+// нужна, есть sqrt_bounded, см. autograd/nn.h).
+Var neg(const Var& input);  // -x
 Var exp(const Var& input);
-Var log(const Var& input);
+Var log(const Var& input);  // натуральный логарифм
 Var sqrt(const Var& input);
 
 // --- Редукции ---
+//
+// axes — какие оси свернуть (отрицательные считаются с конца); keepdim = true
+// оставляет их с размером 1, так результат можно сразу вычитать из входа или
+// делить на него, не меняя форму. Обратный проход размножает градиент по
+// свёрнутым осям.
 Var sum(const Var& input, const std::vector<int>& axes, bool keepdim);
 Var mean(const Var& input, const std::vector<int>& axes, bool keepdim);
-Var sum_all(const Var& input);
-Var mean_all(const Var& input);
+Var sum_all(const Var& input);  // сумма всех элементов, результат — скаляр
+Var mean_all(const Var& input);  // среднее всех элементов, результат — скаляр
 
 // --- Матричное умножение ---
+//
+// Последние две оси — матрица. Допустимы формы (m, k) x (k, n); (b, m, k) x
+// (k, n) (один вес на весь батч — так считаются линейные слои); (b, m, k) x
+// (b, k, n) (своя матрица на элемент батча — так считается внимание) и
+// (m, k) x (b, k, n). Градиент по общему весу суммируется по оси батча.
+// Разбор и транспонированные виды — в ops/matmul.h.
 Var matmul(const Var& a, const Var& b);
 
 // --- Изменение формы: значения те же, меняется только их описание ---
@@ -50,9 +72,15 @@ Var reshape(const Var& input, const Shape& shape);
 // по размноженным осям: если элемент поучаствовал в ста позициях, обратно на
 // него приходит сумма ста градиентов.
 Var expand(const Var& input, const Shape& shape);
+// Меняет две оси местами (вид, без копирования).
 Var transpose(const Var& input, int axis_a, int axis_b);
+// Произвольная перестановка осей: order[i] — какая ось входа становится i-й.
 Var permute(const Var& input, const std::vector<int>& order);
+// Непрерывный отрезок по оси: count элементов, начиная с start; ранг
+// сохраняется. Обратный проход кладёт градиент на своё место, остальное нули.
 Var slice(const Var& input, int axis, int64_t start, int64_t count);
+// Склейка по оси axis; остальные оси у всех частей обязаны совпадать.
+// Обратный проход режет градиент на куски по длинам частей.
 Var cat(const std::vector<Var>& parts, int axis);
 
 // --- Выбор строк по индексам ---

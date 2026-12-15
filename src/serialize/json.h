@@ -65,6 +65,8 @@ class JsonDocument {
   // цепочка из миллиона открывающих скобок иначе снесла бы стек.
   static JsonDocument parse(StrView text);
 
+  // Корневое значение документа. Ручка ссылается на документ: он обязан жить,
+  // пока ручкой пользуются.
   JsonValue root() const;
 
  private:
@@ -78,7 +80,10 @@ class JsonValue {
  public:
   JsonValue() : document_(nullptr), index_(0) {}
 
+  // Вид значения: null, bool, число, строка, массив или объект.
   JsonKind kind() const;
+  // Указывает ли ручка на узел. Неопределённая — «поля нет» (её возвращает
+  // find); null в документе — определённая ручка с видом kNull.
   bool defined() const { return document_ != nullptr; }
 
   bool is_null() const { return kind() == JsonKind::kNull; }
@@ -88,6 +93,7 @@ class JsonValue {
   bool is_array() const { return kind() == JsonKind::kArray; }
   bool is_object() const { return kind() == JsonKind::kObject; }
 
+  // Значения скалярных видов; вызов для другого вида — исключение.
   bool boolean() const;
   double number() const;
 
@@ -111,6 +117,7 @@ class JsonValue {
 
   // Имя и значение поля объекта по номеру — для обхода целиком.
   std::string key_at(std::size_t index) const;
+  // Номер отсчитывается в порядке полей в файле.
   JsonValue value_at(std::size_t index) const;
 
   // Поле объекта по имени. find возвращает неопределённую ручку, если поля
@@ -126,6 +133,7 @@ class JsonValue {
   JsonValue(const JsonDocument* document, std::size_t index)
       : document_(document), index_(index) {}
 
+  // Узел плоского массива документа, на который указывает ручка.
   const JsonDocument::Node& node() const;
 
   const JsonDocument* document_;

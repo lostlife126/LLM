@@ -71,6 +71,7 @@ struct SafeTensorEntry {
   // Вычисляемый тензор (см. SafeTensors::with_replaced): в файле его нет.
   bool synthetic = false;
 
+  // Число элементов: произведение формы.
   int64_t numel() const;
 };
 
@@ -141,6 +142,7 @@ class SafeTensors {
   const std::vector<SafeTensorEntry>& entries() const { return entries_; }
   std::size_t size() const { return entries_.size(); }
 
+  // Есть ли тензор с таким именем в наборе (линейный поиск по заголовкам).
   bool has(const std::string& name) const;
 
   // Тип тензора в файле. Нужен читателю модели, которому от него зависит,
@@ -189,6 +191,8 @@ class SafeTensors {
   // Разбирает заголовок одного файла и добавляет его тензоры к набору.
   void append_file(const std::string& path);
 
+  // Запись о тензоре по имени; нет такого — исключение с первыми восемью
+  // именами из файла.
   const SafeTensorEntry& entry(const std::string& name) const;
 
   // Читает count значений тензора, начиная с first-го, в destination как float.
@@ -213,10 +217,14 @@ class SafeTensors {
 // Преобразования половинной точности. Вынесены наружу ради тестов: ошибка
 // здесь портит все веса разом и притом незаметно — числа остаются
 // правдоподобными.
+// bfloat16 -> float: старшие 16 бит float32, расширение без округления.
 float bf16_to_float(uint16_t bits);
+// IEEE half -> float, включая субнормальные, бесконечности и NaN.
 float f16_to_float(uint16_t bits);
 
+// Размер одного элемента типа в файле в байтах.
 std::size_t dtype_size(SafeDtype dtype);
+// Имя типа, как оно написано в заголовке файла (для сообщений об ошибках).
 const char* dtype_name(SafeDtype dtype);
 
 }  // namespace serialize

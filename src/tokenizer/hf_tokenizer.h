@@ -53,7 +53,11 @@ struct HfAddedToken {
 
 class HfTokenizer {
  public:
+  // Читает tokenizer.json формата HuggingFace (BPE либо символьный режим).
+  // Незнакомая модель, нормализатор или предтокенизатор — отказ с указанием,
+  // а не молчаливое «похоже»: иное разбиение текста — другой вход модели.
   static HfTokenizer load(const std::string& path);
+  // То же из готового текста; origin идёт в сообщения об ошибках.
   static HfTokenizer parse(const std::string& text, const std::string& origin);
 
   // Текст -> номера токенов. Особые токены сами не добавляются: шаблон
@@ -65,6 +69,7 @@ class HfTokenizer {
   // теряет, поэтому decode(encode(x)) == x для любого x.
   std::string decode(const std::vector<int32_t>& ids) const;
 
+  // Число токенов, включая добавленные (added_tokens).
   int64_t vocab_size() const {
     return static_cast<int64_t>(id_to_token_.size());
   }
@@ -77,6 +82,7 @@ class HfTokenizer {
 
   PretokenizeRule rule() const { return rule_; }
   bool add_prefix_space() const { return add_prefix_space_; }
+  // Добавленные токены из файла (<bos>, <pad> и подобные), с признаком special.
   const std::vector<HfAddedToken>& added_tokens() const {
     return added_tokens_;
   }
@@ -96,6 +102,8 @@ class HfTokenizer {
   }
 
  private:
+  // Строит таблицу «байт -> символ» байтового BPE из GPT-2: печатные байты
+  // отображаются в себя, остальные — в символы с U+0100 по порядку.
   void build_byte_alphabet();
 
   // Всё, что в tokenizer.json лежит вокруг модели, для символьного режима:
@@ -111,6 +119,9 @@ class HfTokenizer {
 
   void encode_sentencepiece(const std::string& piece,
                             std::vector<int32_t>* out) const;
+  // Обратное преобразование символьного режима: записи токенов склеиваются,
+  // подряд идущие байтовые токены собираются в UTF-8 (неверный ряд — по «�»
+  // на байт; как делает так их код, мы не читали).
   std::string decode_sentencepiece(const std::vector<int32_t>& ids) const;
 
   // Слияния по очереди приоритетов: кусок здесь — весь текст, и квадратичный

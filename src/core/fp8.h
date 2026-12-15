@@ -50,10 +50,12 @@ constexpr Fp8Format kFp8E5M2 = {5, 2, true};
 
 namespace fp8_detail {
 
+// Смещение порядка, как у IEEE: 2^(e-1) - 1 (7 у E4M3, 15 у E5M2).
 inline int bias(const Fp8Format& format) {
   return (1 << (format.exponent_bits - 1)) - 1;
 }
 
+// Наибольшее значение поля порядка, все единицы: у E4M3 — 15, у E5M2 — 31.
 inline int max_exponent_field(const Fp8Format& format) {
   return (1 << format.exponent_bits) - 1;
 }
@@ -64,6 +66,7 @@ inline int top_normal_field(const Fp8Format& format) {
                              : max_exponent_field(format);
 }
 
+// Мантисса наибольшего конечного значения при верхнем порядке (см. внутри).
 inline uint32_t top_mantissa(const Fp8Format& format) {
   const uint32_t all_ones = (1u << format.mantissa_bits) - 1u;
   // У формата без бесконечности верхний код мантиссы при верхнем порядке
@@ -76,6 +79,9 @@ inline int mantissa_shift(const Fp8Format& format) {
   return 23 - format.mantissa_bits;
 }
 
+// Код NaN с заданным знаком: у формата с бесконечностью (E5M2) — порядок из
+// единиц и ненулевая мантисса (здесь 1), у формата без неё (E4M3) — порядок и
+// мантисса из одних единиц.
 inline uint8_t nan_code(const Fp8Format& format, uint32_t sign) {
   const uint32_t field = static_cast<uint32_t>(max_exponent_field(format));
   const uint32_t mantissa =
@@ -84,6 +90,9 @@ inline uint8_t nan_code(const Fp8Format& format, uint32_t sign) {
                               mantissa);
 }
 
+// Код наибольшего конечного значения со знаком. Им кодируется всё, что не
+// помещается в диапазон формата: преобразование насыщает, а не уходит в
+// бесконечность или NaN.
 inline uint8_t saturated_code(const Fp8Format& format, uint32_t sign) {
   return static_cast<uint8_t>(sign |
                               (static_cast<uint32_t>(top_normal_field(format))

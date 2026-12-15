@@ -46,12 +46,19 @@ class Bpe {
   // kFirstMergeToken, то есть словарь вообще без слияний.
   static Bpe train(StrView text, int32_t vocab_size, bool verbose);
 
+  // Размер словаря: 259 зарезервированных номеров (байты и спецтокены) плюс
+  // число выученных слияний.
   int32_t vocab_size() const {
     return kFirstMergeToken + static_cast<int32_t>(merges_.size());
   }
   int32_t merge_count() const { return static_cast<int32_t>(merges_.size()); }
 
+  // Текст -> номера токенов: предтокенизация на куски (pre_tokenize), внутри
+  // каждого куска — байты и слияния по рангу. Спецтокены сами не добавляются
+  // (ни kBos, ни kEos): их ставит вызывающий.
   std::vector<int32_t> encode(StrView text) const;
+  // Номера -> байты текста; спецтокены не дают байт. decode(encode(x)) == x для
+  // любого x, потому что токены — это байты, а слияния ничего не теряют.
   std::string decode(const std::vector<int32_t>& ids) const;
 
   // Байты, которые обозначает токен. У спецтокенов их нет: они управляющие и
@@ -61,6 +68,8 @@ class Bpe {
   // Читаемое представление токена для отладки и вывода словаря.
   std::string token_debug_string(int32_t id) const;
 
+  // Сохраняет и читает словарь (список слияний в порядке обучения: ранг —
+  // это номер строки). Читающий проверяет файл и падает на чужом формате.
   void save(const std::string& path) const;
   static Bpe load(const std::string& path);
 
@@ -77,7 +86,11 @@ class Bpe {
     int32_t right;
   };
 
+  // Пересобирает таблицу «пара -> ранг» из списка слияний (ранг — индекс в
+  // списке); зовётся после обучения и после чтения из файла.
   void rebuild_lookup();
+  // Применяет слияния к одному куску на месте: пока есть пара с известным
+  // рангом, склеивается пара с наименьшим рангом (обучение шло в этом порядке).
   void apply_merges(std::vector<int32_t>* symbols) const;
 
   std::vector<Merge> merges_;  // в порядке обучения: индекс это ранг

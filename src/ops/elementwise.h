@@ -18,14 +18,22 @@
 namespace llm {
 namespace ops {
 
-Tensor add(const Tensor& a, const Tensor& b);
-Tensor sub(const Tensor& a, const Tensor& b);
-Tensor mul(const Tensor& a, const Tensor& b);
-Tensor div(const Tensor& a, const Tensor& b);
+// Бинарные поэлементные операции с растяжением по правилам numpy: формы
+// выравниваются справа, ось размера 1 растягивается. Результат — новый
+// плотный тензор.
+Tensor add(const Tensor& a, const Tensor& b);  // a + b
+Tensor sub(const Tensor& a, const Tensor& b);  // a - b
+Tensor mul(const Tensor& a, const Tensor& b);  // a * b
+Tensor div(const Tensor& a, const Tensor& b);  // a / b
 
-Tensor add_scalar(const Tensor& input, float scalar);
-Tensor mul_scalar(const Tensor& input, float scalar);
+// Операции с числом: результат той же формы.
+Tensor add_scalar(const Tensor& input, float scalar);  // x + scalar
+Tensor mul_scalar(const Tensor& input, float scalar);  // x * scalar
 
+// Одноместные: -x, e^x, ln x, sqrt x — std::exp, std::log и std::sqrt из
+// libm. exp и log поэтому могут отличаться в последнем бите между системами;
+// ядра softmax и активаций считают свою экспоненту без libm (ops::exp_array),
+// и поэтому их результат от системы не зависит, а эти функции — для остального.
 Tensor neg(const Tensor& input);
 Tensor exp(const Tensor& input);
 Tensor log(const Tensor& input);

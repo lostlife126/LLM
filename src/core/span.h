@@ -41,6 +41,7 @@ class Span {
     return data_[index];
   }
 
+  // Первый и последний элемент; пустой отрезок — ошибка (в отладочной сборке).
   T& front() const {
     LLM_DCHECK_GT(size_, static_cast<std::size_t>(0));
     return data_[0];
@@ -54,11 +55,13 @@ class Span {
   T* begin() const { return data_; }
   T* end() const { return data_ + size_; }
 
+  // Хвост отрезка с offset-го элемента; offset не больше размера.
   Span<T> subspan(std::size_t offset) const {
     LLM_DCHECK_LE(offset, size_);
     return Span<T>(data_ + offset, size_ - offset);
   }
 
+  // Отрезок из count элементов с offset-го; обязан помещаться в исходный.
   Span<T> subspan(std::size_t offset, std::size_t count) const {
     LLM_DCHECK_LE(offset, size_);
     LLM_DCHECK_LE(count, size_ - offset);
@@ -71,6 +74,8 @@ class Span {
 };
 
 template <typename T>
+// Отрезок на весь вектор (без копирования; указатель держит вектор: изменение
+// его размера делает отрезок недействительным).
 Span<T> make_span(std::vector<T>& vec) {
   return Span<T>(vec.data(), vec.size());
 }
