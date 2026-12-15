@@ -513,6 +513,16 @@ struct SharedKv {
   bool defined = false;
 };
 
+// Память энкодера для перекрёстного внимания декодера: выход энкодера
+// (batch, длина, cross_attention_width). cache — ключи и значения памяти по
+// слоям: считаются при первом обращении и дальше берутся готовыми, чтобы шаг
+// генерации не пересчитывал всю память. Заполняется только при выключенной
+// ленте (градиент через сохранённое не идёт).
+struct CrossMemory {
+  autograd::Var states;
+  mutable std::vector<SharedKv> cache;
+};
+
 // Источники общего KV по виду внимания: со скользящим окном и без.
 struct SharedKvSlots {
   SharedKv windowed;
@@ -588,6 +598,29 @@ class Attention {
   // побитово тот же, что до появления растяжения.
   std::vector<double> rope_frequencies_;
   float rope_magnitude_ = 1.0f;
+};
+
+// Перекрёстное внимание (T5Gemma): запросы из потока, ключи и значения из
+// памяти энкодера. Без поворота позиций и без маски; масштаб и предел логитов —
+// как у самовнимания слоя.
+class CrossAttention {
+ public:
+  CrossAttention() {}
+  CrossAttention(const ModelConfig& config, Rng* rng,
+                 WeightStorage storage = WeightStorage::kFloat);
+
+  autograd::Var forward(const autograd::Var& input, const CrossMemory& memory,
+                        int64_t layer) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out,
+               Prepared prepared = Prepared::kRelease);
+  void freeze();
+
+ private:
+  ModelConfig config_;
+  Linear query_;
+  Linear key_;
+  Linear value_;
+  Linear output_;
 };
 
 // FFN: либо SwiGLU, либо обычный двухматричный слой с GELU.
@@ -989,7 +1022,8 @@ class Block {
                         RouterTrace* trace = nullptr,
                         const MropePositions* mrope = nullptr,
                         IndexTrace* index_trace = nullptr,
-                        const AttentionReachPtr& reach = nullptr) const;
+                        const AttentionReachPtr& reach = nullptr,
+                        const CrossMemory* memory = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -1029,6 +1063,11 @@ class Block {
   // в параметры не попадают.
   Norm attention_post_norm_;
   Norm mlp_post_norm_;
+  // Перекрёстное внимание декодера и его две нормировки (до и после подслоя);
+  // заводятся только при cross_attention_width > 0.
+  CrossAttention cross_attention_;
+  Norm cross_norm_;
+  Norm cross_post_norm_;
   // Заведены оба, но веса получает только тот, чей вид выбран: у второго
   // проекции остаются пустыми и в параметры не попадают. Так проще, чем
   // указатель с владением, а памяти пустой слой не занимает.
@@ -1099,7 +1138,8 @@ class Model {
                               RouterTrace* trace = nullptr,
                               const MropePositions* mrope = nullptr,
                               IndexTrace* index_trace = nullptr,
-                              const ImageFeatures* images = nullptr) const;
+                              const ImageFeatures* images = nullptr,
+                              const CrossMemory* memory = nullptr) const;
 
   // Логиты (batch, seq, vocab) для входа с изображениями: строки эмбеддингов
   // на позициях images->positions заменяются векторами зрительной башни (см.
@@ -1148,7 +1188,8 @@ class Model {
                         int64_t seq, int64_t position_offset = 0,
                         KvCache* cache = nullptr, ForwardStats* stats = nullptr,
                         RouterTrace* trace = nullptr,
-                        const MropePositions* mrope = nullptr) const;
+                        const MropePositions* mrope = nullptr,
+                        const CrossMemory* memory = nullptr) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).

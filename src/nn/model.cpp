@@ -930,6 +930,110 @@ void Attention::collect(const std::string& prefix,
   output_.collect(prefix + ".output", out, prepared);
 }
 
+CrossAttention::CrossAttention(const ModelConfig& config, Rng* rng,
+                               WeightStorage storage)
+    : config_(config) {
+  LLM_CHECK_MSG(config.cross_attention(),
+                "перекрёстное внимание без ширины памяти");
+  query_ = Linear(config.d_model, config.query_width(), config.init_std, rng,
+                  false, storage);
+  key_ = Linear(config.cross_attention_width, config.kv_dim(), config.init_std,
+                rng, false, storage);
+  value_ = Linear(config.cross_attention_width, config.kv_dim(),
+                  config.init_std, rng, false, storage);
+  output_ = Linear(config.attention_dim(), config.d_model,
+                   residual_init_std(config), rng, false, storage);
+}
+
+void CrossAttention::collect(const std::string& prefix,
+                             std::vector<NamedParameter>* out,
+                             Prepared prepared) {
+  query_.collect(prefix + ".query", out, prepared);
+  key_.collect(prefix + ".key", out, prepared);
+  value_.collect(prefix + ".value", out, prepared);
+  output_.collect(prefix + ".output", out, prepared);
+}
+
+void CrossAttention::freeze() {
+  query_.freeze();
+  key_.freeze();
+  value_.freeze();
+  output_.freeze();
+}
+
+Var CrossAttention::forward(const Var& input, const CrossMemory& memory,
+                            int64_t layer) const {
+  LLM_CHECK_MSG(input.shape().rank() == 3,
+                "перекрёстное внимание ждёт (батч, позиция, канал), получено "
+                    << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t heads = config_.n_heads;
+  const int64_t kv_heads = config_.n_kv_heads;
+  const int64_t head_dim = config_.head_dim();
+  LLM_CHECK_MSG(
+      memory.states.value().defined() && memory.states.shape().rank() == 3 &&
+          memory.states.shape().dim(0) == batch &&
+          memory.states.shape().dim(2) == config_.cross_attention_width,
+      "память энкодера " << (memory.states.value().defined()
+                                 ? memory.states.shape()
+                                 : Shape({0}))
+                         << ", ждали (" << batch << ", длина, "
+                         << config_.cross_attention_width << ")");
+  const int64_t length = memory.states.shape().dim(1);
+
+  const auto split = [&](const Var& x, int64_t n, int64_t h) {
+    return autograd::permute(
+        autograd::reshape(x, Shape({batch, n, h, head_dim})), {0, 2, 1, 3});
+  };
+  Var queries = split(query_.forward(input), seq, heads);
+  Var keys;
+  Var values;
+  const bool cacheable = !autograd::grad_enabled();
+  if (cacheable && layer < static_cast<int64_t>(memory.cache.size()) &&
+      memory.cache[static_cast<std::size_t>(layer)].defined) {
+    keys = memory.cache[static_cast<std::size_t>(layer)].keys;
+    values = memory.cache[static_cast<std::size_t>(layer)].values;
+  } else {
+    keys = split(key_.forward(memory.states), length, kv_heads);
+    values = split(value_.forward(memory.states), length, kv_heads);
+    if (cacheable) {
+      if (static_cast<int64_t>(memory.cache.size()) <= layer) {
+        memory.cache.resize(static_cast<std::size_t>(layer) + 1);
+      }
+      SharedKv& slot = memory.cache[static_cast<std::size_t>(layer)];
+      slot.keys = keys;
+      slot.values = values;
+      slot.defined = true;
+    }
+  }
+  keys = repeat_kv(keys, batch, kv_heads, config_.heads_per_kv(), length,
+                   head_dim);
+  values = repeat_kv(values, batch, kv_heads, config_.heads_per_kv(), length,
+                     head_dim);
+  queries = autograd::reshape(queries, Shape({batch * heads, seq, head_dim}));
+  keys = autograd::reshape(keys, Shape({batch * heads, length, head_dim}));
+  values = autograd::reshape(values, Shape({batch * heads, length, head_dim}));
+
+  // Масштаб и предел логитов — те же, что у самовнимания (как у них:
+  // T5GemmaCrossAttention берёт scaling и softcap из той же конфигурации);
+  // маски нет, память видна целиком.
+  const float scale = config_.attention_scale();
+  Var scores = autograd::matmul(queries, autograd::transpose(keys, -2, -1));
+  float softmax_scale = scale;
+  if (config_.attn_logit_softcap > 0.0f) {
+    scores = autograd::softcap(scores, scale, config_.attn_logit_softcap);
+    softmax_scale = 1.0f;
+  }
+  const Var weights =
+      autograd::softmax(autograd::mul_scalar(scores, softmax_scale));
+  Var result = autograd::matmul(weights, values);
+  result = autograd::reshape(result, Shape({batch, heads, seq, head_dim}));
+  result = autograd::permute(result, {0, 2, 1, 3});
+  result = autograd::reshape(result, Shape({batch, seq, heads * head_dim}));
+  return output_.forward(result);
+}
+
 LatentAttention::LatentAttention(const ModelConfig& config, Rng* rng,
                                  WeightStorage storage)
     : config_(config) {
@@ -2698,6 +2802,10 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
     // получают одни и те же веса у всех прочих слоёв.
     attention_post_norm_ = Norm(config, rng);
     mlp_post_norm_ = Norm(config, rng);
+    if (config.cross_attention()) {
+      cross_norm_ = Norm(config, rng);
+      cross_post_norm_ = Norm(config, rng);
+    }
   }
   // Генератор тратится только на тот вид смешивания, который выбран. Это не
   // экономия: веса рисуются подряд, и если бы заводились оба, поток
@@ -2714,6 +2822,9 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
     latent_attention_ = LatentAttention(config, rng, storage);
   } else {
     attention_ = Attention(config, rng, storage, config.layer_shares_kv(layer));
+  }
+  if (config.cross_attention()) {
+    cross_attention_ = CrossAttention(config, rng, storage);
   }
   // Та же причина, что и у смешивания позиций: веса рисуются подряд, и если
   // заводить оба вида FFN, поток случайных чисел зависел бы от существования
@@ -2825,9 +2936,16 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats, RouterTrace* trace,
                    const MropePositions* mrope, IndexTrace* index_trace,
-                   const AttentionReachPtr& reach) const {
+                   const AttentionReachPtr& reach,
+                   const CrossMemory* memory) const {
   LLM_CHECK_MSG(!config_.gemma3n(),
                 "слой Gemma 3n работает с потоками AltUp: forward_streams");
+  LLM_CHECK_MSG((memory != nullptr) == config_.cross_attention(),
+                (config_.cross_attention()
+                     ? "декодеру с перекрёстным вниманием нужна память "
+                       "энкодера"
+                     : "память энкодера передана модели без перекрёстного "
+                       "внимания"));
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
@@ -2856,8 +2974,17 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
-    const Var after_attention =
+    Var after_attention =
         autograd::add(input, dropout(attended, config_.dropout));
+    if (config_.cross_attention()) {
+      // Подслой между самовниманием и FFN (T5GemmaDecoderLayer): нормировка,
+      // перекрёстное внимание, нормировка, остаток.
+      Var crossed = cross_attention_.forward(
+          cross_norm_.forward(after_attention), *memory, layer);
+      crossed = cross_post_norm_.forward(crossed);
+      after_attention =
+          autograd::add(after_attention, dropout(crossed, config_.dropout));
+    }
     Var transformed =
         feed_forward(mlp_norm_.forward(after_attention), stats, trace);
     if (config_.sandwich_norm) {
@@ -2879,6 +3006,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
 void Block::enable_lora(const LoraConfig& config, Rng* rng) {
   LLM_CHECK_MSG(!config_.gemma3n(),
                 "дообучение адаптерами для слоёв Gemma 3n не описано");
+  LLM_CHECK_MSG(!config_.cross_attention(),
+                "дообучение адаптерами для перекрёстного внимания не описано");
   // Адаптеры описаны для проекций обычного внимания и плотного FFN; у
   // линейного слоя и у экспертов другие проекции, и натягивать на них те же
   // имена значило бы обещать то, чего не проверяли.
@@ -2910,6 +3039,11 @@ void Block::freeze() {
     attention_post_norm_.freeze();
     mlp_post_norm_.freeze();
   }
+  if (config_.cross_attention()) {
+    cross_norm_.freeze();
+    cross_post_norm_.freeze();
+    cross_attention_.freeze();
+  }
   if (kind_ == LayerKind::kLinearAttention) {
     if (config_.linear_kind == LinearKind::kRgLru) {
       rg_lru_.freeze();
@@ -2935,6 +3069,8 @@ void Block::update_router_bias(const std::vector<float>& assignments,
 }
 
 void Block::pack_half() {
+  LLM_CHECK_MSG(!config_.cross_attention(),
+                "упаковка весов для перекрёстного внимания не описана");
   if (kind_ == LayerKind::kLinearAttention) {
     if (config_.linear_kind == LinearKind::kRgLru) {
       rg_lru_.pack_half();
@@ -2954,6 +3090,8 @@ void Block::pack_half() {
 }
 
 int64_t Block::pack_int8() {
+  LLM_CHECK_MSG(!config_.cross_attention(),
+                "упаковка весов для перекрёстного внимания не описана");
   int64_t bytes = kind_ == LayerKind::kLinearAttention
                       ? (config_.linear_kind == LinearKind::kRgLru
                              ? rg_lru_.pack_int8()
@@ -2965,6 +3103,8 @@ int64_t Block::pack_int8() {
 }
 
 int64_t Block::pack_int4() {
+  LLM_CHECK_MSG(!config_.cross_attention(),
+                "упаковка весов для перекрёстного внимания не описана");
   // Те же матрицы, что у pack_int8 (разбор — там).
   int64_t bytes = kind_ == LayerKind::kLinearAttention
                       ? (config_.linear_kind == LinearKind::kRgLru
@@ -2992,6 +3132,11 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
     latent_attention_.collect(prefix + ".attention", out, prepared);
   } else {
     attention_.collect(prefix + ".attention", out, prepared);
+  }
+  if (config_.cross_attention()) {
+    cross_norm_.collect(prefix + ".cross_norm", out);
+    cross_attention_.collect(prefix + ".cross_attention", out, prepared);
+    cross_post_norm_.collect(prefix + ".cross_post_norm", out);
   }
   mlp_norm_.collect(prefix + ".mlp_norm", out);
   if (config_.sandwich_norm) {
@@ -3128,9 +3273,11 @@ Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
 
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache, ForwardStats* stats,
-                   RouterTrace* trace, const MropePositions* mrope) const {
+                   RouterTrace* trace, const MropePositions* mrope,
+                   const CrossMemory* memory) const {
   return output_logits(hidden_states(ids, batch, seq, position_offset, cache,
-                                     stats, trace, mrope));
+                                     stats, trace, mrope, nullptr, nullptr,
+                                     memory));
 }
 
 Var Model::forward_with_images(const std::vector<int32_t>& ids, int64_t batch,
@@ -3146,7 +3293,8 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                          int64_t seq, int64_t position_offset, KvCache* cache,
                          ForwardStats* stats, RouterTrace* trace,
                          const MropePositions* mrope, IndexTrace* index_trace,
-                         const ImageFeatures* images) const {
+                         const ImageFeatures* images,
+                         const CrossMemory* memory) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -3326,8 +3474,8 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     hidden = blocks_[layer].forward(
         hidden, position_offset, cache, static_cast<int64_t>(layer), stats,
         trace, mrope, index_trace,
-        config_.bidirectional_attention && windowed_layer ? local_reach
-                                                          : reach);
+        config_.bidirectional_attention && windowed_layer ? local_reach : reach,
+        memory);
     // DeepStack: после первых слоёв к строкам изображения прибавляются
     // признаки промежуточных слоёв башни.
     if (images != nullptr && layer < images->deepstack.size()) {

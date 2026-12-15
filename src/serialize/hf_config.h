@@ -89,6 +89,11 @@ struct HfConfig {
   // (modeling_shieldgemma2.py, умолчания 10784 и 3771 — getattr в
   // конструкторе).
   bool shieldgemma2 = false;
+  // T5Gemma (model_type t5gemma): энкодер-декодер. model — ДЕКОДЕР (с
+  // cross_attention_width = ширине энкодера), encoder_model — энкодер
+  // (двунаправленный, с окном радиуса sliding_window - 1).
+  bool t5gemma = false;
+  nn::ModelConfig encoder_model;
   int64_t yes_token_index = 10784;
   int64_t no_token_index = 3771;
   bool has_deepseek_vl = false;

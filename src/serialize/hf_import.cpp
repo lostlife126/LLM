@@ -2403,6 +2403,117 @@ void load_vision_parameter(const SafeTensors& file, const std::string& name,
 
 }  // namespace
 
+HfImportReport import_t5gemma_weights(const SafeTensors& file,
+                                      const HfConfig& config,
+                                      nn::Model* encoder, nn::Model* decoder) {
+  LLM_CHECK(encoder != nullptr && decoder != nullptr);
+  LLM_CHECK_MSG(config.t5gemma,
+                "описание модели — не T5Gemma: у него нет энкодера");
+  const std::string enc_prefix = "model.encoder.";
+  const std::string dec_prefix = "model.decoder.";
+  // Имена слоёв Gemma 2 в нашем читателе: input_layernorm — перед
+  // самовниманием, post_attention_layernorm — после него.
+  const auto self_names = [](std::string rest) {
+    const std::string pre = "pre_self_attn_layernorm";
+    const std::string post = "post_self_attn_layernorm";
+    std::size_t at = rest.find(pre);
+    if (at != std::string::npos) {
+      rest.replace(at, pre.size(), "input_layernorm");
+    } else if ((at = rest.find(post)) != std::string::npos) {
+      rest.replace(at, post.size(), "post_attention_layernorm");
+    }
+    return rest;
+  };
+  const SafeTensors encoder_view =
+      file.with_names([&](const std::string& name) -> std::string {
+        if (name.compare(0, enc_prefix.size(), enc_prefix) == 0) {
+          return "model." + self_names(name.substr(enc_prefix.size()));
+        }
+        return "other." + name;
+      });
+  const SafeTensors decoder_view =
+      file.with_names([&](const std::string& name) -> std::string {
+        if (name.compare(0, dec_prefix.size(), dec_prefix) == 0) {
+          const std::string rest = name.substr(dec_prefix.size());
+          if (rest.find("cross_attn") != std::string::npos ||
+              rest.find("_cross_attn_layernorm") != std::string::npos) {
+            return "cross." + rest;
+          }
+          return "model." + self_names(rest);
+        }
+        if (name == "lm_head.out_proj.weight") {
+          return "lm_head.weight";
+        }
+        return "other." + name;
+      });
+
+  HfConfig enc_config;
+  enc_config.model = config.encoder_model;
+  enc_config.tie_embeddings = true;
+  HfConfig dec_config = config;
+  dec_config.t5gemma = false;
+
+  HfImportReport report;
+  const HfImportReport enc_report =
+      import_hf_weights(encoder_view, enc_config, encoder);
+  // Декодер со своими перекрёстными тензорами: общий читатель их не знает, и
+  // они читаются ниже; пока модель считается Gemma 2 без них.
+  nn::ModelConfig plain_decoder = decoder->config();
+  const HfImportReport dec_report =
+      import_hf_weights(decoder_view, dec_config, decoder);
+
+  std::vector<nn::NamedParameter> parameters = decoder->parameters();
+  int64_t cross_used = 0;
+  const std::vector<std::string> pieces = {"q", "k", "v", "o"};
+  const char* const ours[4] = {"query", "key", "value", "output"};
+  std::vector<std::string> cross_names;
+  for (int64_t layer = 0; layer < plain_decoder.n_layers; ++layer) {
+    const std::string from =
+        dec_prefix + "layers." + std::to_string(layer) + ".";
+    const std::string to = "block." + std::to_string(layer) + ".";
+    for (int i = 0; i < 4; ++i) {
+      const std::string name =
+          from + "cross_attn." + pieces[i] + "_proj.weight";
+      const nn::NamedParameter* slot = find_parameter(
+          &parameters, to + "cross_attention." + ours[i] + ".weight");
+      copy_into(transpose_matrix(file.read(name)), slot, name,
+                &report.values_copied);
+      cross_names.push_back(name);
+      ++cross_used;
+    }
+    const std::pair<std::string, std::string> norms[2] = {
+        {from + "pre_cross_attn_layernorm.weight", to + "cross_norm.weight"},
+        {from + "post_cross_attn_layernorm.weight",
+         to + "cross_post_norm.weight"}};
+    for (int i = 0; i < 2; ++i) {
+      const nn::NamedParameter* slot =
+          find_parameter(&parameters, norms[i].second);
+      copy_into(file.read(norms[i].first), slot, norms[i].first,
+                &report.values_copied);
+      cross_names.push_back(norms[i].first);
+      ++cross_used;
+    }
+  }
+  report.values_copied += enc_report.values_copied + dec_report.values_copied;
+  report.tensors_used =
+      enc_report.tensors_used + dec_report.tensors_used + cross_used;
+  const auto leftover = [&](const std::vector<std::string>& names) {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      const std::string& n = names[i];
+      if (n.compare(0, 6, "other.") == 0 || n.compare(0, 6, "cross.") == 0) {
+        continue;
+      }
+      report.unused.push_back(n);
+    }
+  };
+  // Не прочитанное энкодером — всё, что названо «other.» (то есть не его) и
+  // не вошло в список; не прочитанное декодером — свои «model.*». Тензор файла
+  // считается лишним, если его не взял ни тот, ни другой.
+  leftover(enc_report.unused);
+  leftover(dec_report.unused);
+  return report;
+}
+
 int64_t import_deepseek_vl_weights(const SafeTensors& file,
                                    nn::DeepseekVlEncoder* encoder) {
   LLM_CHECK(encoder != nullptr);

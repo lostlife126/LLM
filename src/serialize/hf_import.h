@@ -71,6 +71,16 @@ struct HfImportReport {
   int64_t vision_skipped = 0;
 };
 
+// T5Gemma: энкодер и декодер читаются из одного файла. encoder — модель по
+// config.encoder_model, decoder — по config.model (с перекрёстным вниманием).
+// Имена: model.encoder.* и model.decoder.* — слои Gemma 2 с другими именами
+// двух нормировок (pre_self_attn_layernorm, post_self_attn_layernorm), у
+// декодера ещё cross_attn.{q,k,v,o}_proj и две нормировки вокруг него;
+// lm_head.out_proj.weight связан с model.decoder.embed_tokens.weight.
+HfImportReport import_t5gemma_weights(const SafeTensors& file,
+                                      const HfConfig& config,
+                                      nn::Model* encoder, nn::Model* decoder);
+
 // Загружает веса в готовую модель. Форма модели обязана совпадать с описанием
 // из config.json — за этим следит вызывающий, создавая модель по нему же.
 HfImportReport import_hf_weights(const SafeTensors& file,

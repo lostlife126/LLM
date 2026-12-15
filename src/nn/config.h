@@ -297,6 +297,16 @@ struct ModelConfig {
   // с нулевой позиции.
   bool bidirectional_attention = false;
 
+  // Перекрёстное внимание декодера (T5Gemma): после самовнимания в каждом слое
+  // идёт ещё один подслой, где запросы берутся из потока, а ключи и значения —
+  // из выхода энкодера («памяти») ширины cross_attention_width. Без поворота,
+  // без маски (память видна целиком), с тем же масштабом query_pre_attn_scalar
+  // и тем же пределом логитов, что у самовнимания; перед подслоем и после него
+  // по нормировке (modeling_t5gemma.py, прочитан). Ноль — перекрёстного
+  // внимания нет.
+  int64_t cross_attention_width = 0;
+  bool cross_attention() const { return cross_attention_width > 0; }
+
   // --- Gemma 3n (текстовая часть) -----------------------------------------
   //
   // Источник — modeling_gemma3n.py и configuration_gemma3n.py (прочитаны). Всё
@@ -1204,7 +1214,7 @@ struct ModelConfig {
 // ширина RG-LRU и три bool (свободные члены выходной проекции и FFN, округление
 // множителя эмбеддингов) добавили шестнадцать: 520 стало 536. Поля Gemma 3n
 // (пять int64, два bool и два вектора) добавили сто четыре: 536 стало 640.
-static_assert(sizeof(ModelConfig) == 640,
+static_assert(sizeof(ModelConfig) == 648,
               "размер ModelConfig изменился — проверьте, что новое поле "
               "добавлено и в operator==, и в write_config/read_config_body");
 

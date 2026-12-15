@@ -185,6 +185,17 @@ void ModelConfig::validate() const {
                 "двунаправленное внимание описано для обычного внимания: со "
                 "скрытым представлением, двойным чанковым, линейными слоями, "
                 "стоками, Gemma 3n и MTP его не проверяли");
+  LLM_CHECK_MSG(cross_attention_width >= 0,
+                "ширина памяти перекрёстного внимания отрицательна");
+  LLM_CHECK_MSG(
+      !cross_attention() ||
+          (sandwich_norm && !mla() && !dca() && full_attention_period == 0 &&
+           !gemma3n() && mtp_depth == 0 && !attention_sinks &&
+           moe_experts == 0 && !mrope() && !bidirectional_attention),
+      "перекрёстное внимание описано для декодера Gemma-стиля: "
+      "сэндвич-нормировка, обычное причинное внимание и плотный FFN; "
+      "со скрытым представлением, DCA, линейными слоями, стоками, "
+      "Gemma 3n, MTP, экспертами и M-RoPE его не проверяли");
   LLM_CHECK_MSG(!ffn_bias || moe_experts == 0,
                 "свободные члены FFN описаны для плотного FFN; у экспертов их "
                 "не проверяли");
@@ -833,6 +844,11 @@ int64_t ModelConfig::parameter_count() const {
   // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
   for (int64_t layer = 0; layer < n_layers; ++layer) {
     total += block_norms;
+    if (cross_attention()) {
+      // q (d x запросы), k и v (ширина памяти x ключи), выход и две нормировки.
+      total += d_model * query_width() + 2 * cross_attention_width * kv_dim() +
+               attention_dim() * d_model + 2 * norm_parameter_count();
+    }
     total += layer_is_sparse(layer)
                  ? sparse_ffn_weights
                  : dense_ffn_weights(layer_ffn_hidden(layer));
@@ -944,6 +960,9 @@ std::string ModelConfig::to_string() const {
   }
   if (bidirectional_attention) {
     oss << " bidirectional";
+  }
+  if (cross_attention()) {
+    oss << " cross=" << cross_attention_width;
   }
   if (gemma3n()) {
     oss << " altup=" << altup_inputs << " laurel=" << laurel_rank
@@ -1175,6 +1194,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.ffn_bias == rhs.ffn_bias &&
          lhs.embedding_multiplier_bf16 == rhs.embedding_multiplier_bf16 &&
          lhs.bidirectional_attention == rhs.bidirectional_attention &&
+         lhs.cross_attention_width == rhs.cross_attention_width &&
          lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&
          lhs.altup_correct_scale == rhs.altup_correct_scale &&

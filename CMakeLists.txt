@@ -246,6 +246,7 @@ add_executable(llm_tests
   tests/test_image.cpp
   tests/test_gemma_encoder.cpp
   tests/test_paligemma.cpp
+  tests/test_t5gemma.cpp
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp

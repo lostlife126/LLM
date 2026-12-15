@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -976,6 +977,172 @@ void parse_siglip_json(const JsonValue& vision, const std::string& origin,
   }
 }
 
+// --- T5Gemma ---
+//
+// Источники (прочитаны): configuration_t5gemma.py, modeling_t5gemma.py.
+// T5GemmaConfig держит два T5GemmaModuleConfig — encoder и decoder. Поля модуля
+// — те же, что у Gemma2Config и с теми же умолчаниями, плюс is_decoder,
+// dropout_rate и cross_attention_hidden_size (выставляется декодеру из ширины
+// энкодера). Поэтому модуль читается как Gemma 2 — разбором того же кода, а
+// различия накладываются сверху.
+
+void append_json_text(const JsonValue& value, std::string* out) {
+  switch (value.kind()) {
+    case JsonKind::kNull:
+      *out += "null";
+      return;
+    case JsonKind::kBool:
+      *out += value.boolean() ? "true" : "false";
+      return;
+    case JsonKind::kNumber: {
+      const double x = value.number();
+      char buffer[64];
+      if (x == static_cast<double>(static_cast<long long>(x)) &&
+          std::fabs(x) < 1e15) {
+        std::snprintf(buffer, sizeof(buffer), "%lld",
+                      static_cast<long long>(x));
+      } else {
+        std::snprintf(buffer, sizeof(buffer), "%.17g", x);
+      }
+      *out += buffer;
+      return;
+    }
+    case JsonKind::kString: {
+      *out += '"';
+      const std::string s = value.text();
+      for (std::size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"' || c == '\\') {
+          *out += '\\';
+          *out += static_cast<char>(c);
+        } else if (c < 0x20) {
+          char buffer[8];
+          std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+          *out += buffer;
+        } else {
+          *out += static_cast<char>(c);
+        }
+      }
+      *out += '"';
+      return;
+    }
+    case JsonKind::kArray:
+      *out += '[';
+      for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i != 0) *out += ',';
+        append_json_text(value.at(i), out);
+      }
+      *out += ']';
+      return;
+    case JsonKind::kObject:
+      *out += '{';
+      for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i != 0) *out += ',';
+        *out += '"' + value.key_at(i) + "\":";
+        append_json_text(value.value_at(i), out);
+      }
+      *out += '}';
+      return;
+  }
+}
+
+HfConfig parse_t5gemma(const JsonValue& root, const std::string& origin,
+                       int64_t max_seq_len) {
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    const bool known =
+        name == "model_type" || name == "architectures" || name == "encoder" ||
+        name == "decoder" || name == "is_encoder_decoder" ||
+        name == "dropout_rate" || name == "classifier_dropout_rate" ||
+        name == "attention_dropout" || name == "tie_word_embeddings" ||
+        name == "vocab_size" || name == "quantization_config" ||
+        name == "initializer_range" || name == "bos_token_id" ||
+        name == "eos_token_id" || is_harmless(name);
+    LLM_CHECK_MSG(known, origin << ": у t5gemma поле \"" << name
+                                << "\", которого мы не разбираем");
+  }
+  // Умолчания модуля — Gemma 2 (configuration_t5gemma.py).
+  const char* const defaults =
+      "\"vocab_size\":256000,\"hidden_size\":2304,"
+      "\"intermediate_size\":9216,\"num_hidden_layers\":26,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":4,"
+      "\"head_dim\":256,\"hidden_activation\":\"gelu_pytorch_tanh\","
+      "\"max_position_embeddings\":8192,\"rms_norm_eps\":1e-6";
+  int64_t encoder_width = 0;
+  int64_t declared_cross = -1;
+  const auto module_text = [&](const char* field, bool decoder) {
+    const JsonValue module = root.find(field);
+    if (given(module)) {
+      LLM_CHECK_MSG(module.is_object(),
+                    origin << ": " << field << " не объект");
+    }
+    std::string text =
+        std::string("{") + defaults + ",\"model_type\":\"gemma2\"";
+    if (given(module)) {
+      for (std::size_t i = 0; i < module.size(); ++i) {
+        const std::string name = module.key_at(i);
+        const JsonValue value = module.value_at(i);
+        if (name == "model_type" || name == "is_decoder" ||
+            name == "dropout_rate" || name == "tie_word_embeddings") {
+          continue;
+        }
+        if (name == "cross_attention_hidden_size") {
+          if (decoder && given(value)) declared_cross = value.integer();
+          continue;
+        }
+        // Поле, уже взятое из умолчаний, заменяется: дубликат ключа разбор
+        // бы не принял.
+        const std::string needle = ",\"" + name + "\":";
+        std::size_t at = text.find(needle);
+        std::string field_text = "\"" + name + "\":";
+        append_json_text(value, &field_text);
+        if (at != std::string::npos) {
+          // Конец старого значения — до следующей запятой верхнего уровня:
+          // умолчания простые (числа и строки без запятых внутри).
+          std::size_t end = text.find(',', at + 1);
+          if (end == std::string::npos) end = text.size();
+          text.replace(at + 1, end - at - 1, field_text);
+        } else {
+          text += "," + field_text;
+        }
+      }
+    }
+    text += "}";
+    return text;
+  };
+  const std::string encoder_json = module_text("encoder", false);
+  const std::string decoder_json = module_text("decoder", true);
+  HfConfig encoder =
+      parse_hf_config(encoder_json, origin + " (энкодер)", max_seq_len);
+  HfConfig result =
+      parse_hf_config(decoder_json, origin + " (декодер)", max_seq_len);
+  encoder_width = encoder.model.d_model;
+  LLM_CHECK_MSG(declared_cross < 0 || declared_cross == encoder_width,
+                origin << ": cross_attention_hidden_size " << declared_cross
+                       << " не равен ширине энкодера " << encoder_width);
+  // Энкодер двунаправленный; окно — радиус целиком (|q - k| <= sliding_window,
+  // sliding_window_bidirectional_overlay), без деления пополам, как у Gemma 3.
+  // Наше окно — число ключей позади, то есть радиус + 1.
+  nn::ModelConfig enc = encoder.model;
+  enc.bidirectional_attention = true;
+  if (enc.sliding_window > 0) {
+    enc.sliding_window += 1;
+  }
+  enc.tie_embeddings = true;
+  enc.validate();
+  const JsonValue tie = root.find("tie_word_embeddings");
+  result.tie_embeddings = given(tie) ? truthy(tie) : true;
+  result.model.tie_embeddings = result.tie_embeddings;
+  result.model.cross_attention_width = encoder_width;
+  result.model.validate();
+  result.t5gemma = true;
+  result.encoder_model = enc;
+  for (std::size_t i = 0; i < encoder.ignored.size(); ++i) {
+    result.ignored.push_back("encoder." + encoder.ignored[i]);
+  }
+  return result;
+}
+
 // --- Gemma 3n ---
 //
 // Читается текстовая часть. Файлы выложены как многомодальная модель
@@ -1281,6 +1448,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                                                        : std::string();
   if (outer_name == "gemma3n" || outer_name == "gemma3n_text") {
     return parse_gemma3n(file_root, origin, max_seq_len);
+  }
+  if (outer_name == "t5gemma") {
+    return parse_t5gemma(file_root, origin, max_seq_len);
   }
   const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
                   outer_name == "qwen3_vl";
