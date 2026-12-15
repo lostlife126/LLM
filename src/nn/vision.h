@@ -179,6 +179,13 @@ struct VisionParameter {
   // Ранг тензора файла, который сводится в матрицу (flatten): у Conv3d Qwen —
   // пять осей, у Conv2d SigLIP — четыре.
   int source_rank = 5;
+  // Ядро свёртки (Cout, Cin, kh, kw), развёрнутое в матрицу (kh * kw * Cin,
+  // Cout) с порядком строки (ky, kx, канал): так её умножает im2col
+  // (nn/deepseek_vl.h).
+  bool conv_taps = false;
+  // Тензор файла (…, last) сводится в матрицу (numel / last, last): абсолютная
+  // позиция SAM (1, g, g, E) в (g * g, E).
+  bool merge_leading = false;
 };
 
 class VisionEncoder {

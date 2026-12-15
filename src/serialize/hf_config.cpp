@@ -931,6 +931,51 @@ HfConfig parse_recurrent_gemma(const JsonValue& root, const std::string& origin,
   return result;
 }
 
+// vision_config SigLIP (configuration_siglip.py, прочитан): поля в
+// SiglipConfig, умолчания — класса. Общее для Gemma 3 и DeepSeek-VL.
+void parse_siglip_json(const JsonValue& vision, const std::string& origin,
+                       nn::SiglipConfig* s, std::vector<std::string>* ignored) {
+  LLM_CHECK_MSG(vision.is_object(), origin << ": vision_config не объект");
+  for (std::size_t i = 0; i < vision.size(); ++i) {
+    const std::string name = vision.key_at(i);
+    const JsonValue value = vision.value_at(i);
+    if (name == "hidden_size")
+      s->hidden_size = value.integer();
+    else if (name == "intermediate_size")
+      s->intermediate_size = value.integer();
+    else if (name == "num_hidden_layers")
+      s->num_layers = value.integer();
+    else if (name == "num_attention_heads")
+      s->num_heads = value.integer();
+    else if (name == "num_channels")
+      s->channels = value.integer();
+    else if (name == "image_size")
+      s->image_size = value.integer();
+    else if (name == "patch_size")
+      s->patch_size = value.integer();
+    else if (name == "layer_norm_eps")
+      s->layer_norm_eps = value.number();
+    else if (name == "hidden_act") {
+      const std::string act = value.text();
+      if (act == "gelu_pytorch_tanh" || act == "gelu_new")
+        s->activation = nn::VisionActivation::kGeluTanh;
+      else if (act == "gelu")
+        s->activation = nn::VisionActivation::kGelu;
+      else if (act == "quick_gelu")
+        s->activation = nn::VisionActivation::kQuickGelu;
+      else if (act == "silu")
+        s->activation = nn::VisionActivation::kSilu;
+      else
+        LLM_CHECK_MSG(false, origin << ": vision_config.hidden_act \"" << act
+                                    << "\" мы не считаем");
+    } else {
+      // model_type, vision_use_head (голова пулинга Gemma 3 не нужна),
+      // attention_dropout и прочее, что на вычисление не влияет.
+      ignored->push_back("vision_config." + name);
+    }
+  }
+}
+
 // --- Gemma 3n ---
 //
 // Читается текстовая часть. Файлы выложены как многомодальная модель
@@ -1253,8 +1298,36 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       "\"query_pre_attn_scalar\":256,\"sliding_window\":4096,"
       "\"tie_word_embeddings\":true,\"attention_bias\":false,"
       "\"bos_token_id\":2,\"eos_token_id\":1,\"pad_token_id\":0}");
+  // DeepSeek-VL: текст — Llama, text_config с умолчаниями LlamaConfig
+  // (configuration_llama.py, прочитан); рядом SigLIP, у гибридной ещё SAM.
+  const bool dsvl =
+      outer_name == "deepseek_vl" || outer_name == "deepseek_vl_hybrid";
+  const JsonDocument llama_defaults = JsonDocument::parse(
+      "{\"vocab_size\":32000,\"hidden_size\":4096,"
+      "\"intermediate_size\":11008,\"num_hidden_layers\":32,"
+      "\"num_attention_heads\":32,\"hidden_act\":\"silu\","
+      "\"max_position_embeddings\":2048,\"rms_norm_eps\":1e-6,"
+      "\"bos_token_id\":1,\"eos_token_id\":2,"
+      "\"attention_bias\":false}");
   JsonValue root = file_root;
   bool nested_text = false;
+  if (dsvl) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(given(root) && root.is_object(),
+                  origin << ": у " << outer_name << " нет text_config");
+    nested_text = true;
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known =
+          name == "model_type" || name == "architectures" ||
+          name == "text_config" || name == "vision_config" ||
+          name == "high_res_vision_config" || name == "image_token_id" ||
+          name == "tie_word_embeddings" || name == "quantization_config" ||
+          name == "initializer_range" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+  }
   if (g3) {
     root = file_root.find("text_config");
     LLM_CHECK_MSG(
@@ -1299,7 +1372,90 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   HfConfig result;
-  result.vision_wrapper = vl || g3;
+  result.vision_wrapper = vl || g3 || dsvl;
+  if (dsvl) {
+    nn::DeepseekVlConfig& d = result.deepseek_vl;
+    d.hybrid = outer_name == "deepseek_vl_hybrid";
+    const JsonValue token = file_root.find("image_token_id");
+    result.image_token_id = given(token) ? token.integer() : 100015;
+    const JsonValue vision = file_root.find("vision_config");
+    LLM_CHECK_MSG(given(vision),
+                  origin << ": у " << outer_name << " нет vision_config");
+    parse_siglip_json(vision, origin, &d.siglip, &result.ignored);
+    // Пулинга нет: токенов столько же, сколько патчей; нормировка — CLIP
+    // (image_processing_deepseek_vl.py).
+    d.siglip.mm_tokens_per_image = d.siglip.patches();
+    d.siglip.image_mean = {0.48145466f, 0.4578275f, 0.40821073f};
+    d.siglip.image_std = {0.26862954f, 0.26130258f, 0.27577711f};
+    d.siglip.text_hidden =
+        root.find("hidden_size").defined()
+            ? root.find("hidden_size").integer()
+            : llama_defaults.root().find("hidden_size").integer();
+    if (d.hybrid) {
+      const JsonValue high = file_root.find("high_res_vision_config");
+      // SamVisionConfig (configuration_sam.py, прочитан): умолчания класса.
+      if (given(high)) {
+        LLM_CHECK_MSG(high.is_object(),
+                      origin << ": high_res_vision_config не объект");
+        nn::SamConfig& s = d.sam;
+        bool mlp_dim_given = false;
+        double mlp_ratio = 4.0;
+        for (std::size_t i = 0; i < high.size(); ++i) {
+          const std::string name = high.key_at(i);
+          const JsonValue value = high.value_at(i);
+          if (name == "hidden_size")
+            s.hidden_size = value.integer();
+          else if (name == "output_channels")
+            s.output_channels = value.integer();
+          else if (name == "num_hidden_layers")
+            s.num_layers = value.integer();
+          else if (name == "num_attention_heads")
+            s.num_heads = value.integer();
+          else if (name == "num_channels")
+            s.channels = value.integer();
+          else if (name == "image_size")
+            s.image_size = value.integer();
+          else if (name == "patch_size")
+            s.patch_size = value.integer();
+          else if (name == "layer_norm_eps")
+            s.layer_norm_eps = static_cast<float>(value.number());
+          else if (name == "window_size")
+            s.window_size = value.integer();
+          else if (name == "mlp_ratio")
+            mlp_ratio = value.number();
+          else if (name == "mlp_dim") {
+            if (given(value)) {
+              s.mlp_dim = value.integer();
+              mlp_dim_given = true;
+            }
+          } else if (name == "global_attn_indexes") {
+            s.global_blocks.clear();
+            for (std::size_t k = 0; k < value.size(); ++k)
+              s.global_blocks.push_back(value.at(k).integer());
+          } else if (name == "hidden_act") {
+            LLM_CHECK_MSG(value.text() == "gelu",
+                          origin << ": high_res_vision_config.hidden_act \""
+                                 << value.text() << "\" мы не считаем");
+          } else if ((name == "use_rel_pos" || name == "use_abs_pos" ||
+                      name == "qkv_bias") &&
+                     value.is_bool()) {
+            // Без позиций и без смещения qkv это другая SAM.
+            LLM_CHECK_MSG(value.boolean(), origin << ": high_res_vision_config."
+                                                  << name
+                                                  << " = false мы не считаем");
+          } else {
+            result.ignored.push_back("high_res_vision_config." + name);
+          }
+        }
+        if (!mlp_dim_given) {
+          s.mlp_dim = static_cast<int64_t>(static_cast<double>(s.hidden_size) *
+                                           mlp_ratio);
+        }
+      }
+    }
+    d.validate();
+    result.has_deepseek_vl = true;
+  }
   if (g3) {
     // Служебные токены лежат под прежними (…_index) или новыми (…_id) именами.
     const auto token = [&](const char* index_name, const char* id_name,
@@ -1318,45 +1474,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     nn::SiglipConfig& s = result.siglip;
     // SiglipVisionConfig (configuration_siglip.py, прочитан): умолчания класса.
     if (given(vision)) {
-      LLM_CHECK_MSG(vision.is_object(), origin << ": vision_config не объект");
-      for (std::size_t i = 0; i < vision.size(); ++i) {
-        const std::string name = vision.key_at(i);
-        const JsonValue value = vision.value_at(i);
-        if (name == "hidden_size")
-          s.hidden_size = value.integer();
-        else if (name == "intermediate_size")
-          s.intermediate_size = value.integer();
-        else if (name == "num_hidden_layers")
-          s.num_layers = value.integer();
-        else if (name == "num_attention_heads")
-          s.num_heads = value.integer();
-        else if (name == "num_channels")
-          s.channels = value.integer();
-        else if (name == "image_size")
-          s.image_size = value.integer();
-        else if (name == "patch_size")
-          s.patch_size = value.integer();
-        else if (name == "layer_norm_eps")
-          s.layer_norm_eps = value.number();
-        else if (name == "hidden_act") {
-          const std::string act = value.text();
-          if (act == "gelu_pytorch_tanh" || act == "gelu_new")
-            s.activation = nn::VisionActivation::kGeluTanh;
-          else if (act == "gelu")
-            s.activation = nn::VisionActivation::kGelu;
-          else if (act == "quick_gelu")
-            s.activation = nn::VisionActivation::kQuickGelu;
-          else if (act == "silu")
-            s.activation = nn::VisionActivation::kSilu;
-          else
-            LLM_CHECK_MSG(false, origin << ": vision_config.hidden_act \""
-                                        << act << "\" мы не считаем");
-        } else {
-          // model_type, vision_use_head (голова пулинга Gemma 3 не нужна),
-          // attention_dropout и прочее, что на вычисление не влияет.
-          result.ignored.push_back("vision_config." + name);
-        }
-      }
+      parse_siglip_json(vision, origin, &s, &result.ignored);
     }
     const JsonValue tokens = file_root.find("mm_tokens_per_image");
     if (given(tokens)) {
@@ -1488,23 +1606,29 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   std::vector<std::string> consumed;
   // У многомодальной Gemma 3 отсутствующее поле текста берётся из умолчаний
   // Gemma3TextConfig.
-  const auto take = [&root, &consumed, g3,
-                     &g3_defaults](const char* name) -> JsonValue {
+  const auto take = [&root, &consumed, g3, dsvl, &g3_defaults,
+                     &llama_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
     const JsonValue found = root.find(name);
     if (g3 && !found.defined()) {
       return g3_defaults.root().find(name);
+    }
+    if (dsvl && !found.defined()) {
+      return llama_defaults.root().find(name);
     }
     return found;
   };
   // Для обязательных полей — field, а не find: отсутствие обязано называть
   // имя. «Обращение к неопределённому значению» вместо «нет поля
   // hidden_size» отличается ровно тем, что по второму видно, что делать.
-  const auto require = [&root, &consumed, g3,
-                        &g3_defaults](const char* name) -> JsonValue {
+  const auto require = [&root, &consumed, g3, dsvl, &g3_defaults,
+                        &llama_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
     if (g3 && !root.find(name).defined()) {
       return g3_defaults.root().field(name);
+    }
+    if (dsvl && !root.find(name).defined()) {
+      return llama_defaults.root().field(name);
     }
     return root.field(name);
   };
@@ -1519,7 +1643,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
          : (g3 ? (root.find("model_type").defined()
                       ? root.find("model_type").text()
                       : std::string("gemma3_text"))
-               : (type_field.defined() ? type_field.text() : std::string()));
+               : (dsvl ? (root.find("model_type").defined()
+                              ? root.find("model_type").text()
+                              : std::string("llama"))
+                       : (type_field.defined() ? type_field.text()
+                                               : std::string())));
 
   LLM_CHECK_MSG(
       model_type != "qwen3_5",
@@ -1679,6 +1807,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   result.tie_embeddings = given(tied) ? truthy(tied) : gemma;
   if (given(outer_tied) && truthy(outer_tied)) {
     result.tie_embeddings = true;
+  }
+  if (dsvl) {
+    // Связь решает поле ВНЕШНЕГО класса (DeepseekVLConfig.tie_word_embeddings
+    // по умолчанию True), а не text_config: у Llama внутри умолчание False.
+    result.tie_embeddings = given(outer_tied) ? truthy(outer_tied) : true;
   }
   model.tie_embeddings = result.tie_embeddings;
 

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "nn/config.h"
+#include "nn/deepseek_vl.h"
 #include "nn/siglip.h"
 #include "nn/vision.h"
 #include "serialize/quant_formats.h"
@@ -80,6 +81,11 @@ struct HfConfig {
   // image_token_id, vision_start_token_id (boi) и vision_end_token_id (eoi).
   bool has_siglip = false;
   nn::SiglipConfig siglip;
+  // DeepSeek-VL (model_type deepseek_vl / deepseek_vl_hybrid): SigLIP, у
+  // гибридной ещё SAM, и выравниватель; image_token_id — заглушка (умолчание
+  // 100015).
+  bool has_deepseek_vl = false;
+  nn::DeepseekVlConfig deepseek_vl;
   int64_t image_token_id = -1;
   int64_t video_token_id = -1;
   int64_t vision_start_token_id = -1;

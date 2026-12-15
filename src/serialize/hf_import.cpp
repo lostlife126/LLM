@@ -817,7 +817,14 @@ bool is_vision_tensor(const std::string& name) {
          starts_with(name, "model.multi_modal_projector.") ||
          starts_with(name, "model.audio_tower.") ||
          starts_with(name, "model.embed_vision.") ||
-         starts_with(name, "model.embed_audio.");
+         starts_with(name, "model.embed_audio.") ||
+         // DeepSeek-VL: SigLIP, выравниватель и (у гибридной) SAM.
+         starts_with(name, "model.vision_model.") ||
+         starts_with(name, "model.aligner.") ||
+         starts_with(name, "model.high_res_vision_") ||
+         // Прежняя выкладка — без model. у башен.
+         starts_with(name, "vision_model.") || starts_with(name, "aligner.") ||
+         starts_with(name, "high_res_vision_");
 }
 
 }  // namespace
@@ -2301,6 +2308,29 @@ void load_vision_parameter(const SafeTensors& file, const std::string& name,
                            const nn::VisionParameter& p) {
   LLM_CHECK_MSG(file.has(name), "в файле нет тензора " << name);
   Tensor value = file.read(name);
+  if (p.conv_taps) {
+    // (Cout, Cin, kh, kw) -> (kh * kw * Cin, Cout), строка в порядке (ky, kx,
+    // канал): так её умножает im2col.
+    LLM_CHECK_MSG(value.rank() == 4,
+                  name << ": ждали ранг 4 у свёртки, а " << value.rank());
+    const Tensor dense = value.contiguous();
+    const int64_t cout = dense.dim(0);
+    const int64_t cin = dense.dim(1);
+    const int64_t kh = dense.dim(2);
+    const int64_t kw = dense.dim(3);
+    Tensor out = Tensor::uninitialized(Shape({kh * kw * cin, cout}));
+    for (int64_t o = 0; o < cout; ++o)
+      for (int64_t c = 0; c < cin; ++c)
+        for (int64_t y = 0; y < kh; ++y)
+          for (int64_t x = 0; x < kw; ++x)
+            out.data()[((y * kw + x) * cin + c) * cout + o] =
+                dense.data()[((o * cin + c) * kh + y) * kw + x];
+    value = out;
+  }
+  if (p.merge_leading) {
+    const int64_t last = value.dim(value.rank() - 1);
+    value = value.contiguous().reshape(Shape({value.numel() / last, last}));
+  }
   if (p.flatten) {
     // (E, C, [T,] P, P) -> (E, C * [T *] P * P): порядок осей патча тот же,
     // что выдаёт patchify_image / siglip_patchify.
@@ -2323,6 +2353,50 @@ void load_vision_parameter(const SafeTensors& file, const std::string& name,
 }
 
 }  // namespace
+
+int64_t import_deepseek_vl_weights(const SafeTensors& file,
+                                   nn::DeepseekVlEncoder* encoder) {
+  LLM_CHECK(encoder != nullptr);
+  // Приставка модели: model. у нынешней выкладки, без неё у прежней.
+  std::string root = "model.";
+  if (!file.has("model.aligner." + std::string(encoder->config().hybrid
+                                                   ? "vision_proj.weight"
+                                                   : "linear1.weight"))) {
+    root = "";
+  }
+  const char* const tower_options[2] = {"vision_model.vision_model.",
+                                        "vision_model."};
+  std::string tower;
+  bool found = false;
+  for (int i = 0; i < 2 && !found; ++i) {
+    if (file.has(root + tower_options[i] +
+                 "embeddings.patch_embedding.weight")) {
+      tower = root + tower_options[i];
+      found = true;
+    }
+  }
+  LLM_CHECK_MSG(found,
+                "в файле нет башни SigLIP (" << root << "vision_model.*)");
+  int64_t used = 0;
+  std::vector<nn::VisionParameter> low = encoder->siglip().tower_parameters();
+  for (std::size_t i = 0; i < low.size(); ++i) {
+    low[i].source_rank = 4;
+    load_vision_parameter(file, tower + low[i].name, low[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> aligner =
+      encoder->aligner_parameters();
+  for (std::size_t i = 0; i < aligner.size(); ++i) {
+    load_vision_parameter(file, root + aligner[i].name, aligner[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> high = encoder->high_res_parameters();
+  for (std::size_t i = 0; i < high.size(); ++i) {
+    load_vision_parameter(file, root + high[i].name, high[i]);
+    ++used;
+  }
+  return used;
+}
 
 int64_t import_siglip_weights(const SafeTensors& file,
                               nn::SiglipEncoder* tower) {

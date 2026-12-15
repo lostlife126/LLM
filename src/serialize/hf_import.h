@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "nn/deepseek_vl.h"
 #include "nn/model.h"
 #include "nn/siglip.h"
 #include "serialize/hf_config.h"
@@ -93,6 +94,16 @@ int64_t import_vision_weights(const SafeTensors& file,
 // last_hidden_state. Возвращает число прочитанных тензоров.
 int64_t import_siglip_weights(const SafeTensors& file,
                               nn::SiglipEncoder* tower);
+
+// Веса зрительной части DeepSeek-VL: башня SigLIP под model.vision_model.
+// (либо model.vision_model.vision_model. у прежней выкладки), выравниватель
+// model.aligner., у гибридной ещё SAM (model.high_res_vision_model.), нашейник
+// model.high_res_vision_neck., проектор model.high_res_vision_proj. и
+// model.high_res_vision_alpha; приставки model. может не быть. Ядра свёрток
+// переводятся в раскладку im2col, а относительные позиции и абсолютная позиция
+// SAM читаются как есть. Возвращает число прочитанных тензоров.
+int64_t import_deepseek_vl_weights(const SafeTensors& file,
+                                   nn::DeepseekVlEncoder* encoder);
 
 // Обратное преобразование: наша модель — в набор тензоров в раскладке
 // HuggingFace. Нужно ровно затем, чтобы проверить прямое.
