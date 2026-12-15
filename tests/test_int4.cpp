@@ -422,7 +422,7 @@ bool bitwise_equal(const llm::Tensor& a, const llm::Tensor& b) {
 
 LLM_TEST(Int4Model, LinearUsesQuantizedPathOnlyForFewRowsAndDropsInt8) {
   // Порог записан числом, а не прочитан из константы (так сделано и у int8):
-  // провизорное значение 2 равно порогу восьми разрядов и не измерялось.
+  // 2 — как у восьми разрядов, замер apps/bench_int4 его подтвердил.
   LLM_CHECK_EQ(llm::nn::kInt4MaxRows, static_cast<int64_t>(2));
   llm::Rng rng(7101);
   Linear plain(70, 9, 0.5f, &rng);
@@ -811,17 +811,26 @@ LLM_TEST(Int4Only, ManyRowsGoThroughRestoredWeightsAndAgreeWithFloatOfThem) {
       }
     }
   }
-  // Строк больше порога (16): у модели kInt4Only веса восстанавливаются
-  // кусками.
-  std::vector<int32_t> ids;
-  for (int i = 0; i < 20; ++i) ids.push_back(3 + i);
+  // Порог записан числом, а не прочитан из константы: 32 строки — целочисленный
+  // путь, 34 — веса восстанавливаются кусками.
+  LLM_CHECK_EQ(llm::nn::kInt4OnlyMaxRows, static_cast<int64_t>(32));
   const llm::autograd::NoGradGuard no_grad;
-  const llm::Tensor want = restored.forward(ids, 1, 20).value().contiguous();
-  const llm::Tensor got = only.forward(ids, 1, 20).value().contiguous();
+  const auto run = [&](Model* model, int64_t batch, int64_t seq) {
+    std::vector<int32_t> ids;
+    for (int64_t i = 0; i < batch * seq; ++i) {
+      ids.push_back(static_cast<int32_t>(3 + i % 50));
+    }
+    return model->forward(ids, batch, seq).value().contiguous();
+  };
+  const llm::Tensor want = run(&restored, 2, 17);
+  const llm::Tensor got = run(&only, 2, 17);
   // Измерено: расхождения нет вовсе. Куски GEMM по столбцам считают каждый
   // столбец тем же порядком суммирования, что и целая матрица.
   LLM_CHECK_MSG(bitwise_equal(want, got),
                 "расхождение " << worst_difference(want, got));
+  // На пороге включился целочисленный путь: результат уже не тот, что у float
+  // от восстановленных весов (активации квантуются в восемь разрядов).
+  LLM_CHECK(!bitwise_equal(run(&restored, 2, 16), run(&only, 2, 16)));
 }
 
 LLM_TEST(Int4Only, RefusesWhatNeedsFloatOrEightBitsAndReadsFloatCheckpoints) {

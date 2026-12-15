@@ -138,9 +138,22 @@ int main(int argc, char** argv) {
   llm::nn::Model tabled(config, 0, llm::nn::WeightStorage::kInt8WithTable);
   llm::serialize::load_checkpoint(argv[1], &tabled);
 
+  // Четыре разряда: копия рядом с float-весом (pack_int4) и модель без
+  // float-матриц (kInt4Only), в которую тот же float-чекпоинт читается с
+  // квантованием на лету. Обе считают одним ядром и от одних и тех же весов;
+  // разница между ними — только в таблице эмбеддингов у связанной головы и в
+  // пороге строк, а при потокенном декодировании порогов не пересекают.
+  llm::nn::Model four(config, 0);
+  llm::serialize::load_checkpoint(argv[1], &four);
+  const int64_t four_bytes = four.pack_int4();
+  llm::nn::Model four_only(config, 0, llm::nn::WeightStorage::kInt4Only);
+  llm::serialize::load_checkpoint(argv[1], &four_only);
+
   const Decoded a = decode(plain, windows);
   const Decoded b = decode(quantized, windows);
   const Decoded c = decode(tabled, windows);
+  const Decoded d4 = decode(four, windows);
+  const Decoded e4 = decode(four_only, windows);
   const std::size_t steps = a.log_probability.size();
 
   // Сравнение одной модели с обычной: разница потерь с парной стандартной
@@ -196,6 +209,8 @@ int main(int argc, char** argv) {
   loss_plain /= static_cast<double>(steps);
   const Comparison with_copy = compare(b);
   const Comparison with_table = compare(c);
+  const Comparison with_four = compare(d4);
+  const Comparison with_four_only = compare(e4);
 
   std::printf("модель: %s\n", config.to_string().c_str());
   std::printf("проверочных окон %lld по %lld токенов, предсказаний %zu\n",
@@ -212,12 +227,20 @@ int main(int argc, char** argv) {
   };
   print("матрицы квантованы:", with_copy);
   print("и таблица квантована:", with_table);
+  print("четыре разряда (q4):", with_four);
+  print("q4 без float-матриц:", with_four_only);
   std::printf(
       "скорость:      обычные %.0f ток/с  квантованные %.0f ток/с (%.2fx)  "
       "с таблицей %.0f ток/с (%.2fx)\n",
       static_cast<double>(steps) / a.seconds,
       static_cast<double>(steps) / b.seconds, a.seconds / b.seconds,
       static_cast<double>(steps) / c.seconds, a.seconds / c.seconds);
+  std::printf(
+      "скорость q4:   копия %.0f ток/с (%.2fx)  без float-матриц %.0f ток/с "
+      "(%.2fx); копии q4 заняли %lld байт\n",
+      static_cast<double>(steps) / d4.seconds, a.seconds / d4.seconds,
+      static_cast<double>(steps) / e4.seconds, a.seconds / e4.seconds,
+      static_cast<long long>(four_bytes));
   const llm::nn::Model::WeightBytes table_bytes = tabled.weight_bytes();
   std::printf("квантованные копии весов заняли %lld байт сверх обычных\n",
               static_cast<long long>(bytes));

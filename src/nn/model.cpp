@@ -260,9 +260,7 @@ Var Linear::forward_quantized_only(const Var& input) const {
   const int64_t rows = x.numel() / in_features_;
   Tensor result;
   if (four_bit_) {
-    // Порог тот же, что у восьми разрядов, и так же провизорный: у q4 он не
-    // измерялся (замеры ждут согласования).
-    if (rows <= kInt8OnlyMaxRows && x.rank() <= 3) {
+    if (rows <= kInt4OnlyMaxRows && x.rank() <= 3) {
       result = ops::matmul_int4(x, int4_.matrix());
     } else {
       LLM_CHECK_MSG(x.rank() <= 3, "ранг входа больше трёх не поддержан");
