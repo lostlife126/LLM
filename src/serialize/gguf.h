@@ -71,6 +71,11 @@ class GgufFile {
   // Строки матрицы: first..first+count подряд, без чтения всей матрицы.
   Tensor read_rows(const std::string& name, int64_t first, int64_t count) const;
 
+  // Те же строки Q4_0-тензора, но блоками, без разворачивания во float: см.
+  // ggml_q4_0_to_int4. Отказ для тензора другого типа.
+  Int4Weights read_q4_rows(const std::string& name, int64_t first,
+                           int64_t count) const;
+
  private:
   std::string path_;
   uint32_t version_ = 0;

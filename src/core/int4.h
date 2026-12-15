@@ -120,6 +120,21 @@ struct Int4Weights {
 // плотным быть не обязан (читается по индексам).
 Int4Weights quantize_weights_int4(const Tensor& weight);
 
+// Построчное квантование, как у int8: строка (n, depth) — СТОЛБЕЦ хранилища.
+// Нужно загрузчику, у которого вес приходит как матрица HF (выход, вход), и
+// таблице эмбеддингов (словарь, d_model). Порции по любому числу строк дают
+// побитово тот же результат, что одна матрица целиком: масштаб считается по
+// блокам самой строки.
+Int4Weights allocate_int4_weights(int64_t depth, int64_t width);
+void quantize_rows_into(const Tensor& rows, int64_t first, Int4Weights* target);
+Int4Weights quantize_rows_int4(const Tensor& rows);
+
+// Кладёт готовые столбцы (chunk.width штук той же глубины) в столбцы [first,
+// first + chunk.width) хранилища, без пересчёта. Так блоки Q4_0 из GGUF
+// попадают в модель такими, какими лежат в файле.
+void copy_int4_columns(const Int4Weights& chunk, int64_t first,
+                       Int4Weights* target);
+
 }  // namespace llm
 
 #endif  // LLM_CORE_INT4_H_

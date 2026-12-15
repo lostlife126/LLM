@@ -315,6 +315,32 @@ Tensor GgufFile::read_rows(const std::string& name, int64_t first,
   return out;
 }
 
+Int4Weights GgufFile::read_q4_rows(const std::string& name, int64_t first,
+                                   int64_t count) const {
+  const GgufTensorInfo* info = find(name);
+  LLM_CHECK_MSG(info != nullptr, path_ << ": нет тензора " << name);
+  LLM_CHECK_MSG(info->type == static_cast<uint32_t>(GgmlType::kQ4_0) &&
+                    info->dims.size() == 2,
+                path_ << ": тензор " << name << " не двумерный Q4_0");
+  const int64_t columns = info->dims[0];
+  const int64_t rows = info->dims[1];
+  LLM_CHECK_MSG(first >= 0 && count >= 0 && first + count <= rows,
+                path_ << ": строки тензора " << name << " вне 0.." << rows);
+  const int64_t row_bytes = ggml_row_bytes(GgmlType::kQ4_0, columns);
+  std::vector<uint8_t> raw(static_cast<std::size_t>(row_bytes * count));
+  if (count != 0) {
+    std::ifstream file(path_.c_str(), std::ios::binary);
+    LLM_CHECK_MSG(file.good(), "не удалось открыть " << path_);
+    file.seekg(static_cast<std::streamoff>(
+        info->offset + static_cast<uint64_t>(first * row_bytes)));
+    file.read(reinterpret_cast<char*>(raw.data()),
+              static_cast<std::streamsize>(raw.size()));
+    LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == raw.size(),
+                  path_ << ": файл оборвался на тензоре " << name);
+  }
+  return ggml_q4_0_to_int4(raw.data(), count, columns);
+}
+
 Tensor GgufFile::read(const std::string& name) const {
   const GgufTensorInfo* info = find(name);
   LLM_CHECK_MSG(info != nullptr, path_ << ": нет тензора " << name);
@@ -561,6 +587,16 @@ SafeTensors gguf_tensors(const GgufFile& file, const HfConfig& config) {
     if (info.dims.size() == 2 && !permuted && ggml_type_supported(info.type)) {
       made.make_rows = [shared, source](int64_t first, int64_t count) {
         return shared->read_rows(source, first, count);
+      };
+    }
+    // Блоки Q4_0 отдаются и как есть: загрузчику в q4 они подходят без
+    // пересчёта. Только для строк, идущих в модель в файловом порядке: у Q и K
+    // llama строки переставлены (permuted), и там остаётся путь через float.
+    if (info.dims.size() == 2 && !permuted &&
+        info.type == static_cast<uint32_t>(GgmlType::kQ4_0) &&
+        info.dims[0] % kQuantBlock == 0) {
+      made.make_q4_rows = [shared, source](int64_t first, int64_t count) {
+        return shared->read_q4_rows(source, first, count);
       };
     }
     added.push_back(made);

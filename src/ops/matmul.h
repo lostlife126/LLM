@@ -87,6 +87,10 @@ Tensor matmul_int4(const Tensor& a, const Int4Matrix& b);
 // квантуется левая сторона, и ошибка меньше.
 Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b);
 
+// То же для четырёх разрядов: столбцы разворачиваются кусками и идут в обычный
+// GEMM. Нужна модели kInt4Only, где float-матрицы нет вовсе.
+Tensor matmul_dequantized(const Tensor& a, const Int4Matrix& b);
+
 // out = alpha * a * b + beta * out. Форма out должна совпадать с формой
 // результата matmul(a, b), размещение — плотное.
 void matmul_into(const Tensor& a, const Tensor& b, float alpha, float beta,

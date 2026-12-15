@@ -378,6 +378,7 @@ SafeTensors SafeTensors::with_names(
   SafeTensors copy = *this;
   copy.makers_.clear();
   copy.row_makers_.clear();
+  copy.q4_makers_.clear();
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
     copy.entries_[i].name = rename(entries_[i].name);
     const std::map<std::string, std::function<Tensor()>>::const_iterator made =
@@ -390,6 +391,12 @@ SafeTensors SafeTensors::with_names(
         rows_made = row_makers_.find(entries_[i].name);
     if (rows_made != row_makers_.end()) {
       copy.row_makers_[copy.entries_[i].name] = rows_made->second;
+    }
+    const std::map<std::string,
+                   std::function<Int4Weights(int64_t, int64_t)>>::const_iterator
+        q4_made = q4_makers_.find(entries_[i].name);
+    if (q4_made != q4_makers_.end()) {
+      copy.q4_makers_[copy.entries_[i].name] = q4_made->second;
     }
   }
   for (std::size_t i = 0; i < copy.entries_.size(); ++i) {
@@ -585,8 +592,14 @@ SafeTensors SafeTensors::with_replaced(
     made.synthetic = true;
     copy.entries_.push_back(made);
     copy.makers_[added[i].name] = added[i].make;
+    // Строчные читатели скрытого тензора с тем же именем к новому не относятся.
+    copy.row_makers_.erase(added[i].name);
+    copy.q4_makers_.erase(added[i].name);
     if (added[i].make_rows) {
       copy.row_makers_[added[i].name] = added[i].make_rows;
+    }
+    if (added[i].make_q4_rows) {
+      copy.q4_makers_[added[i].name] = added[i].make_q4_rows;
     }
   }
   return copy;
@@ -609,6 +622,24 @@ Tensor SafeTensors::read(const std::string& name) const {
   Tensor out = Tensor::uninitialized(Shape(found.shape));
   fill(found, 0, found.numel(), out.data());
   return out;
+}
+
+bool SafeTensors::has_q4_rows(const std::string& name) const {
+  return q4_makers_.find(name) != q4_makers_.end();
+}
+
+Int4Weights SafeTensors::read_q4_rows(const std::string& name,
+                                      int64_t first_row, int64_t count) const {
+  const SafeTensorEntry& found = entry(name);
+  const std::map<std::string,
+                 std::function<Int4Weights(int64_t, int64_t)>>::const_iterator
+      maker = q4_makers_.find(name);
+  LLM_CHECK_MSG(maker != q4_makers_.end(),
+                "у тензора " << name << " нет готовых четырёхразрядных строк");
+  LLM_CHECK_MSG(found.shape.size() == 2 && first_row >= 0 && count >= 0 &&
+                    first_row + count <= found.shape[0],
+                "тензор " << name << ": строки вне матрицы");
+  return maker->second(first_row, count);
 }
 
 Tensor SafeTensors::read_rows(const std::string& name, int64_t first_row,

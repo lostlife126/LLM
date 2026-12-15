@@ -55,6 +55,12 @@ enum class WeightStorage {
   // у неё цена другая: ошибка квантования на ВХОДЕ попадает во все слои, а не
   // в один. Её цена измерена и записана в README; по умолчанию таблица float.
   kInt8WithTable,
+  // Как kInt8Only, но матрица в четырёх разрядах (core/int4.h): 0.625 байта на
+  // вес. Единственный способ загрузить файл Q4_0 без обратного раздувания в
+  // восемь разрядов; блоки Q4_0 попадают в модель как есть (serialize/gguf.h).
+  // Таблица эмбеддингов float, как у kInt8Only. Чекпойнта .llmq у такой модели
+  // нет: формат хранит int8.
+  kInt4Only,
 };
 
 // Режим без float-матриц? Любой, кроме обычного.
@@ -62,22 +68,34 @@ inline bool storage_is_quantized(WeightStorage storage) {
   return storage != WeightStorage::kFloat;
 }
 
+// Режим четырёх разрядов?
+inline bool storage_is_four_bit(WeightStorage storage) {
+  return storage == WeightStorage::kInt4Only;
+}
+
 // Слот параметра: куда класть загруженный вес.
 //
-// Ровно одно из двух: value (обычный параметр, float) или quantized (матрица,
-// живущая только квантованной; тогда value == nullptr, а форма — это
-// (depth, width) логической матрицы (вход, выход)).
+// Ровно одно из трёх: value (обычный параметр, float), quantized (матрица в
+// восьми разрядах) или quantized4 (в четырёх); в двух последних случаях матрица
+// живёт только квантованной, value == nullptr, а форма — это (depth, width)
+// логической матрицы (вход, выход).
 struct NamedParameter {
   std::string name;
   autograd::Var* value = nullptr;
   Int8Weights* quantized = nullptr;
-  int64_t depth = 0;  // только для quantized
-  int64_t width = 0;  // только для quantized
+  Int4Weights* quantized4 = nullptr;
+  int64_t depth = 0;  // только для квантованных
+  int64_t width = 0;  // только для квантованных
   // Только для quantized: источник приходит построчно, то есть как матрица
   // (width, depth), строка которой — столбец хранилища. Так лежит таблица
   // эмбеддингов (словарь, d_model), и транспонировать её для квантования не
   // нужно.
   bool rows = false;
+
+  // Квантованный слот любой разрядности.
+  bool is_quantized() const {
+    return quantized != nullptr || quantized4 != nullptr;
+  }
 };
 
 // Кладёт тензор в слот. Для float-слота это копирование, для квантованного —
@@ -105,6 +123,13 @@ int64_t slot_numel(const NamedParameter& slot);
 void begin_weight_rows(const NamedParameter& slot);
 void assign_weight_rows(const NamedParameter& slot, int64_t first_row,
                         const Tensor& chunk, const std::string& what);
+
+// То же для слота в четырёх разрядах, но порция приходит УЖЕ квантованной
+// (блоки Q4_0 из GGUF): столбцы chunk.width штук кладутся в [first_column,
+// first_column + chunk.width) как есть, без пересчёта. Счёт порций ведётся так
+// же, как у assign_weight_rows. Отказ для слота не в четырёх разрядах.
+void assign_int4_columns(const NamedParameter& slot, int64_t first_column,
+                         const Int4Weights& chunk, const std::string& what);
 
 // Сколько строк слота читать за раз, чтобы порция float занимала порядка
 // бюджета (по умолчанию 4 МБ). Не меньше одной строки.
@@ -377,7 +402,9 @@ class Linear {
   // не вместо него, как у pack_int8, и по тем же причинам: даёт скорость, а не
   // вместимость. Заменяет восьмиразрядную копию, если она была: обе сразу
   // слой не держит, чтобы не было вопроса, какая из них считает.
-  // В режиме kInt8Only float-веса нет, и квантовать в четыре разряда нечего.
+  // В режиме kInt8Only float-веса нет, и квантовать в четыре разряда нечего;
+  // в режиме kInt4Only четыре разряда — единственная копия, и вернуть надо её
+  // размер.
   bool uses_int4() const { return !int4_.values.empty() && !has_lora_; }
   void drop_int4();
 
@@ -403,6 +430,9 @@ class Linear {
   // матрицы (вход, выход) хранится отдельно, потому что узнать её больше не
   // откуда.
   bool quantized_only_ = false;
+  // Только квантованный вес именно в четырёх разрядах (kInt4Only): матрица
+  // лежит в int4_, а не в int8_.
+  bool four_bit_ = false;
   int64_t in_features_ = 0;
   int64_t out_features_ = 0;
   std::vector<Half> half_;
@@ -980,6 +1010,8 @@ class Model {
 
   // Хранятся ли большие матрицы только квантованными. См. WeightStorage.
   bool weights_quantized_only() const { return storage_is_quantized(storage_); }
+  // И притом в четырёх разрядах (kInt4Only).
+  bool weights_four_bit() const { return storage_is_four_bit(storage_); }
 
   // Квантована ли таблица эмбеддингов (kInt8WithTable). Тогда float-таблицы нет
   // вовсе: строки на входе восстанавливаются из квантованного хранилища, а при

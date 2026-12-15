@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/int4.h"
 #include "core/tensor.h"
 
 namespace llm {
@@ -113,6 +114,11 @@ class SafeTensors {
     // Необязательно: сразу count строк, начиная с first (для матриц, которые
     // умеют отдавать строки без целого тензора, — таблица эмбеддингов GGUF).
     std::function<Tensor(int64_t, int64_t)> make_rows;
+    // Необязательно: те же строки, но уже в четырёх разрядах (core/int4.h) —
+    // столбцы хранилища глубины «число столбцов матрицы». Есть у тензоров,
+    // которые в файле и так лежат блоками того же устройства (Q4_0 в GGUF):
+    // загрузчику в q4 их не нужно разворачивать в float и квантовать заново.
+    std::function<Int4Weights(int64_t, int64_t)> make_q4_rows;
   };
 
   // Набор из одних вычисляемых тензоров: файла за ним нет.
@@ -157,6 +163,14 @@ class SafeTensors {
   Tensor read_rows(const std::string& name, int64_t first_row,
                    int64_t count) const;
 
+  // Есть ли у тензора готовые четырёхразрядные строки (см. Synthetic).
+  bool has_q4_rows(const std::string& name) const;
+
+  // count строк с first_row, как столбцы четырёхразрядного хранилища глубины
+  // «число столбцов матрицы». Отказ, если has_q4_rows(name) ложно.
+  Int4Weights read_q4_rows(const std::string& name, int64_t first_row,
+                           int64_t count) const;
+
   // Метаданные из поля __metadata__, если оно есть. Туда кладут формат
   // («pt») и иногда происхождение модели; для загрузки не нужны, но в
   // сообщении об ошибке помогают понять, что за файл подсунули.
@@ -192,6 +206,8 @@ class SafeTensors {
   // Вычисляемые тензоры по именам; их записи в entries_ помечены synthetic.
   std::map<std::string, std::function<Tensor()>> makers_;
   std::map<std::string, std::function<Tensor(int64_t, int64_t)>> row_makers_;
+  std::map<std::string, std::function<Int4Weights(int64_t, int64_t)>>
+      q4_makers_;
 };
 
 // Преобразования половинной точности. Вынесены наружу ради тестов: ошибка

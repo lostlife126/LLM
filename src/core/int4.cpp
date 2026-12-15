@@ -1,5 +1,6 @@
 #include "core/int4.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "core/check.h"
@@ -88,6 +89,75 @@ Int4Weights quantize_weights_int4(const Tensor& weight) {
                       result.scales.data() + out * blocks);
   }
   return result;
+}
+
+Int4Weights allocate_int4_weights(int64_t depth, int64_t width) {
+  LLM_CHECK_MSG(depth >= 0 && width >= 0,
+                "форма хранилища отрицательна: " << depth << " x " << width);
+  Int4Weights result;
+  result.depth = depth;
+  result.width = width;
+  // Нулевые байты — это коды 0, а не нуль веса (нуль — код 8), но с нулевым
+  // масштабом значение всё равно нуль; и непокрытый столбец заметен тестом.
+  result.values.assign(static_cast<std::size_t>(width * int4_row_bytes(depth)),
+                       0);
+  result.scales.assign(static_cast<std::size_t>(width * quant_blocks(depth)),
+                       0.0f);
+  return result;
+}
+
+void quantize_rows_into(const Tensor& rows, int64_t first,
+                        Int4Weights* target) {
+  LLM_CHECK_MSG(
+      rows.rank() == 2,
+      "построчное квантование ожидает ранг 2, получено " << rows.shape());
+  LLM_CHECK_MSG(rows.dim(1) == target->depth,
+                "порция строк имеет длину " << rows.dim(1)
+                                            << ", а хранилищу нужна глубина "
+                                            << target->depth);
+  LLM_CHECK_MSG(first >= 0 && first + rows.dim(0) <= target->width,
+                "порция строк [" << first << ", " << first + rows.dim(0)
+                                 << ") выходит за ширину хранилища "
+                                 << target->width);
+  const Tensor dense = rows.is_contiguous() ? rows : rows.contiguous();
+  const int64_t blocks = quant_blocks(target->depth);
+  const int64_t row_bytes = int4_row_bytes(target->depth);
+  for (int64_t row = 0; row < dense.dim(0); ++row) {
+    const int64_t column = first + row;
+    quantize_row_int4(dense.data() + row * target->depth, target->depth,
+                      target->values.data() + column * row_bytes,
+                      target->scales.data() + column * blocks);
+  }
+}
+
+Int4Weights quantize_rows_int4(const Tensor& rows) {
+  LLM_CHECK_MSG(
+      rows.rank() == 2,
+      "построчное квантование ожидает ранг 2, получено " << rows.shape());
+  Int4Weights result = allocate_int4_weights(rows.dim(1), rows.dim(0));
+  quantize_rows_into(rows, 0, &result);
+  return result;
+}
+
+void copy_int4_columns(const Int4Weights& chunk, int64_t first,
+                       Int4Weights* target) {
+  LLM_CHECK_MSG(chunk.depth == target->depth,
+                "порция столбцов имеет глубину "
+                    << chunk.depth << ", а хранилищу нужна " << target->depth);
+  LLM_CHECK_MSG(first >= 0 && first + chunk.width <= target->width,
+                "порция столбцов [" << first << ", " << first + chunk.width
+                                    << ") выходит за ширину хранилища "
+                                    << target->width);
+  const int64_t row_bytes = int4_row_bytes(target->depth);
+  const int64_t blocks = quant_blocks(target->depth);
+  LLM_CHECK_MSG(
+      static_cast<int64_t>(chunk.values.size()) == chunk.width * row_bytes &&
+          static_cast<int64_t>(chunk.scales.size()) == chunk.width * blocks,
+      "размеры порции не сходятся с её формой");
+  std::copy(chunk.values.begin(), chunk.values.end(),
+            target->values.begin() + first * row_bytes);
+  std::copy(chunk.scales.begin(), chunk.scales.end(),
+            target->scales.begin() + first * blocks);
 }
 
 }  // namespace llm

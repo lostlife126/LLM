@@ -8,6 +8,7 @@
 // Эталоны написаны в тесте «от смысла» (код элемента — по его месту в блоке,
 // произведение — циклом), а не вызовом тех функций, которые проверяются.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include "nn/model.h"
 #include "ops/int4_dot.h"
 #include "ops/matmul.h"
+#include "serialize/checkpoint.h"
 #include "testing.h"
 
 namespace {
@@ -698,4 +700,189 @@ LLM_TEST(Int4Model, TiedHeadIsQuantisedAndDroppedWhenWeightsAreHanded) {
   packed.parameters();
   LLM_CHECK(bitwise_equal(packed.output_logits(Var::constant(hidden)).value(),
                           plain.output_logits(Var::constant(hidden)).value()));
+}
+
+// --- WeightStorage::kInt4Only: матрицы только в четырёх разрядах ---
+
+namespace {
+
+ModelConfig four_bit_config(bool tied) {
+  ModelConfig config;
+  config.vocab_size = 96;
+  config.d_model = 64;
+  config.n_layers = 2;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 32;
+  config.ffn_hidden = 128;
+  config.tie_embeddings = tied;
+  config.validate();
+  return config;
+}
+
+// Кладёт веса float-модели в слоты модели без float-матриц, как делает
+// загрузчик: матрицы квантуются на лету.
+void load_from(Model* target, Model* source) {
+  std::vector<llm::nn::NamedParameter> slots = target->weight_slots();
+  std::vector<llm::nn::NamedParameter> values = source->parameters();
+  LLM_CHECK_EQ(slots.size(), values.size());
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    LLM_CHECK(slots[i].name == values[i].name);
+    llm::nn::assign_weight(slots[i], values[i].value->value(), slots[i].name);
+  }
+  target->finish_loading();
+}
+
+}  // namespace
+
+LLM_TEST(Int4Only, MatricesAreOnlyFourBitAndDecodeLikePackInt4) {
+  for (int tied = 0; tied < 2; ++tied) {
+    const ModelConfig config = four_bit_config(tied == 1);
+    Model reference(config, 41);
+    Model only(config, 42, llm::nn::WeightStorage::kInt4Only);
+    LLM_CHECK(only.weights_quantized_only() && only.weights_four_bit());
+    load_from(&only, &reference);
+
+    // Слоты: у каждой матрицы четырёхразрядное хранилище и никакого float.
+    int64_t matrices = 0;
+    for (const llm::nn::NamedParameter& slot : only.weight_slots()) {
+      if (slot.quantized4 != nullptr) {
+        LLM_CHECK(slot.quantized == nullptr && slot.value == nullptr);
+        ++matrices;
+      } else {
+        LLM_CHECK(slot.value != nullptr);
+      }
+    }
+    // 2 слоя по 7 матриц и, у несвязанных эмбеддингов, голова.
+    LLM_CHECK_EQ(matrices, static_cast<int64_t>(tied == 1 ? 14 : 15));
+    only.finish_loading();
+
+    // Те же числа, что у float-модели после pack_int4: хранилище побитово то
+    // же, ядро то же. Один токен — строк не больше порога у обеих (у связанной
+    // головы тоже).
+    const int64_t packed_bytes = reference.pack_int4();
+    const std::vector<int32_t> one = {7};
+    const llm::autograd::NoGradGuard no_grad;
+    const llm::Tensor want = reference.forward(one, 1, 1).value().contiguous();
+    const llm::Tensor got = only.forward(one, 1, 1).value().contiguous();
+    LLM_CHECK_MSG(bitwise_equal(want, got),
+                  "tied=" << tied << ": логиты не совпали с pack_int4");
+    // Вместимость: pack_int4 возвращает размер четырёхразрядных матриц и у
+    // модели kInt4Only (она же единственная копия).
+    LLM_CHECK_EQ(only.pack_int4(), packed_bytes);
+
+    // Байты: матрицы 20 байт на 32 веса, остальное float.
+    const llm::nn::Model::WeightBytes bytes = only.weight_bytes();
+    LLM_CHECK_EQ(bytes.quantized_bytes, packed_bytes);
+    LLM_CHECK_GT(bytes.float_bytes, static_cast<int64_t>(96 * 64 * 4 - 1));
+  }
+}
+
+LLM_TEST(Int4Only, ManyRowsGoThroughRestoredWeightsAndAgreeWithFloatOfThem) {
+  const ModelConfig config = four_bit_config(false);
+  Model reference(config, 51);
+  Model only(config, 52, llm::nn::WeightStorage::kInt4Only);
+  load_from(&only, &reference);
+
+  // Эталон — float-модель с теми же значениями, что восстанавливаются из
+  // четырёх разрядов: матрицы заменяются на dequantize(quantize(w)).
+  Model restored(config, 53);
+  {
+    std::vector<llm::nn::NamedParameter> from = reference.parameters();
+    std::vector<llm::nn::NamedParameter> into = restored.parameters();
+    for (std::size_t i = 0; i < from.size(); ++i) {
+      const llm::Tensor& w = from[i].value->value();
+      llm::Tensor& out = into[i].value->value();
+      const bool matrix = w.rank() == 2 && w.dim(0) != config.vocab_size;
+      if (!matrix) {
+        std::copy(w.data(), w.data() + w.numel(), out.data());
+        continue;
+      }
+      const llm::Int4Weights q = llm::quantize_weights_int4(w);
+      const int64_t blocks = llm::quant_blocks(q.depth);
+      std::vector<float> column(static_cast<std::size_t>(q.depth));
+      for (int64_t o = 0; o < q.width; ++o) {
+        llm::dequantize_row_int4(
+            q.values.data() + o * llm::int4_row_bytes(q.depth),
+            q.scales.data() + o * blocks, q.depth, column.data());
+        for (int64_t k = 0; k < q.depth; ++k) {
+          out(k, o) = column[static_cast<std::size_t>(k)];
+        }
+      }
+    }
+  }
+  // Строк больше порога (16): у модели kInt4Only веса восстанавливаются
+  // кусками.
+  std::vector<int32_t> ids;
+  for (int i = 0; i < 20; ++i) ids.push_back(3 + i);
+  const llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor want = restored.forward(ids, 1, 20).value().contiguous();
+  const llm::Tensor got = only.forward(ids, 1, 20).value().contiguous();
+  // Измерено: расхождения нет вовсе. Куски GEMM по столбцам считают каждый
+  // столбец тем же порядком суммирования, что и целая матрица.
+  LLM_CHECK_MSG(bitwise_equal(want, got),
+                "расхождение " << worst_difference(want, got));
+}
+
+LLM_TEST(Int4Only, RefusesWhatNeedsFloatOrEightBitsAndReadsFloatCheckpoints) {
+  const ModelConfig config = four_bit_config(false);
+  Model reference(config, 61);
+  Model only(config, 62, llm::nn::WeightStorage::kInt4Only);
+  load_from(&only, &reference);
+  LLM_EXPECT_THROWS(only.pack_int8());
+  LLM_EXPECT_THROWS(only.parameters());
+  LLM_EXPECT_THROWS(only.pack_half());
+  // Градиента до весов нет.
+  const std::vector<int32_t> ids = {1, 2};
+  LLM_EXPECT_THROWS(only.forward(ids, 1, 2));
+
+  // Чекпоинта .llmq у такой модели нет: записать нельзя, и квантованный файл в
+  // неё не читается.
+  const std::string eight_path = "/tmp/llm_int4only_eight.llmq";
+  const std::string float_path = "/tmp/llm_int4only_float.llm";
+  LLM_EXPECT_THROWS(
+      llm::serialize::save_quantized_checkpoint(eight_path, &only, 0));
+  Model eight(config, 63, llm::nn::WeightStorage::kInt8Only);
+  load_from(&eight, &reference);
+  llm::serialize::save_quantized_checkpoint(eight_path, &eight, 0);
+  Model target(config, 64, llm::nn::WeightStorage::kInt4Only);
+  LLM_EXPECT_THROWS(llm::serialize::load_checkpoint(eight_path, &target));
+
+  // Обычный float-файл читается, матрицы квантуются в четыре разряда ровно как
+  // при загрузке из весов.
+  llm::serialize::save_checkpoint(float_path, &reference, 5);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(float_path, &target),
+               static_cast<int64_t>(5));
+  const std::vector<llm::nn::NamedParameter> a = only.weight_slots();
+  const std::vector<llm::nn::NamedParameter> b = target.weight_slots();
+  int64_t compared = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].quantized4 == nullptr) {
+      continue;
+    }
+    LLM_CHECK(b[i].quantized4 != nullptr);
+    LLM_CHECK_MSG(a[i].quantized4->values == b[i].quantized4->values &&
+                      a[i].quantized4->scales == b[i].quantized4->scales,
+                  a[i].name);
+    ++compared;
+  }
+  LLM_CHECK_GT(compared, 14);
+  std::remove(eight_path.c_str());
+  std::remove(float_path.c_str());
+}
+
+LLM_TEST(Int4Only, TableInFourBitsIsRefusedBecauseNoModeProducesIt) {
+  llm::Int4Weights storage;
+  llm::nn::NamedParameter slot;
+  slot.name = "table";
+  slot.quantized4 = &storage;
+  slot.depth = 32;
+  slot.width = 4;
+  slot.rows = true;
+  LLM_EXPECT_THROWS(llm::nn::assign_weight(
+      slot, llm::Tensor::zeros(llm::Shape({4, 32})), "тест"));
+  // Обычный слот-матрица того же размера принимает.
+  slot.rows = false;
+  llm::nn::assign_weight(slot, llm::Tensor::zeros(llm::Shape({32, 4})), "тест");
+  LLM_CHECK_EQ(storage.width, static_cast<int64_t>(4));
 }

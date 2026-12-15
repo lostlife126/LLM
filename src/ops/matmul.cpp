@@ -231,7 +231,15 @@ Tensor matmul_int4(const Tensor& a, const Int4Matrix& b) {
   return out;
 }
 
-Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
+namespace {
+
+// Общее тело восстановления кусками для обоих форматов: формат знает только,
+// как развернуть один столбец (глубина k) в float, остальное — разбиение на
+// куски и обычный GEMM — одно и то же. Один код, а не два, чтобы порог
+// между целочисленным и float-путём одинаково значил «то же самое» у q8 и q4.
+template <typename Matrix, typename Column>
+Tensor dequantized_product(const Tensor& a, const Matrix& b,
+                           const Column& dequantize_column) {
   LLM_CHECK_MSG(
       a.rank() == 2 || a.rank() == 3,
       "matmul_dequantized ожидает ранг 2 или 3, получено " << a.shape());
@@ -250,7 +258,6 @@ Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
     return out;
   }
   const Tensor dense = a.is_contiguous() ? a : a.contiguous();
-  const int64_t blocks = quant_blocks(k);
 
   // Кусок — столько столбцов, чтобы float-копия куска занимала порядка четырёх
   // мегабайт. Не меньше одного столбца: у очень глубокой матрицы кусок из
@@ -273,9 +280,7 @@ Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
                    [&](int64_t begin, int64_t end) {
                      std::vector<float> column(static_cast<std::size_t>(k));
                      for (int64_t j = begin; j < end; ++j) {
-                       dequantize_row_int8(b.values + (first + j) * k,
-                                           b.scales + (first + j) * blocks, k,
-                                           column.data());
+                       dequantize_column(first + j, column.data());
                        for (int64_t i = 0; i < k; ++i) {
                          target[i * width + j] =
                              column[static_cast<std::size_t>(i)];
@@ -291,6 +296,25 @@ Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
     }
   }
   return out;
+}
+
+}  // namespace
+
+Tensor matmul_dequantized(const Tensor& a, const Int8Matrix& b) {
+  const int64_t blocks = quant_blocks(b.depth);
+  return dequantized_product(a, b, [&](int64_t column, float* out) {
+    dequantize_row_int8(b.values + column * b.depth, b.scales + column * blocks,
+                        b.depth, out);
+  });
+}
+
+Tensor matmul_dequantized(const Tensor& a, const Int4Matrix& b) {
+  const int64_t blocks = quant_blocks(b.depth);
+  const int64_t row_bytes = int4_row_bytes(b.depth);
+  return dequantized_product(a, b, [&](int64_t column, float* out) {
+    dequantize_row_int4(b.values + column * row_bytes,
+                        b.scales + column * blocks, b.depth, out);
+  });
 }
 
 void matmul_into(const Tensor& a, const Tensor& b, float alpha, float beta,

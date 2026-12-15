@@ -148,6 +148,7 @@ Linear::Linear(int64_t in_features, int64_t out_features, float init_std,
                Rng* rng, bool with_bias, WeightStorage storage)
     : has_bias_(with_bias),
       quantized_only_(storage_is_quantized(storage)),
+      four_bit_(storage_is_four_bit(storage)),
       in_features_(in_features),
       out_features_(out_features) {
   // Float-вес заводится только в обычном режиме. В kInt8Only его нет вовсе, и
@@ -191,6 +192,11 @@ void Linear::pack_half() {
 }
 
 int64_t Linear::pack_int8() {
+  // В режиме kInt4Only единственная копия лежит в четырёх разрядах, и
+  // поднять её в восемь значило бы выдумать точность, которой нет.
+  LLM_CHECK_MSG(!four_bit_,
+                "у слоя вес только в четырёх разрядах (режим kInt4Only): "
+                "в восемь разрядов его не вернуть");
   // В режиме kInt8Only вес УЖЕ квантован, и квантовать больше нечего.
   if (quantized_only_) {
     return int8_.bytes();
@@ -201,6 +207,11 @@ int64_t Linear::pack_int8() {
 }
 
 int64_t Linear::pack_int4() {
+  // В режиме kInt4Only вес УЖЕ в четырёх разрядах: квантовать нечего, копия
+  // одна, и она же считает.
+  if (four_bit_) {
+    return int4_.bytes();
+  }
   LLM_CHECK_MSG(!quantized_only_,
                 "у слоя нет float-веса (режим kInt8Only): в четыре разряда "
                 "квантовать нечего");
@@ -210,6 +221,10 @@ int64_t Linear::pack_int4() {
 }
 
 void Linear::drop_int4() {
+  // В режиме kInt4Only это единственная копия веса (как drop_int8 у kInt8Only).
+  if (four_bit_) {
+    return;
+  }
   int4_.values.clear();
   int4_.scales.clear();
   std::vector<uint8_t>().swap(int4_.values);
@@ -234,16 +249,26 @@ Var Linear::forward_quantized_only(const Var& input) const {
                 "у слоя нет float-веса (режим kInt8Only), градиент до него "
                 "считать не к чему: модель с такими весами работает только "
                 "внутри NoGradGuard");
-  LLM_CHECK_MSG(!int8_.values.empty(),
-                "веса слоя не загружены: модель в режиме kInt8Only нужно "
-                "заполнить через weight_slots() и вызвать finish_loading()");
+  LLM_CHECK_MSG(four_bit_ ? !int4_.values.empty() : !int8_.values.empty(),
+                "веса слоя не загружены: модель в режиме kInt8Only/kInt4Only "
+                "нужно заполнить через weight_slots() и вызвать "
+                "finish_loading()");
   const Tensor& x = input.value();
   LLM_CHECK_MSG(x.rank() >= 2 && x.dim(-1) == in_features_,
                 "вход " << x.shape() << " не подходит слою на " << in_features_
                         << " входов");
   const int64_t rows = x.numel() / in_features_;
   Tensor result;
-  if (rows <= kInt8OnlyMaxRows && x.rank() <= 3) {
+  if (four_bit_) {
+    // Порог тот же, что у восьми разрядов, и так же провизорный: у q4 он не
+    // измерялся (замеры ждут согласования).
+    if (rows <= kInt8OnlyMaxRows && x.rank() <= 3) {
+      result = ops::matmul_int4(x, int4_.matrix());
+    } else {
+      LLM_CHECK_MSG(x.rank() <= 3, "ранг входа больше трёх не поддержан");
+      result = ops::matmul_dequantized(x, int4_.matrix());
+    }
+  } else if (rows <= kInt8OnlyMaxRows && x.rank() <= 3) {
     result = ops::matmul_int8(x, int8_.matrix());
   } else {
     // Строк больше порога: целочисленный проход медленнее восстановления
@@ -396,7 +421,11 @@ void Linear::collect(const std::string& prefix,
   if (quantized_only_) {
     // Слот квантованной матрицы: наружу отдаётся не float-тензор (его нет), а
     // место, куда загрузчик положит квантованное.
-    parameter.quantized = &int8_;
+    if (four_bit_) {
+      parameter.quantized4 = &int4_;
+    } else {
+      parameter.quantized = &int8_;
+    }
     parameter.depth = in_features_;
     parameter.width = out_features_;
   } else {
@@ -3589,7 +3618,7 @@ int64_t Model::pack_int8() {
 }
 
 int64_t Model::pack_int4() {
-  LLM_CHECK_MSG(!weights_quantized_only(),
+  LLM_CHECK_MSG(!weights_quantized_only() || weights_four_bit(),
                 "у модели нет float-весов (режим kInt8Only): в четыре разряда "
                 "квантовать нечего");
   int64_t bytes = 0;
@@ -3598,6 +3627,10 @@ int64_t Model::pack_int4() {
   }
   if (!config_.tie_embeddings) {
     return bytes + lm_head_.pack_int4();
+  }
+  // У модели kInt4Only выходная проекция уже собрана finish_loading.
+  if (weights_four_bit()) {
+    return bytes + int4_embedding_.bytes();
   }
   // Выходная проекция при связанных эмбеддингах — транспонированная таблица;
   // как и у pack_int8, квантуется транспонированный вид без перекладывания.
@@ -3639,6 +3672,11 @@ void Model::finish_loading() {
   // загрузке пришла float: она нужна и как таблица строк на входе, там
   // квантованной её использовать нельзя. Строка таблицы — столбец выходного
   // веса, поэтому квантуется транспонированный вид без перекладывания.
+  if (weights_four_bit()) {
+    int4_embedding_ =
+        quantize_weights_int4(token_embedding_.value().transpose(0, 1));
+    return;
+  }
   int8_embedding_ =
       quantize_weights_int8(token_embedding_.value().transpose(0, 1));
 }
@@ -3649,13 +3687,15 @@ Model::WeightBytes Model::weight_bytes() {
   for (std::size_t i = 0; i < all.size(); ++i) {
     if (all[i].quantized != nullptr) {
       bytes.quantized_bytes += all[i].quantized->bytes();
+    } else if (all[i].quantized4 != nullptr) {
+      bytes.quantized_bytes += all[i].quantized4->bytes();
     } else {
       bytes.float_bytes += all[i].value->numel() * 4;
     }
   }
   // Квантованная выходная проекция при связанных эмбеддингах — отдельная копия
   // таблицы, и она тоже занимает память.
-  bytes.quantized_bytes += int8_embedding_.bytes();
+  bytes.quantized_bytes += int8_embedding_.bytes() + int4_embedding_.bytes();
   return bytes;
 }
 
@@ -3851,16 +3891,22 @@ int64_t Model::parameter_count() {
 }
 
 int64_t slot_numel(const NamedParameter& slot) {
-  return slot.quantized != nullptr ? slot.depth * slot.width
-                                   : slot.value->numel();
+  return slot.is_quantized() ? slot.depth * slot.width : slot.value->numel();
 }
 
 void assign_weight(const NamedParameter& slot, const Tensor& source,
                    const std::string& what) {
-  if (slot.quantized != nullptr) {
+  if (slot.is_quantized()) {
     // Квантуется на лету: float-копия матрицы живёт ровно столько, сколько
     // этот вызов, и новой не заводится.
+    const bool four = slot.quantized4 != nullptr;
     if (slot.rows) {
+      // Таблица эмбеддингов в четырёх разрядах не бывает: у kInt4Only она
+      // float (строки на входе квантованными не читаются), и такой слот
+      // появился бы только по ошибке.
+      LLM_CHECK_MSG(!four, "слот " << slot.name
+                                   << ": таблица в четырёх разрядах не "
+                                      "поддерживается");
       LLM_CHECK_MSG(source.rank() == 2 && source.dim(0) == slot.width &&
                         source.dim(1) == slot.depth,
                     what << ": форма " << source.shape() << ", а слоту "
@@ -3874,7 +3920,11 @@ void assign_weight(const NamedParameter& slot, const Tensor& source,
                   what << ": форма " << source.shape() << ", а слоту "
                        << slot.name << " нужна (" << slot.depth << ", "
                        << slot.width << ")");
-    *slot.quantized = quantize_weights_int8(source);
+    if (four) {
+      *slot.quantized4 = quantize_weights_int4(source);
+    } else {
+      *slot.quantized = quantize_weights_int8(source);
+    }
     return;
   }
   Tensor& target = slot.value->value();
@@ -3901,7 +3951,7 @@ std::map<std::string, int64_t>& chunk_counters() {
 }
 
 void check_streamable(const NamedParameter& slot, const char* caller) {
-  LLM_CHECK_MSG(slot.quantized != nullptr,
+  LLM_CHECK_MSG(slot.is_quantized(),
                 caller << ": слот " << slot.name << " не квантованный");
 }
 
@@ -3931,7 +3981,11 @@ int64_t weight_rows_per_chunk(const NamedParameter& slot) {
 
 void begin_weight_rows(const NamedParameter& slot) {
   check_streamable(slot, "begin_weight_rows");
-  *slot.quantized = allocate_int8_weights(slot.depth, slot.width);
+  if (slot.quantized4 != nullptr) {
+    *slot.quantized4 = allocate_int4_weights(slot.depth, slot.width);
+  } else {
+    *slot.quantized = allocate_int8_weights(slot.depth, slot.width);
+  }
 }
 
 void assign_weight_rows(const NamedParameter& slot, int64_t first_row,
@@ -3942,6 +3996,17 @@ void assign_weight_rows(const NamedParameter& slot, int64_t first_row,
                      << slot.name << " нужны строки длины " << slot.depth);
   // Хранилище должно быть заведено begin_weight_rows под ту же форму: иначе
   // порция легла бы в чужой или пустой буфер.
+  if (slot.quantized4 != nullptr) {
+    LLM_CHECK_MSG(
+        slot.quantized4->depth == slot.depth &&
+            slot.quantized4->width == slot.width &&
+            static_cast<int64_t>(slot.quantized4->values.size()) ==
+                slot.width * int4_row_bytes(slot.depth),
+        what << ": слот " << slot.name << " не подготовлен begin_weight_rows");
+    quantize_rows_into(chunk, first_row, slot.quantized4);
+    ++chunk_counters()[slot.name];
+    return;
+  }
   LLM_CHECK_MSG(
       slot.quantized->depth == slot.depth &&
           slot.quantized->width == slot.width &&
@@ -3949,6 +4014,25 @@ void assign_weight_rows(const NamedParameter& slot, int64_t first_row,
               slot.depth * slot.width,
       what << ": слот " << slot.name << " не подготовлен begin_weight_rows");
   quantize_rows_into(chunk, first_row, slot.quantized);
+  ++chunk_counters()[slot.name];
+}
+
+void assign_int4_columns(const NamedParameter& slot, int64_t first_column,
+                         const Int4Weights& chunk, const std::string& what) {
+  LLM_CHECK_MSG(slot.quantized4 != nullptr,
+                what << ": слот " << slot.name
+                     << " не в четырёх разрядах: готовые блоки Q4_0 класть "
+                        "некуда");
+  LLM_CHECK_MSG(chunk.depth == slot.depth,
+                what << ": порция глубины " << chunk.depth << ", а слоту "
+                     << slot.name << " нужна " << slot.depth);
+  LLM_CHECK_MSG(
+      slot.quantized4->depth == slot.depth &&
+          slot.quantized4->width == slot.width &&
+          static_cast<int64_t>(slot.quantized4->values.size()) ==
+              slot.width * int4_row_bytes(slot.depth),
+      what << ": слот " << slot.name << " не подготовлен begin_weight_rows");
+  copy_int4_columns(chunk, first_column, slot.quantized4);
   ++chunk_counters()[slot.name];
 }
 

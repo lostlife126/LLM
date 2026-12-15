@@ -45,6 +45,18 @@ void copy_into(const Tensor& source, const nn::NamedParameter* destination,
   *values_copied += source.numel();
 }
 
+// Форма тензора в файле; отказ, если такого тензора нет.
+std::vector<int64_t> shape_in_file(const SafeTensors& file,
+                                   const std::string& name) {
+  for (std::size_t i = 0; i < file.entries().size(); ++i) {
+    if (file.entries()[i].name == name) {
+      return file.entries()[i].shape;
+    }
+  }
+  LLM_CHECK_MSG(false, "в файле нет тензора " << name);
+  return std::vector<int64_t>();
+}
+
 // Переносит матрицу HF (строки, столбцы) = (width, depth) в квантованный слот
 // порциями строк, не держа её float-копию целиком. Годится и таблице (слот
 // rows), и линейному весу (выход, вход), который у нас хранится столбцом по
@@ -72,8 +84,16 @@ void stream_rows_into(const SafeTensors& file, const std::string& from,
   const int64_t step = nn::weight_rows_per_chunk(*slot);
   for (int64_t first = 0; first < slot->width; first += step) {
     const int64_t count = std::min(step, slot->width - first);
-    nn::assign_weight_rows(*slot, first, file.read_rows(from, first, count),
-                           from);
+    // Слот в четырёх разрядах и тензор, у которого готовые блоки того же
+    // устройства (Q4_0 в GGUF): блоки кладутся как есть, без разворачивания
+    // во float и обратного квантования. Остальное — через float.
+    if (slot->quantized4 != nullptr && file.has_q4_rows(from)) {
+      nn::assign_int4_columns(*slot, first,
+                              file.read_q4_rows(from, first, count), from);
+    } else {
+      nn::assign_weight_rows(*slot, first, file.read_rows(from, first, count),
+                             from);
+    }
   }
   *values_copied += slot->width * slot->depth;
 }
@@ -994,7 +1014,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   const auto transposed = [&](const std::string& from, const std::string& to) {
     const nn::NamedParameter* slot = find_parameter(&parameters, to);
     // Порционное чтение строк масштабов не знает, поэтому FP8 идёт целиком.
-    if (slot->quantized != nullptr && !slot->rows && !is_fp8(from)) {
+    if (slot->is_quantized() && !slot->rows && !is_fp8(from)) {
       stream_rows_into(file, from, slot, &report.values_copied);
       used.push_back(from);
       return;
@@ -1005,7 +1025,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   };
   const auto plain = [&](const std::string& from, const std::string& to) {
     const nn::NamedParameter* slot = find_parameter(&parameters, to);
-    if (slot->quantized != nullptr && slot->rows && !is_fp8(from)) {
+    if (slot->is_quantized() && slot->rows && !is_fp8(from)) {
       stream_rows_into(file, from, slot, &report.values_copied);
       used.push_back(from);
       return;
@@ -1018,6 +1038,43 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // описана в терминах строк исходной матрицы, то есть выходных каналов.
   const auto rotated = [&](const std::string& from, const std::string& to,
                            int64_t heads, int64_t stride) {
+    const nn::NamedParameter* target = find_parameter(&parameters, to);
+    if (target->quantized4 != nullptr && !target->rows &&
+        file.has_q4_rows(from)) {
+      // Строки файла — выходные каналы — это столбцы четырёхразрядного
+      // хранилища, а перестановка каналов переставляет их целиком: блоки
+      // остаются нетронутыми. Номера строк-источников получаются той же
+      // halves_to_pairs, что и для float, применённой к столбцу номеров.
+      const int64_t count = target->width;
+      LLM_CHECK_MSG(shape_in_file(file, from) ==
+                        std::vector<int64_t>({count, target->depth}),
+                    from << ": форма в файле не (" << count << ", "
+                         << target->depth << ") — слоту " << target->name);
+      Tensor numbers = Tensor::uninitialized(Shape({count, 1}));
+      for (int64_t i = 0; i < count; ++i) {
+        numbers(i, 0) = static_cast<float>(i);
+      }
+      const Tensor source_rows =
+          halves_to_pairs(numbers, heads, stride, rotary);
+      const Int4Weights whole = file.read_q4_rows(from, 0, count);
+      const int64_t row_bytes = int4_row_bytes(whole.depth);
+      const int64_t blocks = quant_blocks(whole.depth);
+      Int4Weights ordered = allocate_int4_weights(whole.depth, whole.width);
+      for (int64_t i = 0; i < count; ++i) {
+        const int64_t from_row = static_cast<int64_t>(source_rows(i, 0));
+        std::copy(whole.values.begin() + from_row * row_bytes,
+                  whole.values.begin() + (from_row + 1) * row_bytes,
+                  ordered.values.begin() + i * row_bytes);
+        std::copy(whole.scales.begin() + from_row * blocks,
+                  whole.scales.begin() + (from_row + 1) * blocks,
+                  ordered.scales.begin() + i * blocks);
+      }
+      nn::begin_weight_rows(*target);
+      nn::assign_int4_columns(*target, 0, ordered, from);
+      report.values_copied += count * target->depth;
+      used.push_back(from);
+      return;
+    }
     const Tensor value = file.read(from);
     copy_into(transpose_matrix(halves_to_pairs(value, heads, stride, rotary)),
               find_parameter(&parameters, to), from, &report.values_copied);

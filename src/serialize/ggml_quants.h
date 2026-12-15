@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <string>
 
+#include "core/int4.h"
+
 namespace llm {
 namespace serialize {
 
@@ -49,6 +51,15 @@ int64_t ggml_row_bytes(GgmlType type, int64_t count);
 // dequantize_row_*: подряд по строке.
 void ggml_dequantize(GgmlType type, const uint8_t* data, int64_t count,
                      float* out);
+
+// Блоки Q4_0 строк длины columns (кратной 32) — в четырёхразрядное хранилище
+// core/int4.h БЕЗ пересчёта: байты кодов копируются как есть, масштаб блока из
+// половинного приводится к float. Устройство блока у нас то же (половинки
+// байта, значение (код - 8) * масштаб; см. core/int4.h и ветку kQ4_0 в
+// ggml_dequantize), поэтому значения после копирования ровно те, что дало бы
+// ggml_dequantize. Строка файла — столбец хранилища (глубина columns).
+Int4Weights ggml_q4_0_to_int4(const uint8_t* data, int64_t rows,
+                              int64_t columns);
 
 }  // namespace serialize
 }  // namespace llm

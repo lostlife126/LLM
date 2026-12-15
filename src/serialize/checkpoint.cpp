@@ -529,7 +529,7 @@ namespace {
 // занимает одна эта матрица, а не вся модель).
 void read_float_entry(std::ifstream* file, const std::string& path,
                       const nn::NamedParameter& slot, const std::string& name) {
-  const bool quantized = slot.quantized != nullptr;
+  const bool quantized = slot.is_quantized();
   const uint32_t expected_rank =
       quantized ? 2u : static_cast<uint32_t>(slot.value->value().rank());
   const uint32_t rank = read_pod<uint32_t>(file, path);
@@ -639,6 +639,15 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
   // не загрузится не потому, что нельзя — а потому, что результат был бы
   // обманом: float-вес, восстановленный из восьми разрядов, выглядел бы
   // исходным, и по нему можно было бы начать обучение, не заметив потери.
+  // Float-файл в такую модель читается (матрицы квантуются на лету, как при
+  // импорте), а квантованный — нет: он в восьми разрядах, и класть его в
+  // четыре значило бы молча терять точность второй раз.
+  LLM_CHECK_MSG(!quantized || !model->weights_four_bit(),
+                "файл " << path
+                        << " — квантованный чекпоинт в восьми разрядах, а "
+                           "модель в четырёх (WeightStorage::kInt4Only): "
+                           "читать его в неё нельзя. Файл Q4_0 читается в неё "
+                           "прямо из GGUF, float-чекпоинт — через float");
   LLM_CHECK_MSG(!quantized || model->weights_quantized_only(),
                 "файл " << path
                         << " — квантованный чекпоинт, а модель в памяти "
@@ -680,7 +689,7 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
     // с видом слота. Расхождение — другая модель или другой список квантуемых
     // матриц, и молча читать нельзя: байты значений пошли бы как float.
     const uint8_t kind = read_pod<uint8_t>(&file, path);
-    const bool slot_is_quantized = slot.quantized != nullptr;
+    const bool slot_is_quantized = slot.is_quantized();
     LLM_CHECK_MSG(kind <= 1, "у параметра " << name
                                             << " неизвестный вид записи "
                                             << static_cast<int>(kind));
@@ -708,6 +717,11 @@ int64_t load_checkpoint(const std::string& path, nn::Model* model) {
 void save_quantized_checkpoint(const std::string& path, nn::Model* model,
                                int64_t step) {
   LLM_CHECK(model != nullptr);
+  LLM_CHECK_MSG(!model->weights_four_bit(),
+                "модель в четырёх разрядах (WeightStorage::kInt4Only): формат "
+                "чекпоинта хранит матрицы в восьми разрядах, и записать её в "
+                "него значило бы раздуть четыре разряда до восьми. Сохранять "
+                "такую модель нечем: она читается из GGUF каждый раз");
   LLM_CHECK_MSG(model->weights_quantized_only(),
                 "квантованный чекпоинт пишется из модели без float-весов "
                 "(WeightStorage::kInt8Only): у обычной модели нет единого "

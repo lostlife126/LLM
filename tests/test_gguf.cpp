@@ -1659,3 +1659,479 @@ LLM_TEST(Gguf, TokenizerRefusesWhatItCannotReproduce) {
     LLM_EXPECT_THROWS(tokenizer_from(meta));
   }
 }
+
+// --- Q4_0 -> q4 без прохода через float ---
+
+namespace {
+
+// Матрица (выход, вход) в Q4_0, собранная из целых кодов и масштабов, как
+// пишет блок enc_q4_0 выше. peak_at_zero: в каждом блоке один элемент получает
+// код 0 — как у квантователя llama.cpp, где наибольший по модулю вес всегда
+// лежит на коде 0; без него блок может не содержать кода 0 вовсе, и тогда
+// пересчёт нашим правилом даст другой масштаб, а чтение блоков как есть — нет.
+// dequantized — что должно получиться при развёртывании.
+Bytes q4_0_matrix(int64_t rows, int64_t columns, uint64_t seed,
+                  bool peak_at_zero, llm::Tensor* dequantized) {
+  llm::Rng rng(seed);
+  *dequantized = llm::Tensor::zeros(llm::Shape({rows, columns}));
+  Bytes out;
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t b = 0; b < columns / 32; ++b) {
+      const float d = pick_scale(&rng) * (rng.index(2) == 0 ? 1.0f : -1.0f);
+      int q[32];
+      for (int i = 0; i < 32; ++i) {
+        q[i] = (peak_at_zero ? 0 : 1) +
+               static_cast<int>(rng.index(peak_at_zero ? 16 : 15));
+      }
+      if (peak_at_zero) {
+        q[rng.index(32)] = 0;
+      }
+      put16(&out, half_bits(d));
+      for (int j = 0; j < 16; ++j) {
+        out.push_back(static_cast<uint8_t>(q[j] | (q[j + 16] << 4)));
+      }
+      for (int i = 0; i < 32; ++i) {
+        (*dequantized)(r, b * 32 + i) = static_cast<float>(q[i] - 8) * d;
+      }
+    }
+  }
+  return out;
+}
+
+// Файл GGUF, где каждая матрица с кратной 32 длиной строки — Q4_0 со случайными
+// блоками (в порядке файла: переставлять строки Q и K нужды нет, читатель
+// отменяет перестановку сам, а ожидание берётся из float-модели, прочитавшей
+// тот же файл), остальное — F32 из tensors.
+void build_q4_gguf(const std::vector<NamedTensor>& tensors, bool peak_at_zero,
+                   const std::string& path, const std::vector<Meta>& meta) {
+  std::vector<TensorSpec> specs;
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    const llm::Tensor value = tensors[i].value.contiguous();
+    TensorSpec spec;
+    spec.name = gguf_name(tensors[i].name);
+    for (int axis = value.rank() - 1; axis >= 0; --axis) {
+      spec.dims.push_back(value.dim(axis));
+    }
+    if (value.rank() == 2 && value.dim(1) % 32 == 0) {
+      llm::Tensor ignored;
+      spec.type = 2;
+      spec.data = q4_0_matrix(value.dim(0), value.dim(1), 9000 + i,
+                              peak_at_zero, &ignored);
+    } else {
+      spec.type = 0;
+      spec.data = float_bytes(value);
+    }
+    specs.push_back(spec);
+  }
+  write_gguf(path, meta, specs, 32);
+}
+
+struct ImportedPair {
+  llm::nn::Model reference;  // float
+  llm::nn::Model four;       // kInt4Only
+  ImportedPair(const llm::nn::ModelConfig& config)
+      : reference(config, 1),
+        four(config, 2, llm::nn::WeightStorage::kInt4Only) {}
+};
+
+// Наибольшая разница логитов в долях разброса логитов модели-образца.
+float logits_gap(llm::nn::Model* a, llm::nn::Model* b) {
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8, 6};
+  const llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor want = a->forward(ids, 1, 9).value().contiguous();
+  const llm::Tensor got = b->forward(ids, 1, 9).value().contiguous();
+  float low = want.data()[0];
+  float high = want.data()[0];
+  float gap = 0.0f;
+  for (int64_t i = 0; i < want.numel(); ++i) {
+    low = std::min(low, want.data()[i]);
+    high = std::max(high, want.data()[i]);
+    gap = std::max(gap, std::fabs(got.data()[i] - want.data()[i]));
+  }
+  return gap / (high - low);
+}
+
+const llm::nn::NamedParameter* slot_named(
+    const std::vector<llm::nn::NamedParameter>& slots,
+    const std::string& name) {
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].name == name) {
+      return &slots[i];
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+LLM_TEST(GgufQ4, BlocksReachTheModelAsTheyAreAndMatchRequantisedFloat) {
+  struct Case {
+    const char* arch;
+    bool tied;
+    bool key_length;
+  };
+  const Case cases[] = {
+      {"llama", false, false}, {"qwen2", true, false}, {"qwen3", false, true}};
+  int64_t compared = 0;
+  for (std::size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+    const std::string arch = cases[c].arch;
+    const HfConfig hf = llm::serialize::parse_hf_config(
+        hf_json(arch, cases[c].tied, ""), "hf", 64);
+    llm::nn::Model source(hf.model, 5000 + c);
+    const std::vector<NamedTensor> plain =
+        llm::serialize::export_hf_weights(&source);
+    const std::string path = "/tmp/llm_gguf_q4.gguf";
+    build_q4_gguf(plain, true, path,
+                  model_metadata(arch, hf, cases[c].key_length));
+    const GgufFile file = GgufFile::load(path);
+    const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+    const llm::serialize::SafeTensors view =
+        llm::serialize::gguf_tensors(file, config);
+
+    ImportedPair pair(config.model);
+    LLM_CHECK(llm::serialize::import_hf_weights(view, config, &pair.reference)
+                  .unused.empty());
+    LLM_CHECK(llm::serialize::import_hf_weights(view, config, &pair.four)
+                  .unused.empty());
+
+    const std::vector<llm::nn::NamedParameter> reference =
+        pair.reference.parameters();
+    const std::vector<llm::nn::NamedParameter> slots = pair.four.weight_slots();
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].quantized4 == nullptr) {
+        LLM_CHECK_MSG(slots[i].value != nullptr, slots[i].name);
+        continue;
+      }
+      const llm::nn::NamedParameter* twin =
+          slot_named(reference, slots[i].name);
+      LLM_CHECK_MSG(twin != nullptr && twin->value != nullptr, slots[i].name);
+      // Блоки Q4_0 с кодом 0 на пике: пересчёт нашим правилом даёт тот же
+      // масштаб и те же коды, значит прямое копирование и «развернуть и
+      // квантовать заново» совпадают побитово — у Q и K llama тоже, хотя там
+      // строки идут через float и перестановку.
+      const llm::Int4Weights expected =
+          llm::quantize_weights_int4(twin->value->value());
+      LLM_CHECK_MSG(slots[i].quantized4->values == expected.values &&
+                        slots[i].quantized4->scales == expected.scales,
+                    arch << ": " << slots[i].name
+                         << " не совпал с квантованной float-копией");
+      ++compared;
+    }
+    // Слоты действительно не float: иначе сравнение выше пусто.
+    LLM_CHECK_GT(compared, static_cast<int64_t>(8 * (c + 1)));
+    pair.four.finish_loading();
+    const float gap = logits_gap(&pair.reference, &pair.four);
+    // Измерено 0.011-0.021 разброса логитов: веса те же, расходятся только
+    // активации, которые целочисленное ядро квантует в восемь разрядов.
+    LLM_CHECK_MSG(gap < 0.08f, arch << ": логиты разошлись на " << gap);
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(GgufQ4,
+         BlocksWithoutCodeZeroKeepTheirValuesWhichRequantisingWouldNot) {
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("qwen2", false, ""), "hf", 64);
+  llm::nn::Model source(hf.model, 5100);
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  const std::string path = "/tmp/llm_gguf_q4_nopeak.gguf";
+  build_q4_gguf(plain, false, path, model_metadata("qwen2", hf, false));
+  const GgufFile file = GgufFile::load(path);
+  const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+  const llm::serialize::SafeTensors view =
+      llm::serialize::gguf_tensors(file, config);
+  ImportedPair pair(config.model);
+  llm::serialize::import_hf_weights(view, config, &pair.reference);
+  llm::serialize::import_hf_weights(view, config, &pair.four);
+  const std::vector<llm::nn::NamedParameter> reference =
+      pair.reference.parameters();
+  const std::vector<llm::nn::NamedParameter> slots = pair.four.weight_slots();
+  int64_t checked = 0;
+  int64_t requantised_differs = 0;
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].quantized4 == nullptr) {
+      continue;
+    }
+    const llm::nn::NamedParameter* twin = slot_named(reference, slots[i].name);
+    LLM_CHECK_MSG(twin != nullptr && twin->value != nullptr, slots[i].name);
+    const llm::Tensor& want = twin->value->value();  // (вход, выход)
+    const llm::Int4Weights& got = *slots[i].quantized4;
+    LLM_CHECK_EQ(got.depth, want.dim(0));
+    LLM_CHECK_EQ(got.width, want.dim(1));
+    // Значения после разворачивания — ровно те, что дал ggml_dequantize: (код -
+    // 8) * масштаб с одним и тем же умножением float.
+    const int64_t blocks = llm::quant_blocks(got.depth);
+    std::vector<float> column(static_cast<std::size_t>(got.depth));
+    for (int64_t out = 0; out < got.width; ++out) {
+      llm::dequantize_row_int4(
+          got.values.data() + out * llm::int4_row_bytes(got.depth),
+          got.scales.data() + out * blocks, got.depth, column.data());
+      for (int64_t in = 0; in < got.depth; ++in) {
+        LLM_CHECK_MSG(column[static_cast<std::size_t>(in)] == want(in, out),
+                      slots[i].name << " (" << in << ", " << out << ")");
+      }
+    }
+    const llm::Int4Weights again = llm::quantize_weights_int4(want);
+    if (again.values != got.values || again.scales != got.scales) {
+      ++requantised_differs;
+    }
+    ++checked;
+  }
+  LLM_CHECK_GT(checked, 8);
+  // Страж от пустоты: без кода 0 пересчёт нашим правилом обязан отличаться
+  // хоть где-то, иначе тест не отличает копирование блоков от пересчёта.
+  LLM_CHECK_GT(requantised_differs, 0);
+  std::remove(path.c_str());
+}
+
+LLM_TEST(GgufQ4, OnlyPlainQ4MatricesOfferBlocksAndRowRangesAgree) {
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("llama", false, ""), "hf", 64);
+  llm::nn::Model source(hf.model, 5200);
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  const std::string path = "/tmp/llm_gguf_q4_rows.gguf";
+  build_q4_gguf(plain, true, path, model_metadata("llama", hf, false));
+  const GgufFile file = GgufFile::load(path);
+  const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+  const llm::serialize::SafeTensors view =
+      llm::serialize::gguf_tensors(file, config);
+  // Q и K llama: строки переставлены, блоки «как есть» были бы не в том
+  // порядке, и их не предлагают.
+  LLM_CHECK(!view.has_q4_rows("model.layers.0.self_attn.q_proj.weight"));
+  LLM_CHECK(!view.has_q4_rows("model.layers.0.self_attn.k_proj.weight"));
+  // Нормировка — F32, не блоки.
+  LLM_CHECK(!view.has_q4_rows("model.layers.0.input_layernorm.weight"));
+  LLM_CHECK(view.has_q4_rows("model.layers.0.self_attn.v_proj.weight"));
+  LLM_CHECK(view.has_q4_rows("model.layers.1.mlp.down_proj.weight"));
+  LLM_CHECK(view.has_q4_rows("model.embed_tokens.weight"));
+  LLM_EXPECT_THROWS(
+      view.read_q4_rows("model.layers.0.input_layernorm.weight", 0, 1));
+
+  const std::string name = "model.layers.1.mlp.down_proj.weight";
+  const llm::Tensor all = view.read(name);
+  const llm::Int4Weights part = view.read_q4_rows(name, 5, 7);
+  LLM_CHECK_EQ(part.width, 7);
+  LLM_CHECK_EQ(part.depth, all.dim(1));
+  const int64_t blocks = llm::quant_blocks(part.depth);
+  std::vector<float> row(static_cast<std::size_t>(part.depth));
+  for (int64_t r = 0; r < part.width; ++r) {
+    llm::dequantize_row_int4(
+        part.values.data() + r * llm::int4_row_bytes(part.depth),
+        part.scales.data() + r * blocks, part.depth, row.data());
+    for (int64_t k = 0; k < part.depth; ++k) {
+      LLM_CHECK_MSG(row[static_cast<std::size_t>(k)] == all(5 + r, k),
+                    "строка " << 5 + r << ", столбец " << k);
+    }
+  }
+  LLM_EXPECT_THROWS(view.read_q4_rows(name, 30, 7));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(GgufQ4, OtherFormatsGoThroughFloatIntoFourBitsAndLoadedModelIsSmall) {
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("qwen2", false, ""), "hf", 64);
+  llm::nn::Model source(hf.model, 5300);
+  std::vector<llm::nn::NamedParameter> weights = source.parameters();
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    llm::Tensor& t = weights[i].value->value();
+    if (weights[i].name.find("norm") != std::string::npos) {
+      continue;
+    }
+    const llm::Tensor values = random_tensor(t.shape(), 400 + i);
+    // Масштаб порядка init_std модели: с единичным разбросом весов ошибка
+    // квантования растёт по слоям быстрее, и сравнение измеряло бы глубину
+    // случайной сети, а не чтение.
+    for (int64_t k = 0; k < t.numel(); ++k) {
+      t.data()[k] = values.data()[k] * 0.1f;
+    }
+  }
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  for (int variant = 0; variant < 2; ++variant) {
+    const std::string path = "/tmp/llm_gguf_q4_other.gguf";
+    std::vector<NamedTensor> twin;
+    build_gguf_from("qwen2", plain, variant == 1, path, 32, &twin,
+                    model_metadata("qwen2", hf, false));
+    const GgufFile file = GgufFile::load(path);
+    const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+    const llm::serialize::SafeTensors view =
+        llm::serialize::gguf_tensors(file, config);
+    ImportedPair pair(config.model);
+    llm::serialize::import_hf_weights(view, config, &pair.reference);
+    llm::serialize::import_hf_weights(view, config, &pair.four);
+    const std::vector<llm::nn::NamedParameter> reference =
+        pair.reference.parameters();
+    const std::vector<llm::nn::NamedParameter> slots = pair.four.weight_slots();
+    int64_t checked = 0;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].quantized4 == nullptr) {
+        continue;
+      }
+      const llm::nn::NamedParameter* twin_slot =
+          slot_named(reference, slots[i].name);
+      LLM_CHECK(twin_slot != nullptr && twin_slot->value != nullptr);
+      // Блоков Q4_0 нет (F32, Q8_0): матрица квантуется нашим правилом, как
+      // pack_int4 float-модели.
+      const llm::Int4Weights expected =
+          llm::quantize_weights_int4(twin_slot->value->value());
+      LLM_CHECK_MSG(slots[i].quantized4->values == expected.values &&
+                        slots[i].quantized4->scales == expected.scales,
+                    "вариант " << variant << ": " << slots[i].name);
+      ++checked;
+    }
+    LLM_CHECK_GT(checked, 8);
+    pair.four.finish_loading();
+    const float gap = logits_gap(&pair.reference, &pair.four);
+    LLM_CHECK_MSG(gap < 0.3f, "вариант " << variant << ": расхождение " << gap);
+    std::printf("[q4] из %s: расхождение %.4f\n", variant == 0 ? "F32" : "Q8_0",
+                gap);
+    // Размер: матрицы по 0.625 байта на вес, остальное float.
+    const llm::nn::Model::WeightBytes bytes = pair.four.weight_bytes();
+    int64_t matrix_values = 0;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].quantized4 != nullptr) {
+        matrix_values += slots[i].depth * slots[i].width;
+      }
+    }
+    LLM_CHECK_EQ(bytes.quantized_bytes, matrix_values / 32 * 20);
+    std::remove(path.c_str());
+  }
+}
+
+namespace {
+
+// Бюджет порции возвращается при выходе: упавший посередине тест не должен
+// оставить крошечный бюджет следующим.
+struct SmallChunks {
+  explicit SmallChunks(int64_t values)
+      : previous(llm::nn::set_weight_chunk_values(values)) {}
+  ~SmallChunks() { llm::nn::set_weight_chunk_values(previous); }
+  int64_t previous;
+};
+
+}  // namespace
+
+LLM_TEST(GgufQ4, ChunkedLoadingFillsEveryColumnAndCountsTheChunks) {
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("qwen2", false, ""), "hf", 64);
+  llm::nn::Model source(hf.model, 5400);
+  std::vector<llm::nn::NamedParameter> weights = source.parameters();
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    llm::Tensor& t = weights[i].value->value();
+    const llm::Tensor values = random_tensor(t.shape(), 500 + i);
+    for (int64_t k = 0; k < t.numel(); ++k) t.data()[k] = values.data()[k];
+  }
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  // Три источника: блоки Q4_0 (идут блоками), Q8_0 и F32 (идут через float).
+  for (int variant = 0; variant < 3; ++variant) {
+    const std::string path = "/tmp/llm_gguf_q4_chunks.gguf";
+    std::vector<NamedTensor> twin;
+    if (variant == 0) {
+      build_q4_gguf(plain, true, path, model_metadata("qwen2", hf, false));
+    } else {
+      build_gguf_from("qwen2", plain, variant == 1, path, 32, &twin,
+                      model_metadata("qwen2", hf, false));
+    }
+    const GgufFile file = GgufFile::load(path);
+    const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+    const llm::serialize::SafeTensors view =
+        llm::serialize::gguf_tensors(file, config);
+
+    llm::nn::Model whole(config.model, 1, llm::nn::WeightStorage::kInt4Only);
+    llm::serialize::import_hf_weights(view, config, &whole);
+
+    llm::nn::Model chunked(config.model, 2, llm::nn::WeightStorage::kInt4Only);
+    std::vector<llm::nn::NamedParameter> slots = chunked.weight_slots();
+    const std::string watched = "block.1.mlp.up.weight";
+    const llm::nn::NamedParameter* up = slot_named(slots, watched);
+    LLM_CHECK(up != nullptr && up->quantized4 != nullptr);
+    const int64_t before = llm::nn::weight_chunks_received(watched);
+    int64_t step = 0;
+    {
+      // Бюджет в 96 значений при глубине 64 — по строке за раз, при глубине
+      // 128 — тоже по строке, при глубине 32 — по три.
+      const SmallChunks guard(96);
+      step = llm::nn::weight_rows_per_chunk(*up);
+      llm::serialize::import_hf_weights(view, config, &chunked);
+    }
+    LLM_CHECK_MSG(step >= 1 && step < up->width,
+                  "порция должна быть меньше матрицы");
+    LLM_CHECK_EQ(llm::nn::weight_chunks_received(watched) - before,
+                 (up->width + step - 1) / step);
+
+    // Любое разбиение даёт то же хранилище, что и целая матрица.
+    const std::vector<llm::nn::NamedParameter> a = whole.weight_slots();
+    const std::vector<llm::nn::NamedParameter> b = chunked.weight_slots();
+    int64_t compared = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (a[i].quantized4 == nullptr) {
+        continue;
+      }
+      LLM_CHECK_MSG(a[i].quantized4->values == b[i].quantized4->values &&
+                        a[i].quantized4->scales == b[i].quantized4->scales,
+                    "вариант " << variant << ": " << a[i].name);
+      ++compared;
+    }
+    LLM_CHECK_GT(compared, 14);
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(GgufQ4, BlocksSurviveRenamingAndAreForgottenWhenTheTensorIsReplaced) {
+  const HfConfig hf =
+      llm::serialize::parse_hf_config(hf_json("qwen2", false, ""), "hf", 64);
+  llm::nn::Model source(hf.model, 5500);
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  const std::string path = "/tmp/llm_gguf_q4_names.gguf";
+  build_q4_gguf(plain, true, path, model_metadata("qwen2", hf, false));
+  const GgufFile file = GgufFile::load(path);
+  const HfConfig config = llm::serialize::read_gguf_config(file, 64);
+  const llm::serialize::SafeTensors view =
+      llm::serialize::gguf_tensors(file, config);
+  const std::string name = "model.layers.0.mlp.up_proj.weight";
+  LLM_CHECK(view.has_q4_rows(name));
+
+  // Переименование (приставка языковой части у моделей с изображениями): блоки
+  // остаются доступны под новым именем и не под старым.
+  const llm::serialize::SafeTensors renamed = view.with_names(
+      [](const std::string& old) { return "model.language_model." + old; });
+  LLM_CHECK(renamed.has_q4_rows("model.language_model." + name));
+  LLM_CHECK(!renamed.has_q4_rows(name));
+  const llm::Int4Weights direct = view.read_q4_rows(name, 2, 3);
+  const llm::Int4Weights moved =
+      renamed.read_q4_rows("model.language_model." + name, 2, 3);
+  LLM_CHECK(direct.values == moved.values && direct.scales == moved.scales);
+
+  // Подмена тензора вычисляемым с тем же именем: старые блоки к нему не
+  // относятся, и без собственных строк у нового их быть не должно.
+  llm::serialize::SafeTensors::Synthetic replacement;
+  replacement.name = name;
+  replacement.shape = view.entries()[0].shape;
+  for (std::size_t i = 0; i < view.entries().size(); ++i) {
+    if (view.entries()[i].name == name) {
+      replacement.shape = view.entries()[i].shape;
+    }
+  }
+  const llm::Tensor stand_in =
+      llm::Tensor::zeros(llm::Shape(replacement.shape));
+  replacement.make = [stand_in]() { return stand_in; };
+  const llm::serialize::SafeTensors replaced =
+      view.with_replaced({name}, {replacement});
+  LLM_CHECK(!replaced.has_q4_rows(name));
+  LLM_CHECK(replaced.has_q4_rows("model.layers.1.mlp.up_proj.weight"));
+
+  // С собственным читателем блоков — он и используется.
+  replacement.make_q4_rows = [](int64_t, int64_t count) {
+    return llm::allocate_int4_weights(64, count);
+  };
+  const llm::serialize::SafeTensors with_own =
+      view.with_replaced({name}, {replacement});
+  LLM_CHECK(with_own.has_q4_rows(name));
+  LLM_CHECK_EQ(with_own.read_q4_rows(name, 0, 5).width,
+               static_cast<int64_t>(5));
+  std::remove(path.c_str());
+}

@@ -437,5 +437,21 @@ void ggml_dequantize(GgmlType type, const uint8_t* data, int64_t count,
   }
 }
 
+Int4Weights ggml_q4_0_to_int4(const uint8_t* data, int64_t rows,
+                              int64_t columns) {
+  LLM_CHECK_MSG(columns % kQuantBlock == 0,
+                "Q4_0: длина строки " << columns << " не кратна " << kQuantBlock
+                                      << " — это не блочный формат");
+  const int64_t blocks = columns / kQuantBlock;
+  Int4Weights out = allocate_int4_weights(columns, rows);
+  for (int64_t block = 0; block < rows * blocks; ++block) {
+    const uint8_t* source = data + block * ggml_block_bytes(GgmlType::kQ4_0);
+    out.scales[static_cast<std::size_t>(block)] = half_at(source);
+    std::memcpy(out.values.data() + block * kInt4BlockBytes, source + 2,
+                static_cast<std::size_t>(kInt4BlockBytes));
+  }
+  return out;
+}
+
 }  // namespace serialize
 }  // namespace llm
