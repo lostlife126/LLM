@@ -559,9 +559,11 @@ class Attention {
   Attention() {}
   // shares_kv — слой не считает ключи и значения, а берёт чужие (Gemma 3n):
   // проекций и нормировки ключа у него нет.
+  // layer — номер слоя: по нему берётся конфигурация слоя (ModelConfig::
+  // for_layer), у глобальных слоёв Gemma 4 отличная от общей.
   Attention(const ModelConfig& config, Rng* rng,
             WeightStorage storage = WeightStorage::kFloat,
-            bool shares_kv = false);
+            bool shares_kv = false, int64_t layer = 0);
 
   // Навешивает адаптеры на те из проекций q/k/v/o, которые выбраны в
   // LoraConfig; у слоя с общим KV ключей и значений нет, и для них адаптеров
@@ -610,6 +612,12 @@ class Attention {
   int64_t pack_int4();
 
  private:
+  // Есть ли у слоя своя проекция значений: нет у слоёв с общим KV и у слоёв
+  // «значения = ключи» (Gemma 4, attention_k_eq_v).
+  bool has_value_projection() const {
+    return !shares_kv_ && !config_.attention_k_eq_v;
+  }
+
   autograd::Var split_heads(const autograd::Var& input, int64_t batch,
                             int64_t seq, int64_t heads) const;
 
@@ -1124,7 +1132,9 @@ class Block {
                         const MropePositions* mrope = nullptr,
                         IndexTrace* index_trace = nullptr,
                         const AttentionReachPtr& reach = nullptr,
-                        const CrossMemory* memory = nullptr) const;
+                        const CrossMemory* memory = nullptr,
+                        const autograd::Var* per_layer_input = nullptr,
+                        SharedKvSlots* shared = nullptr) const;
   // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
   // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
   // prefix.query, prefix.key и так далее. prepared — см. Prepared.
@@ -1163,8 +1173,8 @@ class Block {
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
                     KvCache* cache, int64_t layer, ForwardStats* stats,
                     const MropePositions* mrope, IndexTrace* index_trace,
-                    const AttentionReachPtr& reach,
-                    const CrossMemory* memory) const;
+                    const AttentionReachPtr& reach, const CrossMemory* memory,
+                    SharedKvSlots* shared) const;
 
   // FFN слоя: плотный или разреженный.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
@@ -1192,6 +1202,12 @@ class Block {
   LinearAttention linear_attention_;
   RgLru rg_lru_;
   Gemma3nLayer gemma3n_;
+  // Хвост слоя Gemma 4 (вход по слою) и множитель выхода слоя; заведены
+  // только при ple_residual и layer_scalar.
+  Linear ple_gate_;
+  Linear ple_projection_;
+  Norm ple_norm_;
+  autograd::Var layer_scalar_;
   // Как и у смешивания позиций: заведены оба, веса получает только тот, чей
   // вид выбран для этого слоя.
   Mlp mlp_;
@@ -1479,6 +1495,12 @@ class Model {
   std::vector<Linear> altup_out_;
 
   // Прямой проход слоёв Gemma 3n: потоки AltUp вместо одного вектора.
+  // Входы по слоям (b, s, n_layers, per_layer_dim) из идентификаторов и
+  // эмбеддинга (get_per_layer_inputs + project_per_layer_inputs): общие у
+  // Gemma 3n и Gemma 4.
+  autograd::Var per_layer_inputs(const std::vector<int32_t>& ids,
+                                 const autograd::Var& embedded, int64_t batch,
+                                 int64_t seq) const;
   autograd::Var hidden_states_gemma3n(const std::vector<int32_t>& ids,
                                       int64_t batch, int64_t seq,
                                       int64_t position_offset, KvCache* cache,

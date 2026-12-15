@@ -1307,6 +1307,37 @@ HfConfig parse_t5gemma2(const JsonValue& root, const std::string& origin,
   return result;
 }
 
+// Период схемы «полный слой — последний в группе» по layer_types; без списка —
+// fallback (у класса по умолчанию: пять у Gemma 3n, шесть у Gemma 4). Список,
+// не укладывающийся в такую схему, отвергается: молча читать его как период
+// значило бы описать другую модель.
+int64_t period_from_layer_types(const JsonValue& types, int64_t n_layers,
+                                int64_t fallback, const std::string& origin) {
+  if (!given(types)) {
+    return fallback;
+  }
+  LLM_CHECK_MSG(
+      types.is_array() && static_cast<int64_t>(types.size()) == n_layers,
+      origin << ": layer_types не список длины " << n_layers);
+  int64_t period = 0;
+  for (std::size_t i = 0; i < types.size() && period == 0; ++i) {
+    if (types.at(i).text() == "full_attention") {
+      period = static_cast<int64_t>(i) + 1;
+    }
+  }
+  LLM_CHECK_MSG(period > 0, origin << ": layer_types без полного внимания");
+  for (std::size_t i = 0; i < types.size(); ++i) {
+    const bool full = (static_cast<int64_t>(i) + 1) % period == 0;
+    LLM_CHECK_MSG(
+        types.at(i).text() == (full ? "full_attention" : "sliding_attention"),
+        origin << ": layer_types[" << i << "]=\"" << types.at(i).text()
+               << "\" не укладывается в схему «полный слой — последний в "
+                  "группе из "
+               << period << "»");
+  }
+  return period;
+}
+
 // --- Gemma 3n ---
 //
 // Читается текстовая часть. Файлы выложены как многомодальная модель
@@ -1452,29 +1483,8 @@ HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
   model.sliding_window = integer_or("sliding_window", 512);
   LLM_CHECK_MSG(model.sliding_window > 0,
                 origin << ": sliding_window=" << model.sliding_window);
-  const JsonValue types = take("layer_types");
-  int64_t period = 5;
-  if (given(types)) {
-    LLM_CHECK_MSG(types.is_array() &&
-                      static_cast<int64_t>(types.size()) == model.n_layers,
-                  origin << ": layer_types не список длины " << model.n_layers);
-    period = 0;
-    for (std::size_t i = 0; i < types.size() && period == 0; ++i) {
-      if (types.at(i).text() == "full_attention") {
-        period = static_cast<int64_t>(i) + 1;
-      }
-    }
-    LLM_CHECK_MSG(period > 0, origin << ": layer_types без полного внимания");
-    for (std::size_t i = 0; i < types.size(); ++i) {
-      const bool full = (static_cast<int64_t>(i) + 1) % period == 0;
-      LLM_CHECK_MSG(
-          types.at(i).text() == (full ? "full_attention" : "sliding_attention"),
-          origin << ": layer_types[" << i << "]=\"" << types.at(i).text()
-                 << "\" не укладывается в схему «полный слой — "
-                    "последний в группе из "
-                 << period << "»");
-    }
-  }
+  const int64_t period =
+      period_from_layer_types(take("layer_types"), model.n_layers, 5, origin);
   model.sliding_window_period = period;
 
   // Поворот: свои основания у слоёв с окном и без. Новая запись — словарь по
@@ -1592,6 +1602,271 @@ HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
   return result;
 }
 
+// --- Gemma 4 (текст, плотные варианты) ---
+//
+// Источник — configuration_gemma4.py и modeling_gemma4.py (прочитаны);
+// config.json настоящих выпусков у нас нет, набор полей и умолчания взяты из
+// класса. Многомодальный файл (model_type "gemma4": text_config рядом с
+// vision_config и audio_config) читается по текстовой части, веса башен
+// остаются невостребованными. Разреженные варианты (enable_moe_block) и
+// двунаправленное внимание (use_bidirectional_attention) пока отвергаются явно.
+HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
+                      int64_t max_seq_len) {
+  HfConfig result;
+  nn::ModelConfig& model = result.model;
+  JsonValue root = file_root;
+  const JsonValue outer_type = file_root.find("model_type");
+  const bool wrapper = outer_type.defined() && outer_type.is_string() &&
+                       outer_type.text() == "gemma4";
+  JsonValue outer_tied;
+  if (wrapper) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(given(root) && root.is_object(),
+                  origin << ": у gemma4 нет text_config");
+    result.vision_wrapper = true;
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known = name == "model_type" || name == "architectures" ||
+                         name == "text_config" || name == "vision_config" ||
+                         name == "audio_config" || name == "boi_token_id" ||
+                         name == "eoi_token_id" || name == "image_token_id" ||
+                         name == "video_token_id" || name == "boa_token_id" ||
+                         name == "eoa_token_index" ||
+                         name == "audio_token_id" ||
+                         name == "initializer_range" ||
+                         name == "tie_word_embeddings" || name == "use_cache" ||
+                         name == "quantization_config" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+    const JsonValue architectures = file_root.find("architectures");
+    if (architectures.defined() && architectures.is_array() &&
+        architectures.size() > 0) {
+      result.architecture = architectures.at(0).text();
+    }
+    outer_tied = file_root.find("tie_word_embeddings");
+  }
+
+  std::vector<std::string> consumed;
+  consumed.push_back("model_type");
+  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+    consumed.push_back(name);
+    return root.find(name);
+  };
+  const auto integer_or = [&take](const char* name,
+                                  int64_t fallback) -> int64_t {
+    const JsonValue value = take(name);
+    return given(value) ? value.integer() : fallback;
+  };
+  const JsonValue inner_type = root.find("model_type");
+  LLM_CHECK_MSG(!given(inner_type) || inner_type.text() == "gemma4_text",
+                origin << ": model_type текста \"" << inner_type.text()
+                       << "\", а ждали gemma4_text");
+
+  model.vocab_size = integer_or("vocab_size", 262144);
+  model.d_model = integer_or("hidden_size", 2304);
+  model.n_layers = integer_or("num_hidden_layers", 30);
+  model.n_heads = integer_or("num_attention_heads", 8);
+  model.n_kv_heads = integer_or("num_key_value_heads", 4);
+  model.attention_head_dim = integer_or("head_dim", 256);
+  model.ffn_hidden = integer_or("intermediate_size", 9216);
+  const JsonValue eps = take("rms_norm_eps");
+  model.norm_eps = given(eps) ? static_cast<float>(eps.number()) : 1e-6f;
+
+  const JsonValue activation = take("hidden_activation");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "gelu_pytorch_tanh",
+                origin << ": hidden_activation=\"" << activation.text()
+                       << "\", а у нас GELU через тангенс");
+  LLM_CHECK_MSG(!truthy(take("attention_bias")),
+                origin << ": attention_bias=true: у Gemma 4 свободных членов у "
+                          "проекций внимания нет");
+  const JsonValue dropout = take("attention_dropout");
+  LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
+                origin << ": attention_dropout — приём обучения, а не вывода");
+  LLM_CHECK_MSG(!truthy(take("enable_moe_block")),
+                origin << ": enable_moe_block: разреженные варианты Gemma 4 "
+                          "пока не читаются");
+  const JsonValue bidirectional = take("use_bidirectional_attention");
+  LLM_CHECK_MSG(!given(bidirectional),
+                origin << ": use_bidirectional_attention=\""
+                       << bidirectional.text()
+                       << "\": двунаправленное внимание Gemma 4 пока не "
+                          "читается");
+  for (const char* moe_only :
+       {"num_experts", "top_k_experts", "moe_intermediate_size"}) {
+    LLM_CHECK_MSG(!given(take(moe_only)),
+                  origin << ": поле " << moe_only
+                         << " относится к разреженным вариантам, а они не "
+                            "читаются");
+  }
+  take("initializer_range");
+  take("use_cache");
+  take("pad_token_id");
+  const JsonValue bos = take("bos_token_id");
+  if (bos.defined() && bos.is_number()) {
+    result.bos_token_id = bos.integer();
+  }
+  const JsonValue eos = take("eos_token_id");
+  if (eos.defined() && eos.is_number()) {
+    result.eos_token_id = eos.integer();
+  }
+  take("max_position_embeddings");
+  const JsonValue tied = take("tie_word_embeddings");
+  result.tie_embeddings = given(tied)         ? truthy(tied)
+                          : given(outer_tied) ? truthy(outer_tied)
+                                              : true;
+  model.tie_embeddings = result.tie_embeddings;
+
+  // Устройство, общее для всего класса (Gemma4TextDecoderLayer).
+  model.norm = nn::NormKind::kRmsNorm;
+  model.zero_centered_norm = false;  // вес — множитель, а не (1 + вес)
+  model.position = nn::PositionKind::kRope;
+  model.ffn = nn::FfnKind::kGeGlu;
+  model.post_norm = false;
+  model.sandwich_norm = true;
+  model.qk_norm = true;
+  model.value_norm = true;
+  model.scale_embeddings = true;
+  model.query_pre_attn_scalar = 1.0f;  // scaling = 1.0
+  model.z_loss_coef = 0.0f;
+  model.layer_scalar = true;
+  LLM_CHECK_MSG(max_seq_len > 0, "окно должно быть положительным");
+  model.max_seq_len = max_seq_len;
+  const JsonValue cap = take("final_logit_softcapping");
+  model.final_logit_softcap =
+      given(cap) ? static_cast<float>(cap.number()) : 0.0f;
+
+  // Слои: у класса по умолчанию период шесть (5:1), и последний слой всегда
+  // полный. Наша схема — «полный слой последний в группе», поэтому число слоёв
+  // без списка обязано делиться на период, иначе принудительно полный
+  // последний слой в неё не уложился бы.
+  model.sliding_window = integer_or("sliding_window", 512);
+  LLM_CHECK_MSG(model.sliding_window > 0,
+                origin << ": sliding_window=" << model.sliding_window);
+  const JsonValue types = take("layer_types");
+  model.sliding_window_period =
+      period_from_layer_types(types, model.n_layers, 6, origin);
+  LLM_CHECK_MSG(given(types) || model.n_layers % 6 == 0,
+                origin << ": без layer_types число слоёв " << model.n_layers
+                       << " не делится на 6, и принудительно полный последний "
+                          "слой не укладывается в нашу схему");
+  if (given(types)) {
+    LLM_CHECK_MSG(
+        types.at(types.size() - 1).text() == "full_attention",
+        origin << ": последний слой не полный: класс принудительно делает его "
+                  "полным, и файл с иным описывал бы другую модель");
+  }
+
+  // Глобальные слои: голова global_head_dim, число голов ключей
+  // num_global_key_value_heads (только при attention_k_eq_v, как в классе).
+  model.global_head_dim = integer_or("global_head_dim", 512);
+  model.attention_k_eq_v = truthy(take("attention_k_eq_v"));
+  const JsonValue global_kv = take("num_global_key_value_heads");
+  model.global_kv_heads =
+      (model.attention_k_eq_v && given(global_kv)) ? global_kv.integer() : 0;
+  LLM_CHECK_MSG(!given(take("per_layer_config")),
+                origin << ": per_layer_config: произвольные переопределения "
+                          "слоёв мы не читаем");
+
+  // Поворот по видам слоёв: окно — обычный (по умолчанию основание 1e4), полные
+  // — «proportional» с долей поворачиваемых измерений (по умолчанию 0.25, 1e6).
+  const JsonValue parameters = take("rope_parameters");
+  double global_theta = 1000000.0;
+  double local_theta = 10000.0;
+  double fraction = 0.25;
+  bool proportional = true;
+  if (given(parameters)) {
+    LLM_CHECK_MSG(parameters.is_object(),
+                  origin << ": rope_parameters не объект");
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const std::string name = parameters.key_at(i);
+      LLM_CHECK_MSG(name == "full_attention" || name == "sliding_attention",
+                    origin << ": в rope_parameters вид слоёв \"" << name
+                           << "\", которого мы не разбираем");
+      const JsonValue entry = parameters.value_at(i);
+      if (!given(entry)) {
+        continue;
+      }
+      const bool full = name == "full_attention";
+      for (std::size_t j = 0; j < entry.size(); ++j) {
+        const std::string key = entry.key_at(j);
+        LLM_CHECK_MSG(key == "rope_type" || key == "rope_theta" ||
+                          (full && key == "partial_rotary_factor"),
+                      origin << ": в rope_parameters." << name << " поле \""
+                             << key << "\", которого мы не разбираем");
+      }
+      const JsonValue kind = entry.find("rope_type");
+      if (given(kind)) {
+        const std::string text = kind.text();
+        LLM_CHECK_MSG(text == "default" || (full && text == "proportional"),
+                      origin << ": rope_type=\"" << text << "\" у слоёв "
+                             << name << ": такое растяжение не читается");
+        if (full) {
+          proportional = text == "proportional";
+        }
+      } else if (full) {
+        // Без rope_type у полных слоёв остаётся умолчание класса.
+        proportional = true;
+      }
+      const JsonValue theta = entry.find("rope_theta");
+      if (given(theta)) {
+        (full ? global_theta : local_theta) = theta.number();
+      }
+      const JsonValue part = entry.find("partial_rotary_factor");
+      if (given(part)) {
+        fraction = part.number();
+        LLM_CHECK_MSG(proportional || fraction == 1.0,
+                      origin << ": partial_rotary_factor без proportional");
+      }
+    }
+  }
+  model.rope_theta = static_cast<float>(global_theta);
+  model.rope_local_theta = static_cast<float>(local_theta);
+  model.rope_global_fraction =
+      proportional ? static_cast<float>(fraction) : 0.0f;
+
+  // Вход по слою: нулевой hidden_size_per_layer_input отключает его целиком.
+  model.per_layer_dim = integer_or("hidden_size_per_layer_input", 256);
+  model.per_layer_vocab = integer_or("vocab_size_per_layer_input", 262144);
+  model.ple_residual = model.per_layer_dim > 0;
+  if (!model.ple_residual) {
+    model.per_layer_vocab = 0;
+  }
+
+  // Общий KV и вдвое более широкий FFN у слоёв, берущих чужие ключи.
+  model.kv_shared_layers = integer_or("num_kv_shared_layers", 0);
+  LLM_CHECK_MSG(
+      model.kv_shared_layers >= 0 && model.kv_shared_layers < model.n_layers,
+      origin << ": num_kv_shared_layers=" << model.kv_shared_layers);
+  if (truthy(take("use_double_wide_mlp")) && model.kv_shared_layers > 0) {
+    for (int64_t layer = 0; layer < model.n_layers; ++layer) {
+      model.ffn_hidden_layers.push_back(layer >= model.n_layers -
+                                                     model.kv_shared_layers
+                                            ? 2 * model.ffn_hidden
+                                            : model.ffn_hidden);
+    }
+  }
+
+  parse_quantization(take("quantization_config"), origin, &result);
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    if (std::find(consumed.begin(), consumed.end(), name) != consumed.end()) {
+      continue;
+    }
+    if (is_harmless(name)) {
+      result.ignored.push_back(name);
+      continue;
+    }
+    LLM_CHECK_MSG(false,
+                  origin << ": в config.json поле \"" << name
+                         << "\", смысл которого нам неизвестен. Пропустить "
+                            "его молча нельзя: если оно меняет вычисление, "
+                            "модель загрузится и будет выдавать связный мусор");
+  }
+  model.validate();
+  return result;
+}
+
 }  // namespace
 
 HfConfig parse_hf_config(const std::string& text, const std::string& origin,
@@ -1612,6 +1887,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                                                        : std::string();
   if (outer_name == "gemma3n" || outer_name == "gemma3n_text") {
     return parse_gemma3n(file_root, origin, max_seq_len);
+  }
+  if (outer_name == "gemma4" || outer_name == "gemma4_text") {
+    return parse_gemma4(file_root, origin, max_seq_len);
   }
   if (outer_name == "t5gemma") {
     return parse_t5gemma(file_root, origin, max_seq_len);

@@ -13,14 +13,12 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       module_lengths_(static_cast<std::size_t>(config.mtp_depth), 0),
       batch_(batch),
       capacity_(config.max_seq_len),
-      kv_heads_(config.mla() ? 1 : config.n_kv_heads),
-      key_dim_(config.mla() ? config.mla_kv_rank : config.head_dim()),
-      value_dim_(config.mla() ? config.mla_rope_dim : config.head_dim()),
       index_dim_(config.dsa() ? config.dsa_head_dim : 0),
       length_(0) {
   LLM_CHECK_GT(batch, static_cast<int64_t>(0));
-  const Shape key_shape({batch_, kv_heads_, capacity_, key_dim_});
-  const Shape value_shape({batch_, kv_heads_, capacity_, value_dim_});
+  // Формы ключей и значений у слоёв могут различаться (глобальные слои Gemma 4
+  // шире по голове и имеют свои головы ключей), поэтому они считаются на слой
+  // в цикле ниже; скаляры выше — для обычной модели и для MLA.
   // У RG-LRU состояние — вектор ширины рекуррентности, а не матрица на голову.
   const Shape recurrent_shape =
       config.linear_kind == LinearKind::kRgLru
@@ -49,8 +47,17 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       state.window = Tensor::zeros(window_shape);
       linear_.push_back(state);
     } else {
-      keys_.push_back(Tensor::zeros(key_shape));
-      values_.push_back(Tensor::zeros(value_shape));
+      // Конфигурация слоя: размерность головы и число голов ключей — его.
+      const ModelConfig lc =
+          layer < config.n_layers ? config.for_layer(layer) : config;
+      const int64_t heads = config.mla() ? 1 : lc.n_kv_heads;
+      const int64_t key_dim = config.mla() ? config.mla_kv_rank : lc.head_dim();
+      const int64_t value_dim =
+          config.mla() ? config.mla_rope_dim : lc.head_dim();
+      keys_.push_back(
+          Tensor::zeros(Shape({batch_, heads, capacity_, key_dim})));
+      values_.push_back(
+          Tensor::zeros(Shape({batch_, heads, capacity_, value_dim})));
       index_keys_.push_back(
           index_dim_ > 0 ? Tensor::zeros(Shape({batch_, capacity_, index_dim_}))
                          : Tensor());
@@ -109,9 +116,12 @@ void KvCache::append(int64_t layer, const Tensor& keys, const Tensor& values,
       "ключи и значения не согласованы по батчу, головам и длине: "
           << keys.shape() << " и " << values.shape());
   LLM_CHECK_EQ(keys.shape().dim(0), batch_);
-  LLM_CHECK_EQ(keys.shape().dim(1), kv_heads_);
-  LLM_CHECK_EQ(keys.shape().dim(3), key_dim_);
-  LLM_CHECK_EQ(values.shape().dim(3), value_dim_);
+  // Форма слота своя у каждого слоя: сверяемся с ней, а не с общими числами.
+  const Tensor& key_slot_shape = keys_[static_cast<std::size_t>(layer)];
+  const Tensor& value_slot_shape = values_[static_cast<std::size_t>(layer)];
+  LLM_CHECK_EQ(keys.shape().dim(1), key_slot_shape.dim(1));
+  LLM_CHECK_EQ(keys.shape().dim(3), key_slot_shape.dim(3));
+  LLM_CHECK_EQ(values.shape().dim(3), value_slot_shape.dim(3));
 
   // Слот модуля пишется со своей длины, слот основного слоя — с общей.
   const bool module_slot = layer >= main_layers_;

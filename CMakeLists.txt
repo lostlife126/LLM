@@ -231,6 +231,7 @@ add_executable(llm_tests
   tests/test_diagonal_scan.cpp
   tests/test_rg_lru.cpp
   tests/test_gemma3n.cpp
+  tests/test_gemma4.cpp
   tests/test_dropout.cpp
   tests/test_elementwise.cpp
   tests/test_fast_exp.cpp

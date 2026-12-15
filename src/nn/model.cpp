@@ -451,9 +451,13 @@ void Linear::collect(const std::string& prefix,
   }
 }
 
-Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage,
-                     bool shares_kv)
-    : config_(config), shares_kv_(shares_kv) {
+Attention::Attention(const ModelConfig& model_config, Rng* rng,
+                     WeightStorage storage, bool shares_kv, int64_t layer)
+    // Внимание видит конфигурацию СВОЕГО слоя: у глобальных слоёв Gemma 4 в ней
+    // уже своя размерность головы, свои головы ключей и повёрнутая часть
+    // (ModelConfig::for_layer), и дальше везде читается обычное head_dim().
+    : config_(model_config.for_layer(layer)), shares_kv_(shares_kv) {
+  const ModelConfig& config = config_;
   const int64_t d_model = config.d_model;
   // Свободные члены — у этих трёх и только у них; разбор в ModelConfig.
   const bool bias = config.attention_qkv_bias;
@@ -463,8 +467,11 @@ Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage,
   if (!shares_kv_) {
     key_ =
         Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
-    value_ =
-        Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+    // При k = v проекции значений нет: значения берутся из проекции ключей.
+    if (!config.attention_k_eq_v) {
+      value_ =
+          Linear(d_model, config.kv_dim(), config.init_std, rng, bias, storage);
+    }
   }
   if (config.value_norm) {
     value_norm_ = Var::constant(Tensor::full(Shape({config.head_dim()}), 1.0f));
@@ -480,6 +487,21 @@ Attention::Attention(const ModelConfig& config, Rng* rng, WeightStorage storage,
     rope_frequencies_ = ops::rope_frequencies(
         config.rope_theta, config.rotary_width(), config.rope_stretch());
     rope_magnitude_ = ops::rope_magnitude(config.rope_stretch());
+  } else if (config.rope_global_fraction > 0.0f &&
+             config.layer_is_global(layer)) {
+    // «Пропорциональный» поворот (rope_type = "proportional"): частота пары i
+    // — theta^(-2i / head_dim) со знаменателем ПОЛНОЙ головы, хотя вращается
+    // лишь доля пар (первые rotary_dim / 2 в нашей раскладке; остальные у них
+    // получают нулевую частоту, то есть не вращаются). Обычное ядро взяло бы
+    // знаменателем rotary_dim, и частоты вышли бы другими.
+    const int64_t pairs = config.rotary_width() / 2;
+    const double hd = static_cast<double>(config.head_dim());
+    rope_frequencies_.resize(static_cast<std::size_t>(pairs));
+    for (int64_t i = 0; i < pairs; ++i) {
+      rope_frequencies_[static_cast<std::size_t>(i)] =
+          1.0 / std::pow(static_cast<double>(config.rope_theta),
+                         2.0 * static_cast<double>(i) / hd);
+    }
   }
 
   if (config.qk_norm) {
@@ -581,7 +603,12 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   Var values;
   if (!reusing) {
     keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads);
-    values = split_heads(value_.forward(input), batch, seq, config_.n_kv_heads);
+    // При k = v значения — та же проекция ключей ДО нормировки ключа (ниже
+    // keys переприсваивается нормированным, а values остаётся прежним).
+    values = config_.attention_k_eq_v
+                 ? keys
+                 : split_heads(value_.forward(input), batch, seq,
+                               config_.n_kv_heads);
   }
 
   if (config_.qk_norm) {
@@ -916,7 +943,7 @@ void Attention::enable_lora(const LoraConfig& config, Rng* rng) {
   if (config.attention_key && !shares_kv_) {
     key_.enable_lora(config.rank, config.alpha, rng);
   }
-  if (config.attention_value && !shares_kv_) {
+  if (config.attention_value && has_value_projection()) {
     value_.enable_lora(config.rank, config.alpha, rng);
   }
   if (config.attention_output) {
@@ -928,6 +955,8 @@ void Attention::merge_lora() {
   query_.merge_lora();
   if (!shares_kv_) {
     key_.merge_lora();
+  }
+  if (has_value_projection()) {
     value_.merge_lora();
   }
   output_.merge_lora();
@@ -946,6 +975,8 @@ void Attention::freeze() {
   query_.freeze();
   if (!shares_kv_) {
     key_.freeze();
+  }
+  if (has_value_projection()) {
     value_.freeze();
   }
   output_.freeze();
@@ -955,21 +986,23 @@ void Attention::pack_half() {
   query_.pack_half();
   if (!shares_kv_) {
     key_.pack_half();
+  }
+  if (has_value_projection()) {
     value_.pack_half();
   }
   output_.pack_half();
 }
 
 int64_t Attention::pack_int8() {
-  return query_.pack_int8() +
-         (shares_kv_ ? 0 : key_.pack_int8() + value_.pack_int8()) +
+  return query_.pack_int8() + (shares_kv_ ? 0 : key_.pack_int8()) +
+         (has_value_projection() ? value_.pack_int8() : 0) +
          output_.pack_int8();
 }
 
 int64_t Attention::pack_int4() {
   // Те же матрицы, что у pack_int8 (разбор — там).
-  return query_.pack_int4() +
-         (shares_kv_ ? 0 : key_.pack_int4() + value_.pack_int4()) +
+  return query_.pack_int4() + (shares_kv_ ? 0 : key_.pack_int4()) +
+         (has_value_projection() ? value_.pack_int4() : 0) +
          output_.pack_int4();
 }
 
@@ -997,6 +1030,8 @@ void Attention::collect(const std::string& prefix,
   query_.collect(prefix + ".query", out, prepared);
   if (!shares_kv_) {
     key_.collect(prefix + ".key", out, prepared);
+  }
+  if (has_value_projection()) {
     value_.collect(prefix + ".value", out, prepared);
   }
   output_.collect(prefix + ".output", out, prepared);
@@ -2893,7 +2928,8 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   } else if (config.mla()) {
     latent_attention_ = LatentAttention(config, rng, storage);
   } else {
-    attention_ = Attention(config, rng, storage, config.layer_shares_kv(layer));
+    attention_ =
+        Attention(config, rng, storage, config.layer_shares_kv(layer), layer);
   }
   if (config.cross_separate()) {
     cross_attention_ = CrossAttention(config, rng, storage);
@@ -2916,6 +2952,20 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   }
   if (config.gemma3n()) {
     gemma3n_ = Gemma3nLayer(config, rng);
+  }
+  if (config.ple_residual) {
+    // Хвост слоя Gemma 4 (Gemma4TextDecoderLayer): вентиль d -> p, проекция
+    // p -> d без смещений и нормировка поверх; заводится последним, чтобы не
+    // сдвигать веса остальных слоёв.
+    ple_gate_ = Linear(config.d_model, config.per_layer_dim, config.init_std,
+                       rng, false);
+    ple_projection_ = Linear(config.per_layer_dim, config.d_model,
+                             config.init_std, rng, false);
+    ple_norm_ = Norm(config, rng);
+  }
+  if (config.layer_scalar) {
+    layer_scalar_ =
+        Var::leaf(Tensor::full(Shape({1}), 1.0f), true, "layer_scalar");
   }
 }
 
@@ -2973,7 +3023,7 @@ Var Block::feed_forward(const Var& input, ForwardStats* stats,
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
                int64_t layer, ForwardStats* stats, const MropePositions* mrope,
                IndexTrace* index_trace, const AttentionReachPtr& reach,
-               const CrossMemory* memory) const {
+               const CrossMemory* memory, SharedKvSlots* shared) const {
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
@@ -3002,18 +3052,34 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
     return latent_attention_.forward(input, position_offset, cache, layer,
                                      stats, index_trace);
   }
-  return attention_.forward(input, position_offset, cache, layer, stats, mrope,
-                            nullptr, nullptr, reach,
-                            config_.cross_merged ? memory : nullptr);
+  // Общий KV у Gemma 4 устроен как у Gemma 3n: слой-источник кладёт ключи и
+  // значения в слот своего вида внимания, последующие слои их читают.
+  SharedKv* slot = nullptr;
+  bool reuse = false;
+  if (shared != nullptr) {
+    slot = config_.layer_window(layer) != 0 ? &shared->windowed : &shared->full;
+    reuse = config_.layer_shares_kv(layer);
+  }
+  return attention_.forward(
+      input, position_offset, cache, layer, stats, mrope,
+      reuse ? slot : nullptr,
+      (shared != nullptr && !reuse && config_.kv_shared_layers > 0) ? slot
+                                                                    : nullptr,
+      reach, config_.cross_merged ? memory : nullptr);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats, RouterTrace* trace,
                    const MropePositions* mrope, IndexTrace* index_trace,
-                   const AttentionReachPtr& reach,
-                   const CrossMemory* memory) const {
+                   const AttentionReachPtr& reach, const CrossMemory* memory,
+                   const Var* per_layer_input, SharedKvSlots* shared) const {
   LLM_CHECK_MSG(!config_.gemma3n(),
                 "слой Gemma 3n работает с потоками AltUp: forward_streams");
+  LLM_CHECK_MSG((per_layer_input != nullptr) == config_.ple_residual,
+                (config_.ple_residual ? "слою с входом по слою нужен этот вход"
+                                      : "вход по слою передан слою без него"));
+  LLM_CHECK_MSG(config_.kv_shared_layers == 0 || shared != nullptr,
+                "слою с общим KV нужны слоты источников");
   LLM_CHECK_MSG((memory != nullptr) == config_.cross_attention(),
                 (config_.cross_attention()
                      ? "декодеру с перекрёстным вниманием нужна память "
@@ -3024,9 +3090,10 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
-    const Var attended = dropout(mix(input, position_offset, cache, layer,
-                                     stats, mrope, index_trace, reach, memory),
-                                 config_.dropout);
+    const Var attended =
+        dropout(mix(input, position_offset, cache, layer, stats, mrope,
+                    index_trace, reach, memory, shared),
+                config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
@@ -3044,7 +3111,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // зануляется та поправка, которая идёт в остаток, то есть уже
     // нормированная.
     Var attended = mix(attention_norm_.forward(input), position_offset, cache,
-                       layer, stats, mrope, index_trace, reach, memory);
+                       layer, stats, mrope, index_trace, reach, memory, shared);
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
@@ -3066,6 +3133,19 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     }
     output =
         autograd::add(after_attention, dropout(transformed, config_.dropout));
+  }
+
+  if (config_.ple_residual) {
+    // Хвост слоя Gemma 4: вклад входа по слою идёт в остаток самого слоя
+    // (у Gemma 3n он шёл в побочные потоки AltUp).
+    const Var gated = autograd::mul(autograd::gelu(ple_gate_.forward(output)),
+                                    *per_layer_input);
+    output = autograd::add(output,
+                           ple_norm_.forward(ple_projection_.forward(gated)));
+  }
+  if (config_.layer_scalar) {
+    // Буфер layer_scalar умножает выход слоя целиком, после хвоста.
+    output = autograd::mul(output, layer_scalar_);
   }
 
   if (stats != nullptr) {
@@ -3112,6 +3192,14 @@ void Block::freeze() {
   if (config_.sandwich_norm) {
     attention_post_norm_.freeze();
     mlp_post_norm_.freeze();
+  }
+  if (config_.ple_residual) {
+    ple_gate_.freeze();
+    ple_projection_.freeze();
+    ple_norm_.freeze();
+  }
+  if (config_.layer_scalar) {
+    layer_scalar_ = Var::constant(layer_scalar_.value());
   }
   if (config_.cross_separate()) {
     cross_norm_.freeze();
@@ -3224,6 +3312,17 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   if (config_.gemma3n()) {
     gemma3n_.collect(prefix + ".gemma3n", out, prepared);
   }
+  if (config_.ple_residual) {
+    ple_gate_.collect(prefix + ".per_layer_input_gate", out, prepared);
+    ple_projection_.collect(prefix + ".per_layer_projection", out, prepared);
+    ple_norm_.collect(prefix + ".post_per_layer_input_norm", out);
+  }
+  if (config_.layer_scalar) {
+    NamedParameter scalar;
+    scalar.name = prefix + ".layer_scalar";
+    scalar.value = &layer_scalar_;
+    out->push_back(scalar);
+  }
 }
 
 Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
@@ -3260,9 +3359,9 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
                       false, storage);
   }
 
-  if (config.gemma3n()) {
-    // Вход по слоям и проекции потоков AltUp; заводятся после слоёв и головы,
-    // чтобы прочие веса от них не зависели.
+  if (config.per_layer_dim > 0) {
+    // Вход по слоям (общий у Gemma 3n и Gemma 4) и проекции потоков AltUp;
+    // заводятся после слоёв и головы, чтобы прочие веса от них не зависели.
     const int64_t width = config.n_layers * config.per_layer_dim;
     per_layer_table_ =
         Var::leaf(normal_tensor(Shape({config.per_layer_vocab, width}),
@@ -3273,6 +3372,8 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
     per_layer_norm_ =
         Var::leaf(Tensor::full(Shape({config.per_layer_dim}), 1.0f), true,
                   "per_layer_norm");
+  }
+  if (config.gemma3n()) {
     for (int64_t i = 1; i < config.altup_inputs; ++i) {
       altup_in_.push_back(
           Linear(config.d_model, config.d_model, config.init_std, &rng));
@@ -3582,14 +3683,27 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     hidden = autograd::add(hidden, encoded);
   }
 
+  // Вход по слою Gemma 4 считается из эмбеддинга после подстановки строк
+  // изображения; слоты общего KV — на весь проход.
+  Var per_layer;
+  Var per_layer_slice;
+  if (config_.ple_residual) {
+    per_layer = per_layer_inputs(ids, hidden, batch, seq);
+  }
+  SharedKvSlots shared_kv;
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
+    if (config_.ple_residual) {
+      per_layer_slice = autograd::reshape(
+          autograd::slice(per_layer, 2, static_cast<int64_t>(layer), 1),
+          Shape({batch, seq, config_.per_layer_dim}));
+    }
     const bool windowed_layer =
         config_.layer_window(static_cast<int64_t>(layer)) != 0;
     hidden = blocks_[layer].forward(
         hidden, position_offset, cache, static_cast<int64_t>(layer), stats,
         trace, mrope, index_trace,
         config_.bidirectional_attention && windowed_layer ? local_reach : reach,
-        memory);
+        memory, config_.ple_residual ? &per_layer_slice : nullptr, &shared_kv);
     // DeepStack: после первых слоёв к строкам изображения прибавляются
     // признаки промежуточных слоёв башни.
     if (images != nullptr && layer < images->deepstack.size()) {
@@ -3608,6 +3722,36 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     cache->advance(seq);
   }
   return final_norm_.forward(hidden);
+}
+
+Var Model::per_layer_inputs(const std::vector<int32_t>& ids,
+                            const Var& embedded, int64_t batch,
+                            int64_t seq) const {
+  const int64_t d = config_.d_model;
+  const int64_t layers = config_.n_layers;
+  const int64_t width = config_.per_layer_dim;
+  // Входы по слоям (get_per_layer_inputs, project_per_layer_inputs): токен вне
+  // словаря таблицы берёт строку нуль; таблица умножается на корень из ширины
+  // входа, проекция эмбеддинга — на d^-0.5 и нормируется по ширине входа.
+  std::vector<int32_t> table_ids = ids;
+  for (std::size_t i = 0; i < table_ids.size(); ++i) {
+    if (table_ids[i] < 0 || table_ids[i] >= config_.per_layer_vocab) {
+      table_ids[i] = 0;
+    }
+  }
+  const Var from_table = autograd::reshape(
+      autograd::mul_scalar(autograd::embedding(per_layer_table_, table_ids),
+                           std::sqrt(static_cast<float>(width))),
+      Shape({batch, seq, layers, width}));
+  const Var projected = autograd::rms_norm(
+      autograd::reshape(
+          autograd::mul_scalar(per_layer_projection_.forward(embedded),
+                               1.0f / std::sqrt(static_cast<float>(d))),
+          Shape({batch, seq, layers, width})),
+      per_layer_norm_, config_.norm_eps, false);
+  const Var per_layer = autograd::mul_scalar(
+      autograd::add(projected, from_table), 0.70710678118654752f);
+  return per_layer;
 }
 
 Var Model::hidden_states_gemma3n(const std::vector<int32_t>& ids, int64_t batch,
@@ -3662,27 +3806,7 @@ Var Model::hidden_states_gemma3n(const std::vector<int32_t>& ids, int64_t batch,
         Shape({batch, seq, d}));
   }
 
-  // Входы по слоям (get_per_layer_inputs, project_per_layer_inputs): токен вне
-  // словаря таблицы берёт строку нуль; таблица умножается на корень из ширины
-  // входа, проекция эмбеддинга — на d^-0.5 и нормируется по ширине входа.
-  std::vector<int32_t> table_ids = ids;
-  for (std::size_t i = 0; i < table_ids.size(); ++i) {
-    if (table_ids[i] < 0 || table_ids[i] >= config_.per_layer_vocab) {
-      table_ids[i] = 0;
-    }
-  }
-  const Var from_table = autograd::reshape(
-      autograd::mul_scalar(autograd::embedding(per_layer_table_, table_ids),
-                           std::sqrt(static_cast<float>(width))),
-      Shape({batch, seq, layers, width}));
-  const Var projected = autograd::rms_norm(
-      autograd::reshape(
-          autograd::mul_scalar(per_layer_projection_.forward(embedded),
-                               1.0f / std::sqrt(static_cast<float>(d))),
-          Shape({batch, seq, layers, width})),
-      per_layer_norm_, config_.norm_eps, false);
-  const Var per_layer = autograd::mul_scalar(
-      autograd::add(projected, from_table), 0.70710678118654752f);
+  const Var per_layer = per_layer_inputs(ids, embedded, batch, seq);
 
   // Потоки AltUp: нулевой — эмбеддинг, остальные — его проекции, приведённые к
   // той же среднеквадратичной величине.
@@ -4210,7 +4334,7 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
   if (!config_.tie_embeddings) {
     lm_head_.collect("lm_head", &result, prepared);
   }
-  if (config_.gemma3n()) {
+  if (config_.per_layer_dim > 0) {
     NamedParameter table;
     table.name = "per_layer_table";
     table.value = &per_layer_table_;
@@ -4220,6 +4344,8 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
     norm.name = "per_layer_norm";
     norm.value = &per_layer_norm_;
     result.push_back(norm);
+  }
+  if (config_.gemma3n()) {
     for (std::size_t i = 0; i < altup_in_.size(); ++i) {
       altup_in_[i].collect("altup_in." + std::to_string(i), &result, prepared);
     }
@@ -4265,6 +4391,13 @@ void Model::enable_lora(const LoraConfig& config) {
   final_norm_.freeze();
   if (!config_.tie_embeddings) {
     lm_head_.freeze();
+  }
+  if (config_.per_layer_dim > 0) {
+    // Таблица и проекция входов по слоям (Gemma 4) — базовые веса, а не
+    // адаптеры: без заморозки они остались бы обучаемыми.
+    per_layer_table_ = Var::constant(per_layer_table_.value());
+    per_layer_projection_.freeze();
+    per_layer_norm_ = Var::constant(per_layer_norm_.value());
   }
 
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {

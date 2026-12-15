@@ -122,10 +122,9 @@ class KvCache {
   std::vector<int64_t> module_lengths_;
   int64_t batch_;
   int64_t capacity_;
-  int64_t kv_heads_;
-  int64_t key_dim_;  // канал ключей: head_dim, у MLA — ширина скрытого
-                     // представления
-  int64_t value_dim_;  // канал значений: head_dim, у MLA — часть с позицией
+  // Головы и каналы ключей и значений у каждого слоя свои (формы слотов
+  // keys_ и values_): у MLA это скрытое представление и часть с позицией, у
+  // глобальных слоёв Gemma 4 — другая размерность головы.
   int64_t index_dim_;  // канал ключей индексатора DSA, ноль без DSA
   int64_t length_;
 };

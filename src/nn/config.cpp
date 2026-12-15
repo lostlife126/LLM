@@ -179,6 +179,23 @@ void ModelConfig::validate() const {
                 "округление множителя эмбеддингов до bfloat16 задано, а "
                 "множителя нет (scale_embeddings выключено)");
   validate_gemma3n();
+  LLM_CHECK_MSG(global_head_dim >= 0 && global_kv_heads >= 0 &&
+                    rope_global_fraction >= 0.0f &&
+                    rope_global_fraction <= 1.0f,
+                "особенности глобальных слоёв: размерность головы "
+                    << global_head_dim << ", голов ключей " << global_kv_heads
+                    << ", доля поворота " << rope_global_fraction);
+  LLM_CHECK_MSG(
+      !has_global_overrides() || (sliding_window > 0 && !mla()),
+      "особенности глобальных слоёв (global_*, k = v, пропорциональный "
+      "поворот) осмысленны только при скользящем окне у остальных "
+      "слоёв");
+  LLM_CHECK_MSG(
+      global_head_dim == 0 || global_head_dim % 2 == 0,
+      "размерность головы глобальных слоёв " << global_head_dim << " нечётна");
+  LLM_CHECK_MSG(global_kv_heads == 0 || n_heads % global_kv_heads == 0,
+                "голов запросов " << n_heads << " не делится на голов ключей "
+                                  << global_kv_heads << " у глобальных слоёв");
   LLM_CHECK_MSG(!bidirectional_attention ||
                     (!mla() && !dca() && full_attention_period == 0 &&
                      !gemma3n() && mtp_depth == 0 && !attention_sinks),
@@ -672,7 +689,71 @@ int64_t ModelConfig::kv_source_layer(int64_t layer) const {
   return -1;
 }
 
+ModelConfig ModelConfig::for_layer(int64_t layer) const {
+  ModelConfig out = *this;
+  if (!layer_is_global(layer) || !has_global_overrides()) {
+    out.attention_k_eq_v = false;
+    return out;
+  }
+  if (global_head_dim != 0) {
+    out.attention_head_dim = global_head_dim;
+  }
+  if (global_kv_heads != 0) {
+    out.n_kv_heads = global_kv_heads;
+  }
+  if (rope_global_fraction > 0.0f) {
+    // int(доля * head_dim // 2) пар вращаются (_compute_proportional_rope_
+    // parameters), то есть первые 2 * пар координат нашей раскладки.
+    const int64_t angles =
+        static_cast<int64_t>(static_cast<double>(rope_global_fraction) *
+                             static_cast<double>(out.head_dim()) / 2.0);
+    out.rope_rotary_dim = 2 * angles;
+  }
+  return out;
+}
+
 void ModelConfig::validate_gemma3n() const {
+  if (ple_residual || layer_scalar) {
+    // Gemma 4 без AltUp. Вход по слою у неё необязателен (у старших выпусков
+    // hidden_size_per_layer_input равен нулю), множитель выхода слоя — всегда.
+    LLM_CHECK_MSG(altup_inputs == 0 && !altup_correct_scale && laurel_rank == 0,
+                  "Gemma 4 не сочетается с AltUp и LAuReL");
+    if (ple_residual) {
+      LLM_CHECK_MSG(per_layer_dim > 0 && per_layer_vocab > 0,
+                    "Gemma 4: размерность входа по слою и словарь его таблицы "
+                    "обязаны быть положительны, получено "
+                        << per_layer_dim << ", " << per_layer_vocab);
+    } else {
+      LLM_CHECK_MSG(per_layer_dim == 0 && per_layer_vocab == 0,
+                    "размерности входа по слою заданы без ple_residual");
+    }
+    LLM_CHECK_MSG(
+        sandwich_norm && qk_norm && value_norm && !zero_centered_norm &&
+            scale_embeddings && position == PositionKind::kRope &&
+            ffn == FfnKind::kGeGlu && norm == NormKind::kRmsNorm && !post_norm,
+        "Gemma 4: сэндвич-нормировка, нормировки запроса, ключа и "
+        "значения, обычный вес, множитель входа, поворот и GeGLU — "
+        "набор развилок класса");
+    LLM_CHECK_MSG(!mla() && !dca() && !mrope() && !dsa() && mtp_depth == 0 &&
+                      moe_experts == 0 && full_attention_period == 0 &&
+                      !attention_output_gate && !attention_sinks && !ffn_bias &&
+                      !attention_out_bias && !attention_qkv_bias &&
+                      !gemma3n() && rope_scaling == ops::RopeScaling::kNone &&
+                      !bidirectional_attention && !cross_attention(),
+                  "Gemma 4 (плотная) не сочетается с MLA, DCA, M-RoPE, DSA, "
+                  "MTP, экспертами, линейными слоями, вентилем, стоками, "
+                  "свободными членами, AltUp, двунаправленным вниманием и "
+                  "перекрёстным вниманием");
+    LLM_CHECK_MSG(kv_shared_layers >= 0 && kv_shared_layers < n_layers,
+                  "слоёв с общим KV " << kv_shared_layers << " при " << n_layers
+                                      << " слоях");
+    LLM_CHECK_MSG(
+        ffn_hidden_layers.empty() ||
+            static_cast<int64_t>(ffn_hidden_layers.size()) == n_layers,
+        "ширин FFN по слоям " << ffn_hidden_layers.size() << " при " << n_layers
+                              << " слоях");
+    return;
+  }
   if (altup_inputs == 0) {
     // Без AltUp ни одно из полей Gemma 3n не имеет смысла, и ненулевое было
     // бы полем, которое молча ничего не значит.
@@ -808,16 +889,21 @@ int64_t ModelConfig::parameter_count() const {
                                  d_model * dsa_heads
                            : 0)
             : 0;
-  const int64_t attention =
-      mla() ? latent_attention
-            : d_model * query_width()  // Q, при вентиле двойная
-                  + d_model * kv_dim()         // K
-                  + d_model * kv_dim()         // V
-                  + attention_dim() * d_model  // O
-                  // Свободные члены — у первых трёх, а у выходной проекции
-                  // только по отдельному признаку.
-                  + (attention_qkv_bias ? query_width() + 2 * kv_dim() : 0) +
-                  (attention_out_bias ? d_model : 0);
+  // Веса внимания одного слоя по ЕГО конфигурации (у глобальных слоёв Gemma 4
+  // другая размерность головы и, возможно, нет проекции значений).
+  const auto attention_of = [&](const ModelConfig& c) {
+    return mla() ? latent_attention
+                 : d_model * c.query_width()  // Q, при вентиле двойная
+                       + d_model * c.kv_dim()                             // K
+                       + (c.attention_k_eq_v ? 0 : d_model * c.kv_dim())  // V
+                       + c.attention_dim() * d_model                      // O
+                       // Свободные члены — у первых трёх, а у выходной
+                       // проекции только по отдельному признаку.
+                       + (attention_qkv_bias ? c.query_width() + 2 * c.kv_dim()
+                                             : 0) +
+                       (attention_out_bias ? d_model : 0);
+  };
+  const int64_t attention = attention_of(*this);
   // Линейное внимание: четыре входные проекции, выходная, ядро свёртки и три
   // мелких вектора. QK-нормы у него нет — запрос и ключ нормируются по L2, а у
   // этого обучаемых весов не бывает.
@@ -868,14 +954,23 @@ int64_t ModelConfig::parameter_count() const {
                  ? sparse_ffn_weights
                  : dense_ffn_weights(layer_ffn_hidden(layer));
     if (layer_kind(layer) == LayerKind::kAttention) {
-      total += attention + qk_norm_parameter_count() + sink_parameter_count();
+      const ModelConfig lc = for_layer(layer);
+      total += attention_of(lc) + lc.qk_norm_parameter_count() +
+               sink_parameter_count();
       if (layer_shares_kv(layer)) {
         // Слой берёт чужие ключи и значения: ни их проекций, ни нормировки
         // ключа у него нет (у нормировки значения весов нет вовсе).
-        total -= 2 * d_model * kv_dim() + head_dim();
+        total -= (lc.attention_k_eq_v ? 1 : 2) * d_model * lc.kv_dim() +
+                 lc.head_dim();
       }
     } else {
       total += linear;
+    }
+    if (ple_residual) {
+      total += 2 * d_model * per_layer_dim + d_model;  // вход по слою
+    }
+    if (layer_scalar) {
+      total += 1;  // множитель выхода слоя
     }
     if (gemma3n()) {
       const int64_t a = altup_inputs;
@@ -886,6 +981,11 @@ int64_t ModelConfig::parameter_count() const {
                + 2 * d_model * laurel_rank + d_model  // LAuReL и его норма
                + 2 * d_model * per_layer_dim + d_model;  // вход по слою
     }
+  }
+  if (ple_residual) {
+    total += per_layer_vocab * n_layers * per_layer_dim  // таблица по слоям
+             + d_model * n_layers * per_layer_dim  // проекция эмбеддинга
+             + per_layer_dim;  // норма проекции
   }
   if (gemma3n()) {
     total += per_layer_vocab * n_layers * per_layer_dim  // таблица по слоям
@@ -987,6 +1087,22 @@ std::string ModelConfig::to_string() const {
   }
   if (eoi_token >= 0) {
     oss << " eoi=" << eoi_token;
+  }
+  if (ple_residual) {
+    oss << " ple=" << per_layer_dim << "x" << per_layer_vocab;
+  }
+  if (layer_scalar) {
+    oss << " layer_scalar";
+  }
+  if (global_head_dim != 0 || global_kv_heads != 0) {
+    oss << " global=" << (global_kv_heads != 0 ? global_kv_heads : n_kv_heads)
+        << "x" << (global_head_dim != 0 ? global_head_dim : head_dim());
+  }
+  if (attention_k_eq_v) {
+    oss << " k=v";
+  }
+  if (rope_global_fraction > 0.0f) {
+    oss << " rope_global=" << rope_global_fraction;
   }
   if (gemma3n()) {
     oss << " altup=" << altup_inputs << " laurel=" << laurel_rank
@@ -1221,8 +1337,14 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.cross_attention_width == rhs.cross_attention_width &&
          lhs.cross_merged == rhs.cross_merged &&
          lhs.bidirectional_extra_right == rhs.bidirectional_extra_right &&
-         lhs.eoi_token == rhs.eoi_token && lhs.linear_kind == rhs.linear_kind &&
-         lhs.lru_width == rhs.lru_width &&
+         lhs.eoi_token == rhs.eoi_token &&
+         lhs.ple_residual == rhs.ple_residual &&
+         lhs.layer_scalar == rhs.layer_scalar &&
+         lhs.global_head_dim == rhs.global_head_dim &&
+         lhs.global_kv_heads == rhs.global_kv_heads &&
+         lhs.attention_k_eq_v == rhs.attention_k_eq_v &&
+         lhs.rope_global_fraction == rhs.rope_global_fraction &&
+         lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&
          lhs.altup_correct_scale == rhs.altup_correct_scale &&
          lhs.laurel_rank == rhs.laurel_rank &&
