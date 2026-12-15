@@ -23,6 +23,7 @@
 #ifndef LLM_NN_AUDIO_INPUT_H_
 #define LLM_NN_AUDIO_INPUT_H_
 
+#include <complex>
 #include <cstdint>
 #include <vector>
 
@@ -61,6 +62,10 @@ struct Gemma3nMel {
   Tensor mel;                 // (кадры, feature_size)
   std::vector<char> invalid;  // 1 — кадр заполнитель
 };
+
+// БПФ по основанию 2 на месте (длина — степень двойки); открыт ради
+// извлечения признаков Gemma 4, у которого тот же БПФ.
+void fft_radix2(std::vector<std::complex<double>>* a);
 
 Gemma3nMel gemma3n_audio_features(const std::vector<float>& waveform,
                                   const Gemma3nAudioFeatureConfig& config);

@@ -71,14 +71,12 @@ std::vector<double> gemma3n_mel_filters(const Gemma3nAudioFeatureConfig& c) {
   return fb;
 }
 
-namespace {
-
 // БПФ по основанию 2 на месте: сначала перестановка по битам, потом проходы
 // длины 2, 4, ..., n с «бабочками». Длина обязана быть степенью двойки (у нас
 // это 1024 при окне 512 и fft_overdrive). Поворотные множители считаются
 // заново через cos/sin на каждый проход — медленнее таблицы, зато без
 // накопления ошибки; кадров мало (сотни), и это не узкое место.
-void fft(std::vector<std::complex<double>>* a) {
+void fft_radix2(std::vector<std::complex<double>>* a) {
   const std::size_t n = a->size();
   for (std::size_t i = 1, j = 0; i < n; ++i) {
     std::size_t bit = n >> 1;
@@ -100,8 +98,6 @@ void fft(std::vector<std::complex<double>>* a) {
     }
   }
 }
-
-}  // namespace
 
 // Полный расчёт. Порядок и типы выбраны так, чтобы повторять их NumPy-код:
 // предыскажение и окно — во float (у них звук float32), БПФ, модуль и
@@ -173,7 +169,7 @@ Gemma3nMel gemma3n_audio_features(const std::vector<float>& waveform,
       buffer[static_cast<std::size_t>(n)] =
           static_cast<double>(v * window[static_cast<std::size_t>(n)]);
     }
-    fft(&buffer);
+    fft_radix2(&buffer);
     for (int64_t k = 0; k < n_freqs; ++k)
       magnitude[static_cast<std::size_t>(k)] =
           std::abs(buffer[static_cast<std::size_t>(k)]);

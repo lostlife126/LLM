@@ -113,6 +113,7 @@ add_library(llm_core
   src/nn/siglip.cpp
   src/nn/gemma3n_audio.cpp
   src/nn/gemma4_audio.cpp
+  src/nn/gemma4_input.cpp
   src/nn/gemma4_inputs.cpp
   src/nn/gemma4_vision.cpp
   src/nn/gemma3n_inputs.cpp
