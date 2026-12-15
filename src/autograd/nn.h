@@ -76,6 +76,8 @@ Var relu(const Var& input);
 Var clamp_min(const Var& input, float minimum);
 Var silu(const Var& input);
 Var gelu(const Var& input);
+// GELU через erf (ops::gelu_exact), не через tanh.
+Var gelu_exact(const Var& input);
 
 // Мягкое ограничение логитов: cap * tanh(input * scale / cap). Разбор — в
 // ops/nn.h. Обратному проходу нужен выход, а не вход, поэтому лента держит

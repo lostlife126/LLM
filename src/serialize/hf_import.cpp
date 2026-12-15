@@ -2280,5 +2280,50 @@ void write_safetensors(const std::string& path,
   LLM_CHECK_MSG(file.good(), "запись " << path << " не удалась");
 }
 
+int64_t import_vision_weights(const SafeTensors& file,
+                              nn::VisionEncoder* tower) {
+  LLM_CHECK(tower != nullptr);
+  // Приставка одна на весь файл: смешанных выкладок не бывает, а выбрать
+  // тензор «откуда придётся» значило бы читать чужой.
+  std::string prefix;
+  const char* const options[2] = {"visual.", "model.visual."};
+  for (int i = 0; i < 2 && prefix.empty(); ++i) {
+    if (file.has(std::string(options[i]) + "patch_embed.proj.weight")) {
+      prefix = options[i];
+    }
+  }
+  LLM_CHECK_MSG(!prefix.empty(),
+                "в файле нет весов зрительной башни (visual.patch_embed."
+                "proj.weight или model.visual.patch_embed.proj.weight)");
+  int64_t used = 0;
+  const std::vector<nn::VisionParameter> parameters = tower->parameters();
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    const nn::VisionParameter& p = parameters[i];
+    const std::string name = prefix + p.name;
+    LLM_CHECK_MSG(file.has(name), "в файле нет тензора " << name);
+    Tensor value = file.read(name);
+    if (p.flatten) {
+      // (E, C, T, P, P) -> (E, C * T * P * P): порядок осей патча тот же, что
+      // выдаёт patchify_image.
+      LLM_CHECK_MSG(value.rank() == 5,
+                    name << ": ждали ранг 5, а " << value.rank());
+      value = value.contiguous().reshape(
+          Shape({value.dim(0), value.numel() / value.dim(0)}));
+    }
+    if (p.transpose) {
+      LLM_CHECK_MSG(value.rank() == 2, name << ": ждали матрицу");
+      value = transpose_matrix(value);
+    }
+    Tensor& target = p.value->value();
+    LLM_CHECK_MSG(value.shape() == target.shape(),
+                  name << ": форма " << value.shape() << ", а башне нужна "
+                       << target.shape());
+    const Tensor dense = value.contiguous();
+    std::copy(dense.data(), dense.data() + dense.numel(), target.data());
+    ++used;
+  }
+  return used;
+}
+
 }  // namespace serialize
 }  // namespace llm

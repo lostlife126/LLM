@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "nn/config.h"
+#include "nn/vision.h"
 #include "serialize/quant_formats.h"
 
 namespace llm {
@@ -64,6 +65,18 @@ struct HfConfig {
   // model.language_model. (либо без неё, у файлов старой выкладки), рядом с
   // тензорами зрительной башни, которой у нас нет.
   bool vision_wrapper = false;
+
+  // Зрительная башня Qwen2-VL, если файл её описывает (model_type qwen2_vl с
+  // vision_config). У qwen2_5_vl и qwen3_vl башни другие (окна, RMSNorm,
+  // SwiGLU; свой слой слияния) — их не читаем, и has_vision у них ложно.
+  bool has_vision = false;
+  nn::VisionConfig vision;
+  // Служебные токены изображений из config.json; -1, если поля нет. Заглушки
+  // image_token_id в тексте заменяются векторами башни.
+  int64_t image_token_id = -1;
+  int64_t video_token_id = -1;
+  int64_t vision_start_token_id = -1;
+  int64_t vision_end_token_id = -1;
 
   // Файл Qwen3-Next: вычисление то же, что у Qwen3.5, а линейные проекции
   // слоя линейного внимания лежат слитыми и перемешанными по группам ключей

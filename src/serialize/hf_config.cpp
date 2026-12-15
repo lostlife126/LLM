@@ -1263,6 +1263,73 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
 
   HfConfig result;
   result.vision_wrapper = vl;
+  if (vl) {
+    const char* const token_fields[4] = {"image_token_id", "video_token_id",
+                                         "vision_start_token_id",
+                                         "vision_end_token_id"};
+    int64_t* const token_targets[4] = {
+        &result.image_token_id, &result.video_token_id,
+        &result.vision_start_token_id, &result.vision_end_token_id};
+    for (int i = 0; i < 4; ++i) {
+      const JsonValue value = file_root.find(token_fields[i]);
+      if (given(value)) {
+        *token_targets[i] = value.integer();
+      }
+    }
+  }
+  const JsonValue vision_json =
+      outer_name == "qwen2_vl" ? file_root.find("vision_config") : JsonValue();
+  if (given(vision_json)) {
+    LLM_CHECK_MSG(vision_json.is_object(),
+                  origin << ": vision_config не объект");
+    nn::VisionConfig& v = result.vision;
+    // Имена полей — Qwen2VLVisionConfig (configuration_qwen2_vl.py:33-44);
+    // in_chans и spatial_patch_size — прежние названия in_channels и
+    // patch_size в файлах Qwen2-VL, лежащих рядом с новыми.
+    for (std::size_t i = 0; i < vision_json.size(); ++i) {
+      const std::string name = vision_json.key_at(i);
+      const JsonValue value = vision_json.value_at(i);
+      if (name == "depth")
+        v.depth = value.integer();
+      else if (name == "embed_dim")
+        v.embed_dim = value.integer();
+      else if (name == "hidden_size")
+        v.hidden_size = value.integer();
+      else if (name == "num_heads")
+        v.num_heads = value.integer();
+      else if (name == "mlp_ratio")
+        v.mlp_ratio = value.integer();
+      else if (name == "in_channels" || name == "in_chans")
+        v.in_channels = value.integer();
+      else if (name == "patch_size" || name == "spatial_patch_size")
+        v.patch_size = value.integer();
+      else if (name == "spatial_merge_size")
+        v.spatial_merge_size = value.integer();
+      else if (name == "temporal_patch_size")
+        v.temporal_patch_size = value.integer();
+      else if (name == "hidden_act") {
+        const std::string act = value.text();
+        if (act == "quick_gelu")
+          v.activation = nn::VisionActivation::kQuickGelu;
+        else if (act == "gelu")
+          v.activation = nn::VisionActivation::kGelu;
+        else if (act == "gelu_pytorch_tanh" || act == "gelu_new")
+          v.activation = nn::VisionActivation::kGeluTanh;
+        else
+          LLM_CHECK_MSG(false, origin << ": vision_config.hidden_act \"" << act
+                                      << "\" мы не считаем");
+      } else if (name == "rope_parameters" && value.is_object()) {
+        const JsonValue theta = value.find("rope_theta");
+        if (given(theta)) v.rope_theta = theta.number();
+      } else {
+        // model_type, initializer_range, dtype и прочее, что на вычисление не
+        // влияет.
+        result.ignored.push_back("vision_config." + name);
+      }
+    }
+    v.validate();
+    result.has_vision = true;
+  }
   nn::ModelConfig& model = result.model;
 
   // Прочитанные поля собираются по ходу, а не выписаны списком в конце:

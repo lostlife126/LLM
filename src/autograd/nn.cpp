@@ -430,6 +430,20 @@ Var gelu(const Var& input) {
                       });
 }
 
+Var gelu_exact(const Var& input) {
+  Tensor value = ops::gelu_exact(input.value());
+  if (!tracking(input)) {
+    return Var::constant(std::move(value));
+  }
+  const Tensor saved_input = input.value();
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(value), "gelu_exact", {node},
+      [node, saved_input](const Tensor& grad) {
+        node->accumulate(ops::gelu_exact_backward(grad, saved_input));
+      });
+}
+
 Var softcap(const Var& input, float scale, float cap) {
   Tensor value = ops::softcap(input.value(), scale, cap);
   if (!tracking(input)) {

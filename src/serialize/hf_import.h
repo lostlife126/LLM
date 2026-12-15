@@ -74,6 +74,15 @@ struct HfImportReport {
 HfImportReport import_hf_weights(const SafeTensors& file,
                                  const HfConfig& config, nn::Model* model);
 
+// Веса зрительной башни Qwen2-VL из файла HF: тензоры лежат под приставкой
+// «visual.» (прежняя выкладка) либо «model.visual.» (нынешняя). Матрицы
+// линейных слоёв транспонируются в нашу раскладку (вход, выход), у Conv3d
+// патчей (E, C, T, P, P) ядро сводится в (E, C * T * P * P) и тоже
+// транспонируется. Отказ, если тензора нет или его форма не та. Возвращает
+// число прочитанных тензоров.
+int64_t import_vision_weights(const SafeTensors& file,
+                              nn::VisionEncoder* tower);
+
 // Обратное преобразование: наша модель — в набор тензоров в раскладке
 // HuggingFace. Нужно ровно затем, чтобы проверить прямое.
 struct NamedTensor {

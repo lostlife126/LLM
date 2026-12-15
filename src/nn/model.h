@@ -309,6 +309,16 @@ constexpr int64_t kInt4MaxRows = kInt8MaxRows;
 // потоками.
 constexpr int64_t kInt4OnlyMaxRows = 32;
 
+// Векторы изображений, подставляемые вместо эмбеддингов токенов-заглушек
+// (get_placeholder_mask и masked_scatter у Qwen2VLModel): features — (m,
+// d_model) в порядке появления заглушек, positions[i] — номер строки
+// плоского входа (batch * seq, в порядке «батч, позиция»), которую заменяет
+// features[i]. Позиции различны.
+struct ImageFeatures {
+  std::vector<int32_t> positions;
+  autograd::Var features;
+};
+
 class Linear {
  public:
   Linear() {}
@@ -1057,7 +1067,17 @@ class Model {
                               ForwardStats* stats = nullptr,
                               RouterTrace* trace = nullptr,
                               const MropePositions* mrope = nullptr,
-                              IndexTrace* index_trace = nullptr) const;
+                              IndexTrace* index_trace = nullptr,
+                              const ImageFeatures* images = nullptr) const;
+
+  // Логиты (batch, seq, vocab) для входа с изображениями: строки эмбеддингов
+  // на позициях images->positions заменяются векторами зрительной башни (см.
+  // ImageFeatures). Позиции M-RoPE у изображений вызывающий считает сам
+  // (nn/mrope.h) и передаёт в mrope.
+  autograd::Var forward_with_images(
+      const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
+      const ImageFeatures& images, int64_t position_offset = 0,
+      KvCache* cache = nullptr, const MropePositions* mrope = nullptr) const;
 
   // Разогрев индексатора DSA: внимание плотное, а потеря — одна потеря
   // индексатора (языковая в сумму не входит). Основная модель при этом не

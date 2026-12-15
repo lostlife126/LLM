@@ -154,6 +154,20 @@ Tensor sigmoid_backward(const Tensor& grad_output, const Tensor& input);
 Tensor gelu(const Tensor& input);
 Tensor gelu_backward(const Tensor& grad_output, const Tensor& input);
 
+// Точный GELU: x * Ф(x), Ф — функция распределения нормального закона, через
+// erfc (nn.GELU() без аргументов у PyTorch; приближение через tanh выше — это
+// другая функция, и подменять одну другой нельзя: расходятся в третьем знаке).
+// Нужен зрительной башне Qwen2-VL (PatchMerger). erfc считается в double
+// своим кодом без libm — см. erfc_exact: std::erf стандартом до последнего
+// разряда не определена, а у GELU по умолчанию такого свойства быть не должно.
+Tensor gelu_exact(const Tensor& input);
+Tensor gelu_exact_backward(const Tensor& grad_output, const Tensor& input);
+
+// erf и erfc в double без libm (ряд Маклорена до 2, непрерывная дробь выше).
+// Открыты ради тестов: значения сверяются с литералами.
+double erf_exact(double x);
+double erfc_exact(double x);
+
 // Мягкое ограничение логитов: out = cap * tanh(in * scale / cap).
 //
 // Приём из Gemma 2, и он стоит в двух местах сразу: на логитах внимания до

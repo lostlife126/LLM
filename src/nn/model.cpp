@@ -3131,11 +3131,20 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                                      stats, trace, mrope));
 }
 
+Var Model::forward_with_images(const std::vector<int32_t>& ids, int64_t batch,
+                               int64_t seq, const ImageFeatures& images,
+                               int64_t position_offset, KvCache* cache,
+                               const MropePositions* mrope) const {
+  return output_logits(hidden_states(ids, batch, seq, position_offset, cache,
+                                     nullptr, nullptr, mrope, nullptr,
+                                     &images));
+}
+
 Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                          int64_t seq, int64_t position_offset, KvCache* cache,
                          ForwardStats* stats, RouterTrace* trace,
-                         const MropePositions* mrope,
-                         IndexTrace* index_trace) const {
+                         const MropePositions* mrope, IndexTrace* index_trace,
+                         const ImageFeatures* images) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -3145,6 +3154,9 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                               << config_.max_seq_len);
 
   if (config_.gemma3n()) {
+    LLM_CHECK_MSG(images == nullptr,
+                  "изображения у Gemma 3n не поддержаны: её башни мы не "
+                  "читаем");
     return hidden_states_gemma3n(ids, batch, seq, position_offset, cache,
                                  stats);
   }
@@ -3152,6 +3164,38 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
   // сами, чтобы слой эмбеддингов не знал про батчи.
   Var hidden = embed(ids, batch, seq);
+  if (images != nullptr) {
+    const int64_t rows = batch * seq;
+    const int64_t m = static_cast<int64_t>(images->positions.size());
+    LLM_CHECK_MSG(images->features.shape().rank() == 2 &&
+                      images->features.shape().dim(0) == m &&
+                      images->features.shape().dim(1) == config_.d_model,
+                  "векторов изображения " << images->features.shape()
+                                          << ", ждали (" << m << ", "
+                                          << config_.d_model << ")");
+    std::vector<char> replaced(static_cast<std::size_t>(rows), 0);
+    for (int64_t i = 0; i < m; ++i) {
+      const int64_t at = images->positions[static_cast<std::size_t>(i)];
+      LLM_CHECK_MSG(at >= 0 && at < rows, "позиция изображения "
+                                              << at << " вне входа из " << rows
+                                              << " строк");
+      LLM_CHECK_MSG(!replaced[static_cast<std::size_t>(at)],
+                    "позиция изображения " << at << " повторена");
+      replaced[static_cast<std::size_t>(at)] = 1;
+    }
+    std::vector<int32_t> kept;
+    for (int64_t i = 0; i < rows; ++i) {
+      if (!replaced[static_cast<std::size_t>(i)]) {
+        kept.push_back(static_cast<int32_t>(i));
+      }
+    }
+    const Var flat = autograd::reshape(hidden, Shape({rows, config_.d_model}));
+    hidden = autograd::reshape(
+        autograd::combine_rows(
+            {autograd::take_rows(flat, kept), images->features},
+            {kept, images->positions}, rows),
+        Shape({batch, seq, config_.d_model}));
+  }
 
   if (config_.position == PositionKind::kLearned) {
     // Обучаемая позиция прибавляется к эмбеддингу токена один раз, на входе.

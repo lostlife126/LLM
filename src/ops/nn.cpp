@@ -904,6 +904,103 @@ Tensor gelu(const Tensor& input) {
   return out;
 }
 
+namespace {
+
+const double kLn2 = 0.69314718055994530942;
+const double kSqrtPi = 1.77245385090551602730;
+
+// exp(-a) для a >= 0 в double только сложением, умножением и делением, плюс
+// ldexp (точный сдвиг порядка): приведение a = k ln2 + r, ряд Тейлора для
+// e^-r при |r| <= ln2/2 (шестнадцати членов хватает с запасом до последнего
+// разряда double). libm нет — результат не зависит от машины.
+double exp_negative(double a) {
+  if (a > 700.0) {
+    return 0.0;
+  }
+  const double k = std::floor(a / kLn2 + 0.5);
+  const double r = a - k * kLn2;
+  double term = 1.0;
+  double sum = 1.0;
+  for (int n = 1; n <= 16; ++n) {
+    term *= -r / n;
+    sum += term;
+  }
+  return std::ldexp(sum, -static_cast<int>(k));
+}
+
+}  // namespace
+
+double erfc_exact(double x) {
+  if (x < 0.0) {
+    return 2.0 - erfc_exact(-x);
+  }
+  if (x <= 2.0) {
+    // Ряд Маклорена erf(x) = 2/sqrt(pi) * sum (-1)^n x^(2n+1) / (n! (2n+1)).
+    // Знакопеременный: наибольший член при x = 2 порядка 3, то есть
+    // абсолютная ошибка около 1e-15 — и это при erfc >= 4.6e-3, то есть
+    // относительная не хуже 1e-12.
+    const double square = x * x;
+    double power = 1.0;  // (-1)^n x^(2n) / n!
+    double sum = 0.0;
+    for (int n = 0; n < 90; ++n) {
+      sum += power / (2 * n + 1);
+      power *= -square / (n + 1);
+    }
+    return 1.0 - 2.0 / kSqrtPi * x * sum;
+  }
+  // Непрерывная дробь erfc(x) = e^-x^2 / sqrt(pi) / (x + (1/2)/(x + (2/2)/(x +
+  // (3/2)/(x + ...))))): при x > 3 сходится быстро, фиксированная глубина.
+  double fraction = x;
+  for (int k = 300; k >= 1; --k) {
+    fraction = x + (0.5 * k) / fraction;
+  }
+  return exp_negative(x * x) / (kSqrtPi * fraction);
+}
+
+double erf_exact(double x) {
+  return x < 0.0 ? erfc_exact(-x) - 1.0 : 1.0 - erfc_exact(x);
+}
+
+Tensor gelu_exact(const Tensor& input) {
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+  // Ф(x) = erfc(-x / sqrt(2)) / 2: через erfc, а не 1 + erf — при больших
+  // отрицательных x вторая форма вычитает почти равные числа.
+  const double inverse_sqrt2 = 0.70710678118654752440;
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const double value = x[i];
+      y[i] =
+          static_cast<float>(0.5 * value * erfc_exact(-value * inverse_sqrt2));
+    }
+  });
+  return out;
+}
+
+Tensor gelu_exact_backward(const Tensor& grad_output, const Tensor& input) {
+  Tensor grad_holder;
+  Tensor input_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* x = dense_data(input, &input_holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* dx = out.data();
+  const double inverse_sqrt2 = 0.70710678118654752440;
+  const double inverse_sqrt_2pi = 0.39894228040143267794;
+  parallel_range(input.numel(), kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const double value = x[i];
+      // d/dx [x Ф(x)] = Ф(x) + x phi(x).
+      const double cdf = 0.5 * erfc_exact(-value * inverse_sqrt2);
+      const double density =
+          inverse_sqrt_2pi * exp_negative(0.5 * value * value);
+      dx[i] = static_cast<float>(g[i] * (cdf + value * density));
+    }
+  });
+  return out;
+}
+
 Tensor softcap(const Tensor& input, float scale, float cap) {
   LLM_CHECK_MSG(cap > 0.0f, "предел логитов должен быть положительным");
   Tensor holder;
