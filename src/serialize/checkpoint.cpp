@@ -18,7 +18,7 @@ const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 // принимала один формат за другой: float-загрузчик, встретив квантованную
 // запись, прочитал бы байты значений как числа с плавающей точкой.
 const uint32_t kQuantizedMagic = 0x514d4c4cu;  // "LLMQ" в little-endian
-const uint32_t kVersion = 34;  // 2 — развилки, 3 — QK-норма и z-loss,
+const uint32_t kVersion = 35;  // 2 — развилки, 3 — QK-норма и z-loss,
                                // 4 — дропаут, 5 — частичный поворот,
                                // 6 — нулевой центр веса нормировки,
                                // 7 — вентиль на выходе внимания,
@@ -53,7 +53,8 @@ const uint32_t kVersion = 34;  // 2 — развилки, 3 — QK-норма и
                                // 33 — слитое внимание, окно энкодера
                                // T5Gemma 2, строка eoi,
                                // 34 — Gemma 4: вход по слою внутри слоя,
-                               // скаляр слоя, глобальные слои иной формы
+                               // скаляр слоя, глобальные слои иной формы,
+                               // 35 — разреженный слой Gemma 4
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -221,6 +222,7 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.global_head_dim);
   write_pod<int64_t>(file, config.global_kv_heads);
   write_pod<float>(file, config.rope_global_fraction);
+  write_pod<uint8_t>(file, config.moe_gemma4 ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -492,6 +494,9 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.global_head_dim = read_pod<int64_t>(file, path);
     config.global_kv_heads = read_pod<int64_t>(file, path);
     config.rope_global_fraction = read_pod<float>(file, path);
+  }
+  if (version >= 35) {
+    config.moe_gemma4 = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;

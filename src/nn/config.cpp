@@ -395,7 +395,7 @@ void ModelConfig::validate() const {
                       !moe_sigmoid_router && moe_groups == 0 &&
                       moe_top_groups == 0 && !moe_group_score_max &&
                       moe_routed_scale == 1.0f && moe_bias_rate == 0.0f &&
-                      moe_shared_gate,
+                      moe_shared_gate && !moe_gemma4,
                   "заданы размеры или развилки разреженного FFN, но экспертов "
                   "нет — они ни на что не влияют");
   } else {
@@ -483,6 +483,14 @@ void ModelConfig::validate() const {
     LLM_CHECK_MSG(moe_bias_rate >= 0.0f && std::isfinite(moe_bias_rate),
                   "скорость сдвига роутера " << moe_bias_rate
                                              << " отрицательна или не конечна");
+    LLM_CHECK_MSG(
+        !moe_gemma4 ||
+            (moe_normalize_weights && !moe_sigmoid_router && moe_groups == 0 &&
+             moe_routed_scale == 1.0f && moe_shared_hidden == 0 &&
+             moe_period == 1 && moe_first_dense == 0),
+        "разреженный слой Gemma 4: softmax-роутер с нормировкой "
+        "весов, без групп, множителя, общего эксперта и плотных "
+        "первых слоёв, эксперты в каждом слое");
     LLM_CHECK_MSG(moe_shared_gate || moe_shared_hidden > 0,
                   "у общего эксперта нет вентиля, но и самого общего эксперта "
                   "нет — признак ни на что не влияет");
@@ -735,10 +743,11 @@ void ModelConfig::validate_gemma3n() const {
         "значения, обычный вес, множитель входа, поворот и GeGLU — "
         "набор развилок класса");
     LLM_CHECK_MSG(!mla() && !dca() && !mrope() && !dsa() && mtp_depth == 0 &&
-                      moe_experts == 0 && full_attention_period == 0 &&
-                      !attention_output_gate && !attention_sinks && !ffn_bias &&
-                      !attention_out_bias && !attention_qkv_bias &&
-                      !gemma3n() && rope_scaling == ops::RopeScaling::kNone &&
+                      (moe_experts > 0) == moe_gemma4 &&
+                      full_attention_period == 0 && !attention_output_gate &&
+                      !attention_sinks && !ffn_bias && !attention_out_bias &&
+                      !attention_qkv_bias && !gemma3n() &&
+                      rope_scaling == ops::RopeScaling::kNone &&
                       !bidirectional_attention && !cross_attention(),
                   "Gemma 4 (плотная) не сочетается с MLA, DCA, M-RoPE, DSA, "
                   "MTP, экспертами, линейными слоями, вентилем, стоками, "
@@ -754,6 +763,7 @@ void ModelConfig::validate_gemma3n() const {
                               << " слоях");
     return;
   }
+  LLM_CHECK_MSG(!moe_gemma4, "moe_gemma4 задан вне слоя Gemma 4");
   if (altup_inputs == 0) {
     // Без AltUp ни одно из полей Gemma 3n не имеет смысла, и ненулевое было
     // бы полем, которое молча ничего не значит.
@@ -953,6 +963,11 @@ int64_t ModelConfig::parameter_count() const {
     total += layer_is_sparse(layer)
                  ? sparse_ffn_weights
                  : dense_ffn_weights(layer_ffn_hidden(layer));
+    if (moe_gemma4 && layer_is_sparse(layer)) {
+      // Плотный FFN рядом с экспертами и три добавочные нормировки.
+      total += dense_ffn_weights(layer_ffn_hidden(layer)) +
+               3 * norm_parameter_count();
+    }
     if (layer_kind(layer) == LayerKind::kAttention) {
       const ModelConfig lc = for_layer(layer);
       total += attention_of(lc) + lc.qk_norm_parameter_count() +
@@ -1100,6 +1115,9 @@ std::string ModelConfig::to_string() const {
   }
   if (attention_k_eq_v) {
     oss << " k=v";
+  }
+  if (moe_gemma4) {
+    oss << " moe_gemma4";
   }
   if (rope_global_fraction > 0.0f) {
     oss << " rope_global=" << rope_global_fraction;
@@ -1343,6 +1361,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.global_head_dim == rhs.global_head_dim &&
          lhs.global_kv_heads == rhs.global_kv_heads &&
          lhs.attention_k_eq_v == rhs.attention_k_eq_v &&
+         lhs.moe_gemma4 == rhs.moe_gemma4 &&
          lhs.rope_global_fraction == rhs.rope_global_fraction &&
          lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&

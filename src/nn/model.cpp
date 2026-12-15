@@ -2483,6 +2483,12 @@ MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
   // init_std разводит их сразу, и ничего не ломает: при загрузке чужих весов
   // инициализация всё равно затирается.
   router_ = Linear(config.d_model, config.moe_experts, config.init_std, rng);
+  if (config.moe_gemma4) {
+    router_scale_ = Var::leaf(Tensor::full(Shape({config.d_model}), 1.0f), true,
+                              "router_scale");
+    expert_scale_ = Var::leaf(Tensor::full(Shape({config.moe_experts}), 1.0f),
+                              true, "expert_scale");
+  }
   if (config.moe_sigmoid_router) {
     // Нулевой сдвиг — старт без предпочтений. Постоянный узел: градиент до него
     // не идёт, и оптимизатор его не берёт.
@@ -2503,8 +2509,8 @@ MoeMlp::MoeMlp(const ModelConfig& config, Rng* rng, WeightStorage storage)
   }
 }
 
-Var MoeMlp::forward(const Var& input, ForwardStats* stats,
-                    RouterTrace* trace) const {
+Var MoeMlp::forward(const Var& input, ForwardStats* stats, RouterTrace* trace,
+                    const Var* router_input) const {
   // Диагностика вентилей SwiGLU экспертам не передаётся намеренно: в ней по
   // одному значению на слой, а здесь слоёв-экспертов много, и k значений от
   // одного слоя смешались бы с значениями остальных.
@@ -2536,7 +2542,23 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
   // логитов, и правило разрешения равенств у них тоже одно. Порядок меняет
   // только ВЕСА, и выбор здесь сделан ради сходства с их кодом, а не ради
   // другого результата.
-  const Var logits = router_.forward(flat);
+  Var routed = flat;
+  if (config_.moe_gemma4) {
+    // Gemma4TextRouter: нормировка без веса, вектор scale и множитель d^-0.5.
+    // Нормируется остаток (router_input), а не вход экспертов.
+    const Var source =
+        router_input != nullptr
+            ? autograd::reshape(*router_input, Shape({tokens, width}))
+            : flat;
+    const Var unit =
+        Var::constant(Tensor::full(Shape({config_.d_model}), 1.0f));
+    routed = autograd::mul_scalar(
+        autograd::mul(
+            autograd::rms_norm(source, unit, config_.norm_eps),
+            autograd::reshape(router_scale_, Shape({1, config_.d_model}))),
+        1.0f / std::sqrt(static_cast<float>(config_.d_model)));
+  }
+  const Var logits = router_.forward(routed);
   // Роутер на сигмоидах (DeepSeek-V3) даёт независимые оценки вместо
   // конкурирующих вероятностей; всё, что ниже называется probabilities, в этом
   // случае — оценки, а не распределение. Выбор идёт по оценкам со сдвигом, а в
@@ -2604,6 +2626,13 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
       denominator = autograd::add_scalar(denominator, 1e-20f);
     }
     weights = autograd::div(weights, denominator);
+  }
+  if (config_.moe_gemma4) {
+    // Масштаб эксперта множит вес выбранного после нормировки (у невыбранных
+    // вес не читается вовсе).
+    weights = autograd::mul(
+        weights,
+        autograd::reshape(expert_scale_, Shape({1, config_.moe_experts})));
   }
   if (config_.moe_routed_scale != 1.0f) {
     weights = autograd::mul_scalar(weights, config_.moe_routed_scale);
@@ -2673,6 +2702,10 @@ Var MoeMlp::forward(const Var& input, ForwardStats* stats,
 
 void MoeMlp::freeze() {
   router_.freeze();
+  if (config_.moe_gemma4) {
+    router_scale_ = Var::constant(router_scale_.value());
+    expert_scale_ = Var::constant(expert_scale_.value());
+  }
   for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
     experts_[expert].freeze();
   }
@@ -2729,6 +2762,16 @@ int64_t MoeMlp::pack_int4() {
 void MoeMlp::collect(const std::string& prefix,
                      std::vector<NamedParameter>* out, Prepared prepared) {
   router_.collect(prefix + ".router", out, prepared);
+  if (config_.moe_gemma4) {
+    NamedParameter scale;
+    scale.name = prefix + ".router_scale";
+    scale.value = &router_scale_;
+    out->push_back(scale);
+    NamedParameter per_expert;
+    per_expert.name = prefix + ".expert_scale";
+    per_expert.value = &expert_scale_;
+    out->push_back(per_expert);
+  }
   for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
     std::ostringstream name;
     name << prefix << ".expert" << expert;
@@ -2939,7 +2982,8 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   // неиспользуемого слоя.
   if (sparse_) {
     moe_mlp_ = MoeMlp(config, rng, storage);
-  } else {
+  }
+  if (!sparse_ || config.moe_gemma4) {
     // Ширина и разреженность по слоям — только у Gemma 3n; у остальных списки
     // пусты, и ширина берётся из ffn_hidden, как и раньше.
     mlp_ = Mlp(
@@ -2952,6 +2996,11 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   }
   if (config.gemma3n()) {
     gemma3n_ = Gemma3nLayer(config, rng);
+  }
+  if (sparse_ && config.moe_gemma4) {
+    mlp_post_norm_1_ = Norm(config, rng);
+    moe_pre_norm_ = Norm(config, rng);
+    moe_post_norm_ = Norm(config, rng);
   }
   if (config.ple_residual) {
     // Хвост слоя Gemma 4 (Gemma4TextDecoderLayer): вентиль d -> p, проекция
@@ -3015,7 +3064,19 @@ void Block::forward_streams(std::vector<Var>* streams,
 
 // Прямой проход FFN слоя — плотного или разреженного.
 Var Block::feed_forward(const Var& input, ForwardStats* stats,
-                        RouterTrace* trace) const {
+                        RouterTrace* trace, const Var* residual) const {
+  if (sparse_ && config_.moe_gemma4) {
+    // Gemma4TextDecoderLayer: плотная ветка идёт от нормированного остатка
+    // (input), ветка экспертов — от остатка с другой нормировкой, роутер видит
+    // сам остаток. Выходы веток нормируются каждый своей нормировкой и
+    // складываются; общая нормировка слоя стоит уже снаружи.
+    LLM_CHECK_MSG(residual != nullptr,
+                  "слою Gemma 4 с экспертами нужен остаток");
+    const Var dense = mlp_post_norm_1_.forward(mlp_.forward(input, stats));
+    const Var experts = moe_post_norm_.forward(moe_mlp_.forward(
+        moe_pre_norm_.forward(*residual), nullptr, trace, residual));
+    return autograd::add(dense, experts);
+  }
   return sparse_ ? moe_mlp_.forward(input, stats, trace)
                  : mlp_.forward(input, stats);
 }
@@ -3126,8 +3187,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
       after_attention =
           autograd::add(after_attention, dropout(crossed, config_.dropout));
     }
-    Var transformed =
-        feed_forward(mlp_norm_.forward(after_attention), stats, trace);
+    Var transformed = feed_forward(mlp_norm_.forward(after_attention), stats,
+                                   trace, &after_attention);
     if (config_.sandwich_norm) {
       transformed = mlp_post_norm_.forward(transformed);
     }
@@ -3219,8 +3280,14 @@ void Block::freeze() {
   }
   if (sparse_) {
     moe_mlp_.freeze();
-  } else {
+  }
+  if (!sparse_ || config_.moe_gemma4) {
     mlp_.freeze();
+  }
+  if (sparse_ && config_.moe_gemma4) {
+    mlp_post_norm_1_.freeze();
+    moe_pre_norm_.freeze();
+    moe_post_norm_.freeze();
   }
 }
 
@@ -3246,7 +3313,8 @@ void Block::pack_half() {
   }
   if (sparse_) {
     moe_mlp_.pack_half();
-  } else {
+  }
+  if (!sparse_ || config_.moe_gemma4) {
     mlp_.pack_half();
   }
 }
@@ -3260,7 +3328,8 @@ int64_t Block::pack_int8() {
                              : linear_attention_.pack_int8())
                       : (config_.mla() ? latent_attention_.pack_int8()
                                        : attention_.pack_int8());
-  bytes += sparse_ ? moe_mlp_.pack_int8() : mlp_.pack_int8();
+  bytes += sparse_ ? moe_mlp_.pack_int8() : 0;
+  bytes += (!sparse_ || config_.moe_gemma4) ? mlp_.pack_int8() : 0;
   return bytes;
 }
 
@@ -3274,7 +3343,8 @@ int64_t Block::pack_int4() {
                              : linear_attention_.pack_int4())
                       : (config_.mla() ? latent_attention_.pack_int4()
                                        : attention_.pack_int4());
-  bytes += sparse_ ? moe_mlp_.pack_int4() : mlp_.pack_int4();
+  bytes += sparse_ ? moe_mlp_.pack_int4() : 0;
+  bytes += (!sparse_ || config_.moe_gemma4) ? mlp_.pack_int4() : 0;
   return bytes;
 }
 
@@ -3306,8 +3376,14 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   }
   if (sparse_) {
     moe_mlp_.collect(prefix + ".moe", out, prepared);
-  } else {
+  }
+  if (!sparse_ || config_.moe_gemma4) {
     mlp_.collect(prefix + ".mlp", out, prepared);
+  }
+  if (sparse_ && config_.moe_gemma4) {
+    mlp_post_norm_1_.collect(prefix + ".mlp_post_norm_1", out);
+    moe_pre_norm_.collect(prefix + ".moe_pre_norm", out);
+    moe_post_norm_.collect(prefix + ".moe_post_norm", out);
   }
   if (config_.gemma3n()) {
     gemma3n_.collect(prefix + ".gemma3n", out, prepared);

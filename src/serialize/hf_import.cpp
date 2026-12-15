@@ -1465,7 +1465,7 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // и имена у них разные: плотный лежит прямо в mlp, а у разреженного под
     // mlp оказываются роутер, эксперты и общий эксперт.
     const std::string mlp_from = source + (rg ? "mlp_block." : "mlp.");
-    if (sparse) {
+    if (sparse && !shape.moe_gemma4) {
       const std::string mlp_to = target + "moe.";
       // Роутер у них зовётся gate, и это ловушка: gate_proj внутри эксперта —
       // совсем другая матрица, вентиль SwiGLU. Здесь именно роутер, матрица
@@ -1516,6 +1516,61 @@ HfImportReport import_hf_weights(const SafeTensors& file,
                 target + "mlp." + ours.substr(0, ours.size() - 6) + "bias");
         }
       }
+    }
+
+    if (sparse && shape.moe_gemma4) {
+      // Блок экспертов Gemma 4 рядом с плотным FFN (Gemma4TextRouter,
+      // Gemma4TextExperts): роутер — nn.Linear и два вектора; эксперты лежат
+      // тремя-четырьмя 3-мерными тензорами без суффикса .weight: gate_up_proj
+      // (эксперты, 2 * ширина, d) — вентиль первой половиной строк, «вверх»
+      // второй (chunk(2)), down_proj (эксперты, d, ширина).
+      const std::string to = target + "moe.";
+      transposed(source + "router.proj.weight", to + "router.weight");
+      plain(source + "router.scale", to + "router_scale");
+      plain(source + "router.per_expert_scale", to + "expert_scale");
+      plain(source + "post_feedforward_layernorm_1.weight",
+            target + "mlp_post_norm_1.weight");
+      plain(source + "pre_feedforward_layernorm_2.weight",
+            target + "moe_pre_norm.weight");
+      plain(source + "post_feedforward_layernorm_2.weight",
+            target + "moe_post_norm.weight");
+      const int64_t count = shape.moe_experts;
+      const int64_t width = shape.moe_hidden;
+      const int64_t d = shape.d_model;
+      const std::string fused_name = source + "experts.gate_up_proj";
+      const std::string down_name = source + "experts.down_proj";
+      const Tensor fused = read_float(fused_name).contiguous();
+      const Tensor down = read_float(down_name).contiguous();
+      LLM_CHECK_MSG(fused.rank() == 3 && fused.dim(0) == count &&
+                        fused.dim(1) == 2 * width && fused.dim(2) == d,
+                    fused_name << ": форма " << fused.shape() << ", а ждали ("
+                               << count << ", " << 2 * width << ", " << d
+                               << ")");
+      LLM_CHECK_MSG(down.rank() == 3 && down.dim(0) == count &&
+                        down.dim(1) == d && down.dim(2) == width,
+                    down_name << ": форма " << down.shape() << ", а ждали ("
+                              << count << ", " << d << ", " << width << ")");
+      for (int64_t expert = 0; expert < count; ++expert) {
+        Tensor gate = Tensor::uninitialized(Shape({d, width}));
+        Tensor up = Tensor::uninitialized(Shape({d, width}));
+        Tensor out = Tensor::uninitialized(Shape({width, d}));
+        for (int64_t i = 0; i < width; ++i) {
+          for (int64_t j = 0; j < d; ++j) {
+            gate(j, i) = fused(expert, i, j);
+            up(j, i) = fused(expert, width + i, j);
+            out(i, j) = down(expert, j, i);
+          }
+        }
+        const std::string one = to + our_expert_prefix(expert);
+        copy_into(gate, find_parameter(&parameters, one + "gate.weight"),
+                  fused_name, &report.values_copied);
+        copy_into(up, find_parameter(&parameters, one + "up.weight"),
+                  fused_name, &report.values_copied);
+        copy_into(out, find_parameter(&parameters, one + "down.weight"),
+                  down_name, &report.values_copied);
+      }
+      used.push_back(fused_name);
+      used.push_back(down_name);
     }
 
     if (shape.ple_residual) {

@@ -52,6 +52,9 @@ const int kPerLayer = 4;
 const int kWindow = 3;
 const int kShared = 2;
 const int kWidth = 12;
+const int kExperts = 4;  // разреженный вариант
+const int kTopK = 2;
+const int kMoeWidth = 6;
 const int kAngles = 2;  // int(0.25 * 16 // 2)
 
 bool is_full(int layer) { return (layer + 1) % 3 == 0; }
@@ -119,7 +122,8 @@ std::string wrapper_config(
 }
 
 // Тензоры в раскладке их классов. ple — есть ли входы по слоям.
-std::vector<NamedTensor> gemma4_file(const std::string& prefix, bool ple) {
+std::vector<NamedTensor> gemma4_file(const std::string& prefix, bool ple,
+                                     bool moe = false) {
   std::uint64_t seed = 12000;
   std::vector<NamedTensor> out;
   const auto add = [&](const std::string& name, const llm::Shape& shape,
@@ -170,6 +174,18 @@ std::vector<NamedTensor> gemma4_file(const std::string& prefix, bool ple) {
     norm(p + "pre_feedforward_layernorm.weight", kD);
     norm(p + "post_feedforward_layernorm.weight", kD);
     add(p + "layer_scalar", llm::Shape({1}), 0.5f, 1.5f);
+    if (moe) {
+      // Роутер покрупнее, чтобы выбор экспертов не был почти случайным.
+      add(p + "router.proj.weight", llm::Shape({kExperts, kD}), -3.0f, 3.0f);
+      add(p + "router.scale", llm::Shape({kD}), 0.6f, 1.4f);
+      add(p + "router.per_expert_scale", llm::Shape({kExperts}), 0.5f, 1.5f);
+      weight(p + "experts.gate_up_proj",
+             llm::Shape({kExperts, 2 * kMoeWidth, kD}));
+      weight(p + "experts.down_proj", llm::Shape({kExperts, kD, kMoeWidth}));
+      norm(p + "post_feedforward_layernorm_1.weight", kD);
+      norm(p + "pre_feedforward_layernorm_2.weight", kD);
+      norm(p + "post_feedforward_layernorm_2.weight", kD);
+    }
     if (ple) {
       weight(p + "per_layer_input_gate.weight", llm::Shape({kPerLayer, kD}));
       weight(p + "per_layer_projection.weight", llm::Shape({kD, kPerLayer}));
@@ -237,6 +253,10 @@ struct ReferenceOptions {
   bool proportional = true;  // повёрнуты лишь первые kAngles пар
   bool scalar = true;  // множитель выхода слоя
   bool ple = true;  // вход по слою (если он есть в файле)
+  bool expert_scale = true;  // масштаб эксперта на выбранные веса
+  bool router_scale = true;  // вектор на нормированном входе роутера
+  bool router_sees_residual =
+      true;  // роутер читает остаток, а не вход экспертов
 };
 
 // Логиты всей модели в double. Не использует ничего из кода модели.
@@ -410,10 +430,71 @@ std::vector<Row> reference_model(const std::vector<NamedTensor>& file,
         inner[i] = gelu_tanh(gate[i]) * up[i];
       const Tensor post_ff =
           file_tensor(file, name(layer, "post_feedforward_layernorm.weight"));
-      Row out = add(
-          mid, rms(apply(file_tensor(file, name(layer, "mlp.down_proj.weight")),
-                         inner),
-                   &post_ff));
+      Row ff =
+          apply(file_tensor(file, name(layer, "mlp.down_proj.weight")), inner);
+      if (file_has(file, name(layer, "router.proj.weight"))) {
+        // Gemma4TextDecoderLayer с enable_moe_block: плотная ветка и ветка
+        // экспертов от одного остатка, у каждой свои нормировки.
+        const Tensor post_1 = file_tensor(
+            file, name(layer, "post_feedforward_layernorm_1.weight"));
+        ff = rms(ff, &post_1);
+        const Tensor pre_2 = file_tensor(
+            file, name(layer, "pre_feedforward_layernorm_2.weight"));
+        const Row expert_in = rms(mid, &pre_2);
+        // Роутер: нормировка без веса, вектор scale, d^-0.5.
+        Row routed =
+            rms(options.router_sees_residual ? mid : expert_in, nullptr);
+        const Tensor scale = file_tensor(file, name(layer, "router.scale"));
+        for (int k = 0; k < kD; ++k)
+          routed[k] *= (options.router_scale ? scale(k) : 1.0) *
+                       std::pow(static_cast<double>(kD), -0.5);
+        Row logits =
+            apply(file_tensor(file, name(layer, "router.proj.weight")), routed);
+        double top = logits[0];
+        for (double v : logits) top = std::max(top, v);
+        double total = 0.0;
+        Row probability(kExperts);
+        for (int e = 0; e < kExperts; ++e)
+          total += (probability[e] = std::exp(logits[e] - top));
+        for (double& v : probability) v /= total;
+        std::vector<int> order(kExperts);
+        for (int e = 0; e < kExperts; ++e) order[e] = e;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+          return probability[a] > probability[b];
+        });
+        double chosen_sum = 0.0;
+        for (int k = 0; k < kTopK; ++k) chosen_sum += probability[order[k]];
+        const Tensor per_expert =
+            file_tensor(file, name(layer, "router.per_expert_scale"));
+        const Tensor fused =
+            file_tensor(file, name(layer, "experts.gate_up_proj"));
+        const Tensor down = file_tensor(file, name(layer, "experts.down_proj"));
+        Row mixed(kD, 0.0);
+        for (int k = 0; k < kTopK; ++k) {
+          const int e = order[k];
+          const double weight = probability[e] / chosen_sum *
+                                (options.expert_scale ? per_expert(e) : 1.0);
+          Row hidden_e(kMoeWidth);
+          for (int i = 0; i < kMoeWidth; ++i) {
+            double g = 0.0, u = 0.0;
+            for (int j = 0; j < kD; ++j) {
+              g += fused(e, i, j) * expert_in[j];
+              u += fused(e, kMoeWidth + i, j) * expert_in[j];
+            }
+            hidden_e[i] = gelu_tanh(g) * u;
+          }
+          for (int j = 0; j < kD; ++j) {
+            double v = 0.0;
+            for (int i = 0; i < kMoeWidth; ++i)
+              v += down(e, j, i) * hidden_e[i];
+            mixed[j] += weight * v;
+          }
+        }
+        const Tensor post_2 = file_tensor(
+            file, name(layer, "post_feedforward_layernorm_2.weight"));
+        ff = add(ff, rms(mixed, &post_2));
+      }
+      Row out = add(mid, rms(ff, &post_ff));
       if (ple) {
         Row gated = apply(
             file_tensor(file, name(layer, "per_layer_input_gate.weight")), out);
@@ -1060,4 +1141,296 @@ LLM_TEST(Gemma4, LoraTrainsOnlyAdaptersAndKeepsTheOutput) {
     LLM_CHECK_MSG(name.find("lora_") != std::string::npos,
                   "обучаемым остался не адаптер: " << name);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Разреженный вариант (enable_moe_block).
+
+namespace {
+
+std::string moe_config(const std::map<std::string, std::string>& more = {}) {
+  std::map<std::string, std::string> fields = {
+      {"enable_moe_block", "true"},
+      {"num_experts", std::to_string(kExperts)},
+      {"top_k_experts", std::to_string(kTopK)},
+      {"moe_intermediate_size", std::to_string(kMoeWidth)}};
+  for (const auto& entry : more) fields[entry.first] = entry.second;
+  return text_config(fields);
+}
+
+}  // namespace
+
+LLM_TEST(Gemma4Moe, ConfigIsReadAndRefused) {
+  const ModelConfig config =
+      llm::serialize::parse_hf_config(moe_config(), "g4", 64).model;
+  LLM_CHECK(config.moe_gemma4);
+  LLM_CHECK_EQ(config.moe_experts, static_cast<int64_t>(kExperts));
+  LLM_CHECK_EQ(config.moe_experts_per_token, static_cast<int64_t>(kTopK));
+  LLM_CHECK_EQ(config.moe_hidden, static_cast<int64_t>(kMoeWidth));
+  LLM_CHECK_EQ(config.moe_period, static_cast<int64_t>(1));
+  LLM_CHECK(config.moe_normalize_weights);
+  LLM_CHECK(!config.moe_sigmoid_router);
+  for (int layer = 0; layer < kLayers; ++layer)
+    LLM_CHECK(config.layer_is_sparse(layer));
+  LLM_CHECK(config.to_string().find("moe_gemma4") != std::string::npos);
+
+  // Без полей экспертов или с лишними — отказ.
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      text_config({{"enable_moe_block", "true"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      moe_config({{"top_k_experts", "null"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      text_config({{"num_experts", "4"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      moe_config({{"moe_intermediate_size", "null"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      text_config({{"moe_intermediate_size", "6"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      text_config({{"top_k_experts", "2"}}), "g4", 64));
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      moe_config({{"top_k_experts", "5"}}), "g4", 64));
+
+  // Каждое поле участвует в сравнении и проверке.
+  ModelConfig other = config;
+  other.moe_gemma4 = false;
+  LLM_CHECK(!(other == config));
+  ModelConfig bad = config;
+  bad.moe_gemma4 = false;  // эксперты остались, а слоя Gemma 4 с ними нет
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_normalize_weights = false;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_sigmoid_router = true;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_shared_hidden = 4;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_period = 2;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_routed_scale = 2.0f;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_groups = 2;
+  bad.moe_top_groups = 1;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_first_dense = 1;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.moe_experts = 0;  // без экспертов нет и moe_gemma4
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.layer_scalar = false;  // вне слоя Gemma 4
+  bad.ple_residual = false;
+  bad.per_layer_dim = 0;
+  bad.per_layer_vocab = 0;
+  LLM_EXPECT_THROWS(bad.validate());
+  ModelConfig plain;
+  plain.moe_gemma4 = true;
+  LLM_EXPECT_THROWS(plain.validate());
+}
+
+LLM_TEST(Gemma4Moe, FileGivesTheSameLogitsAsTheIndependentReference) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(moe_config(), "g4", 64);
+  const std::vector<NamedTensor> plain = gemma4_file("", true, true);
+  const std::string path = "/tmp/llm_gemma4_moe.safetensors";
+  llm::serialize::write_safetensors(path, plain);
+  const llm::serialize::SafeTensors loaded =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model model(config.model, 5);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(loaded, config, &model);
+  LLM_CHECK_EQ(report.unused.size(), static_cast<std::size_t>(0));
+  LLM_CHECK_EQ(model.parameter_count(), config.model.parameter_count());
+
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15, 2, 14, 0, 6};
+  const Var logits = model.forward(ids, 1, 10);
+  const std::vector<Row> expected =
+      reference_model(plain, ids, ReferenceOptions());
+  double worst = 0.0;
+  double signal = 0.0;
+  for (int t = 0; t < 10; ++t) {
+    for (int v = 0; v < kVocab; ++v) {
+      worst =
+          std::max(worst, std::fabs(logits.value()(0, t, v) - expected[t][v]));
+      signal = std::max(signal, std::fabs(expected[t][v]));
+    }
+  }
+  std::printf(
+      "  Gemma 4 с экспертами против эталона: расхождение %.3g при "
+      "размахе %.3g\n",
+      worst, signal);
+  LLM_CHECK_MSG(signal > 0.05, "логиты слишком малы для проверки");
+  LLM_CHECK_MSG(worst < 2e-5, "расхождение с эталоном " << worst);
+
+  // Стражи от пустоты.
+  ReferenceOptions no_expert_scale;
+  no_expert_scale.expert_scale = false;
+  ReferenceOptions no_router_scale;
+  no_router_scale.router_scale = false;
+  ReferenceOptions router_on_input;
+  router_on_input.router_sees_residual = false;
+  const struct {
+    const char* what;
+    ReferenceOptions options;
+  } variants[3] = {{"масштаб эксперта", no_expert_scale},
+                   {"вектор роутера", no_router_scale},
+                   {"роутер видит остаток", router_on_input}};
+  for (int i = 0; i < 3; ++i) {
+    const double distance =
+        largest_gap(reference_model(plain, ids, variants[i].options), expected);
+    std::printf("  чувствительность, %s: %.3g\n", variants[i].what, distance);
+    LLM_CHECK_MSG(distance > 20.0 * worst && distance > 1e-3,
+                  variants[i].what << " не видно в эталоне: " << distance);
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Gemma4Moe, CacheGradientsAndCheckpointWork) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(moe_config(), "g4", 64);
+  llm::nn::Model model(config.model, 77);
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  std::uint64_t seed = 500;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    Tensor& value = params[i].value->value();
+    const bool is_scale =
+        params[i].name.find("norm") != std::string::npos ||
+        params[i].name.find("layer_scalar") != std::string::npos ||
+        params[i].name.find("_scale") != std::string::npos;
+    const bool is_router = params[i].name.find("router.") != std::string::npos;
+    const Tensor fresh = random_tensor(
+        value.shape(), ++seed, is_scale ? 0.6f : (is_router ? -2.0f : -0.4f),
+        is_scale ? 1.4f : (is_router ? 2.0f : 0.4f));
+    for (int64_t k = 0; k < value.numel(); ++k)
+      value.data()[k] = fresh.data()[k];
+  }
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15, 2, 14, 0, 6};
+  {
+    llm::autograd::NoGradGuard no_grad;
+    llm::nn::KvCache cache(config.model, 1);
+    for (int64_t t = 0; t < static_cast<int64_t>(ids.size()); ++t) {
+      const std::vector<int32_t> one(1, ids[static_cast<std::size_t>(t)]);
+      const Var cached = model.forward_last(one, 1, 1, t, &cache);
+      const std::vector<int32_t> prefix(ids.begin(),
+                                        ids.begin() + static_cast<long>(t) + 1);
+      const Var full = model.forward_last(prefix, 1, t + 1, 0, nullptr);
+      for (int64_t token = 0; token < config.model.vocab_size; ++token) {
+        LLM_CHECK_MSG(cached.value()(0, token) == full.value()(0, token),
+                      "кэш разошёлся с пересчётом на шаге " << t);
+      }
+    }
+  }
+
+  // Градиент по новым параметрам: вектор роутера, масштаб экспертов и
+  // добавочные нормировки получают ненулевой градиент и сходятся с конечной
+  // разностью.
+  const std::vector<int32_t> short_ids = {3, 7, 1, 13, 5, 15};
+  const Tensor weights =
+      random_tensor(llm::Shape({1, 6, kVocab}), 4244, -1.0f, 1.0f);
+  const auto loss = [&]() {
+    return llm::autograd::sum_all(llm::autograd::mul(
+        model.forward(short_ids, 1, 6), Var::constant(weights)));
+  };
+  int checked = 0;
+  for (std::size_t p = 0; p < params.size(); ++p) {
+    const std::string& n = params[p].name;
+    const bool wanted = n == "block.1.moe.router_scale" ||
+                        n == "block.1.moe.expert_scale" ||
+                        n == "block.1.moe_pre_norm.weight" ||
+                        n == "block.1.moe_post_norm.weight" ||
+                        n == "block.1.mlp_post_norm_1.weight" ||
+                        n == "block.1.moe.router.weight";
+    if (!wanted) continue;
+    for (std::size_t q = 0; q < params.size(); ++q)
+      params[q].value->zero_grad();
+    loss().backward();
+    Tensor& value = params[p].value->value();
+    const Tensor analytic = params[p].value->grad().clone();
+    double scale = 0.0;
+    for (int64_t i = 0; i < analytic.numel(); ++i)
+      scale =
+          std::max(scale, static_cast<double>(std::fabs(analytic.data()[i])));
+    LLM_CHECK_MSG(scale > 1e-6, "нулевой градиент у " << n);
+    double worst = 0.0;
+    for (int64_t i = 0; i < value.numel(); ++i) {
+      const float keep = value.data()[i];
+      double up;
+      double down;
+      {
+        llm::autograd::NoGradGuard no_grad;
+        value.data()[i] = keep + 2e-3f;
+        up = loss().value().data()[0];
+        value.data()[i] = keep - 2e-3f;
+        down = loss().value().data()[0];
+      }
+      value.data()[i] = keep;
+      worst =
+          std::max(worst, std::fabs((up - down) / 4e-3 - analytic.data()[i]));
+    }
+    std::printf("  градиент %s: ошибка %.3g при размахе %.3g\n", n.c_str(),
+                worst, scale);
+    LLM_CHECK_MSG(worst < 0.05 * scale + 2e-3,
+                  "градиент " << n << ": " << worst);
+    ++checked;
+  }
+  LLM_CHECK_EQ(checked, 6);
+
+  // Чекпоинт переносит поля и веса.
+  const std::string path = "/tmp/llm_gemma4_moe.llmw";
+  llm::serialize::save_checkpoint(path, &model, 3);
+  LLM_CHECK(llm::serialize::read_config(path) == config.model);
+  llm::nn::Model loaded(config.model, 80);
+  llm::serialize::load_checkpoint(path, &loaded);
+  std::remove(path.c_str());
+  llm::autograd::NoGradGuard no_grad;
+  const Var a = model.forward(short_ids, 1, 6);
+  const Var b = loaded.forward(short_ids, 1, 6);
+  for (int64_t i = 0; i < a.value().numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "после загрузки логиты расходятся");
+  }
+}
+
+LLM_TEST(Gemma4Moe, TraceFreezeAndPackingSeeBothBranches) {
+  const ModelConfig config =
+      llm::serialize::parse_hf_config(moe_config(), "g4", 64).model;
+  llm::nn::Model model(config, 82);
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15};
+
+  // След роутера: по записи на слой, назначений ровно top_k на токен.
+  {
+    llm::nn::RouterTrace trace;
+    model.forward(ids, 1, 6, 0, nullptr, nullptr, &trace);
+    LLM_CHECK_EQ(trace.size(), static_cast<std::size_t>(kLayers));
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+      double total = 0.0;
+      for (int e = 0; e < kExperts; ++e)
+        total += trace[i].assignments.data()[e];
+      LLM_CHECK_EQ(total, static_cast<double>(6 * kTopK));
+    }
+  }
+
+  // Упаковка берёт и плотную ветку: размер копий растёт с её шириной.
+  const auto packed_bytes = [&](int64_t dense_width, bool four_bit) {
+    ModelConfig other = config;
+    other.ffn_hidden = dense_width;
+    other.ffn_hidden_layers.clear();
+    llm::nn::Model m(other, 83);
+    return four_bit ? m.pack_int4() : m.pack_int8();
+  };
+  LLM_CHECK(packed_bytes(48, false) > packed_bytes(32, false));
+  LLM_CHECK(packed_bytes(48, true) > packed_bytes(32, true));
+
+  // Адаптеры для разреженного слоя не описаны: отказ приходит после заморозки
+  // базовых весов, и обучаемого не остаётся вовсе — ни экспертов, ни плотной
+  // ветки, ни добавочных нормировок, ни вектора роутера.
+  llm::nn::LoraConfig lora;
+  lora.rank = 2;
+  LLM_EXPECT_THROWS(model.enable_lora(lora));
+  LLM_CHECK_EQ(model.trainable_parameter_count(), static_cast<int64_t>(0));
 }

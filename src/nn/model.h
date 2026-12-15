@@ -1006,9 +1006,12 @@ class MoeMlp {
   MoeMlp(const ModelConfig& config, Rng* rng,
          WeightStorage storage = WeightStorage::kFloat);
 
+  // router_input — то, что видит роутер, если оно не совпадает со входом
+  // экспертов (Gemma 4: роутер читает остаток, а эксперты — его нормировку).
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr,
-                        RouterTrace* trace = nullptr) const;
+                        RouterTrace* trace = nullptr,
+                        const autograd::Var* router_input = nullptr) const;
   // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
   // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
   // prefix.query, prefix.key и так далее. prepared — см. Prepared.
@@ -1036,6 +1039,10 @@ class MoeMlp {
  private:
   ModelConfig config_;
   Linear router_;
+  // Gemma 4 (moe_gemma4): вектор, на который умножается нормированный вход
+  // роутера, и масштаб каждого эксперта на выбранные веса.
+  autograd::Var router_scale_;
+  autograd::Var expert_scale_;
   // Сдвиг роутера на сигмоидах: вектор по экспертам, добавляется к оценкам
   // ТОЛЬКО при выборе. Это состояние, а не обучаемый вес: постоянный узел, до
   // которого градиент не идёт и которого оптимизатор не видит.
@@ -1177,8 +1184,10 @@ class Block {
                     SharedKvSlots* shared) const;
 
   // FFN слоя: плотный или разреженный.
+  // residual — вход обеих веток разреженного слоя Gemma 4 до нормировки.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
-                             RouterTrace* trace) const;
+                             RouterTrace* trace,
+                             const autograd::Var* residual = nullptr) const;
 
   ModelConfig config_;
   LayerKind kind_ = LayerKind::kAttention;
@@ -1204,6 +1213,11 @@ class Block {
   Gemma3nLayer gemma3n_;
   // Хвост слоя Gemma 4 (вход по слою) и множитель выхода слоя; заведены
   // только при ple_residual и layer_scalar.
+  // Вторая пара нормировок разреженного слоя Gemma 4: после плотного FFN, до
+  // и после блока экспертов.
+  Norm mlp_post_norm_1_;
+  Norm moe_pre_norm_;
+  Norm moe_post_norm_;
   Linear ple_gate_;
   Linear ple_projection_;
   Norm ple_norm_;

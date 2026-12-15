@@ -1608,8 +1608,8 @@ HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
 // config.json настоящих выпусков у нас нет, набор полей и умолчания взяты из
 // класса. Многомодальный файл (model_type "gemma4": text_config рядом с
 // vision_config и audio_config) читается по текстовой части, веса башен
-// остаются невостребованными. Разреженные варианты (enable_moe_block) и
-// двунаправленное внимание (use_bidirectional_attention) пока отвергаются явно.
+// остаются невостребованными. Разреженный вариант (enable_moe_block) читается;
+// двунаправленное внимание (use_bidirectional_attention) пока отвергается явно.
 HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
                       int64_t max_seq_len) {
   HfConfig result;
@@ -1683,21 +1683,30 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   const JsonValue dropout = take("attention_dropout");
   LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
                 origin << ": attention_dropout — приём обучения, а не вывода");
-  LLM_CHECK_MSG(!truthy(take("enable_moe_block")),
-                origin << ": enable_moe_block: разреженные варианты Gemma 4 "
-                          "пока не читаются");
+  const bool moe = truthy(take("enable_moe_block"));
   const JsonValue bidirectional = take("use_bidirectional_attention");
   LLM_CHECK_MSG(!given(bidirectional),
                 origin << ": use_bidirectional_attention=\""
                        << bidirectional.text()
                        << "\": двунаправленное внимание Gemma 4 пока не "
                           "читается");
-  for (const char* moe_only :
-       {"num_experts", "top_k_experts", "moe_intermediate_size"}) {
-    LLM_CHECK_MSG(!given(take(moe_only)),
-                  origin << ": поле " << moe_only
-                         << " относится к разреженным вариантам, а они не "
-                            "читаются");
+  const JsonValue experts = take("num_experts");
+  const JsonValue top_k = take("top_k_experts");
+  const JsonValue expert_width = take("moe_intermediate_size");
+  if (moe) {
+    // Умолчаний у этих полей в классе нет (None), и без них слой не построить.
+    LLM_CHECK_MSG(given(experts) && given(top_k) && given(expert_width),
+                  origin << ": enable_moe_block без num_experts, "
+                            "top_k_experts или moe_intermediate_size");
+    model.moe_experts = experts.integer();
+    model.moe_experts_per_token = top_k.integer();
+    model.moe_hidden = expert_width.integer();
+    model.moe_period = 1;
+    model.moe_normalize_weights = true;
+    model.moe_gemma4 = true;
+  } else {
+    LLM_CHECK_MSG(!given(experts) && !given(top_k) && !given(expert_width),
+                  origin << ": поля экспертов без enable_moe_block");
   }
   take("initializer_range");
   take("use_cache");
