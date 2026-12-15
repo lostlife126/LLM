@@ -136,6 +136,9 @@ LLM_TEST(T5Gemma, ConfigGivesBidirectionalEncoderAndDecoderWithCrossAttention) {
   LLM_CHECK_EQ(bare.model.cross_attention_width, static_cast<int64_t>(2304));
   LLM_CHECK_EQ(bare.model.final_logit_softcap, 30.0f);
   LLM_CHECK_EQ(bare.model.vocab_size, static_cast<int64_t>(256000));
+  // Первое из умолчаний (vocab_size) тоже заменяется заданным значением.
+  LLM_CHECK_EQ(enc.vocab_size, static_cast<int64_t>(31));
+  LLM_CHECK_EQ(dec.vocab_size, static_cast<int64_t>(31));
   // Отказы.
   std::string wrong = kDecoderJson;
   wrong.replace(wrong.find("\"cross_attention_hidden_size\": 16"), 33,

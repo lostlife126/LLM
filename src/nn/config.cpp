@@ -187,6 +187,18 @@ void ModelConfig::validate() const {
                 "стоками, Gemma 3n и MTP его не проверяли");
   LLM_CHECK_MSG(cross_attention_width >= 0,
                 "ширина памяти перекрёстного внимания отрицательна");
+  LLM_CHECK_MSG(!cross_merged || cross_attention(),
+                "слитое перекрёстное внимание задано без ширины памяти");
+  LLM_CHECK_MSG(!cross_merged || (cross_attention_width == d_model && qk_norm &&
+                                  !value_norm && !attention_output_gate &&
+                                  attn_logit_softcap == 0.0f),
+                "слитое перекрёстное внимание: ширина памяти равна d_model "
+                "(общая проекция ключей), ключи памяти нормируются (qk_norm), "
+                "без нормировки значений, вентиля и предела логитов внимания");
+  LLM_CHECK_MSG(!bidirectional_extra_right || bidirectional_attention,
+                "правая добавка окна задана без двунаправленного внимания");
+  LLM_CHECK_MSG(eoi_token >= -1 && eoi_token < vocab_size,
+                "номер токена eoi " << eoi_token << " вне словаря");
   LLM_CHECK_MSG(
       !cross_attention() ||
           (sandwich_norm && !mla() && !dca() && full_attention_period == 0 &&
@@ -774,6 +786,9 @@ int64_t ModelConfig::parameter_count() const {
   if (position == PositionKind::kLearned) {
     total += max_seq_len * d_model;  // таблица позиций
   }
+  if (eoi_token >= 0) {
+    total += d_model;  // eoi_embedding
+  }
 
   const int64_t latent_attention =
       mla() ? (mla_q_rank > 0
@@ -844,7 +859,7 @@ int64_t ModelConfig::parameter_count() const {
   // Сумма по слоям, а не умножение: в разнородном стеке слагаемые разные.
   for (int64_t layer = 0; layer < n_layers; ++layer) {
     total += block_norms;
-    if (cross_attention()) {
+    if (cross_separate()) {
       // q (d x запросы), k и v (ширина памяти x ключи), выход и две нормировки.
       total += d_model * query_width() + 2 * cross_attention_width * kv_dim() +
                attention_dim() * d_model + 2 * norm_parameter_count();
@@ -963,6 +978,15 @@ std::string ModelConfig::to_string() const {
   }
   if (cross_attention()) {
     oss << " cross=" << cross_attention_width;
+    if (cross_merged) {
+      oss << " merged";
+    }
+  }
+  if (bidirectional_extra_right) {
+    oss << " right+1";
+  }
+  if (eoi_token >= 0) {
+    oss << " eoi=" << eoi_token;
   }
   if (gemma3n()) {
     oss << " altup=" << altup_inputs << " laurel=" << laurel_rank
@@ -1195,7 +1219,10 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.embedding_multiplier_bf16 == rhs.embedding_multiplier_bf16 &&
          lhs.bidirectional_attention == rhs.bidirectional_attention &&
          lhs.cross_attention_width == rhs.cross_attention_width &&
-         lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
+         lhs.cross_merged == rhs.cross_merged &&
+         lhs.bidirectional_extra_right == rhs.bidirectional_extra_right &&
+         lhs.eoi_token == rhs.eoi_token && lhs.linear_kind == rhs.linear_kind &&
+         lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&
          lhs.altup_correct_scale == rhs.altup_correct_scale &&
          lhs.laurel_rank == rhs.laurel_rank &&

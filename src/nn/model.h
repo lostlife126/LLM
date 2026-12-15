@@ -561,7 +561,8 @@ class Attention {
                         const MropePositions* mrope = nullptr,
                         const SharedKv* reuse = nullptr,
                         SharedKv* store = nullptr,
-                        const AttentionReachPtr& reach = nullptr) const;
+                        const AttentionReachPtr& reach = nullptr,
+                        const CrossMemory* memory = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -1048,7 +1049,8 @@ class Block {
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
                     KvCache* cache, int64_t layer, ForwardStats* stats,
                     const MropePositions* mrope, IndexTrace* index_trace,
-                    const AttentionReachPtr& reach) const;
+                    const AttentionReachPtr& reach,
+                    const CrossMemory* memory) const;
 
   // FFN слоя: плотный или разреженный.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,
@@ -1317,6 +1319,10 @@ class Model {
   void prepare_inference();
 
  private:
+  // Строки таблицы без подмены токена eoi.
+  autograd::Var embed_rows(const std::vector<int32_t>& ids, int64_t batch,
+                           int64_t seq) const;
+
   // Общий обход параметров. Наружу он уходит двумя дверями: parameters(), где
   // ссылки отдаются на изменение, и подсчёт, где они только читаются, — отсюда
   // и признак.
@@ -1325,6 +1331,7 @@ class Model {
   ModelConfig config_;
   WeightStorage storage_ = WeightStorage::kFloat;
   autograd::Var token_embedding_;
+  autograd::Var eoi_embedding_;  // только при eoi_token >= 0
   autograd::Var position_embedding_;  // только при обучаемых позициях
   std::vector<Block> blocks_;
   // Модули MTP; пусто при mtp_depth = 0.

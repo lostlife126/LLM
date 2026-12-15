@@ -2514,6 +2514,122 @@ HfImportReport import_t5gemma_weights(const SafeTensors& file,
   return report;
 }
 
+HfImportReport import_t5gemma2_weights(const SafeTensors& file,
+                                       const HfConfig& config,
+                                       nn::Model* encoder, nn::Model* decoder,
+                                       nn::SiglipEncoder* tower) {
+  LLM_CHECK(encoder != nullptr && decoder != nullptr);
+  LLM_CHECK_MSG(config.t5gemma2, "описание модели — не T5Gemma 2");
+  LLM_CHECK_MSG(!config.has_siglip || tower != nullptr,
+                "у описания есть башня SigLIP, а приёмника для неё не дали");
+  const std::string enc_prefix = "model.encoder.text_model.";
+  const std::string dec_prefix = "model.decoder.";
+  const std::string embed = "embed_tokens.weight";
+  const std::string eoi = "embed_tokens.eoi_embedding";
+  const bool has_enc_embed = file.has(enc_prefix + embed);
+  const bool has_dec_embed = file.has(dec_prefix + embed);
+  LLM_CHECK_MSG(has_enc_embed || has_dec_embed,
+                "в файле нет таблицы эмбеддингов ни у энкодера, ни у "
+                "декодера");
+  const auto self_names = [](std::string rest) {
+    const std::string pre = "pre_self_attn_layernorm";
+    const std::string post = "post_self_attn_layernorm";
+    std::size_t at = rest.find(pre);
+    if (at != std::string::npos) {
+      rest.replace(at, pre.size(), "input_layernorm");
+    } else if ((at = rest.find(post)) != std::string::npos) {
+      rest.replace(at, post.size(), "post_attention_layernorm");
+    }
+    return rest;
+  };
+  const SafeTensors encoder_view =
+      file.with_names([&](const std::string& name) -> std::string {
+        if (name.compare(0, enc_prefix.size(), enc_prefix) == 0) {
+          const std::string rest = name.substr(enc_prefix.size());
+          if (rest == eoi) return "other." + name;
+          return "model." + self_names(rest);
+        }
+        if (!has_enc_embed && name == dec_prefix + embed) {
+          return "model." + embed;
+        }
+        return "other." + name;
+      });
+  const SafeTensors decoder_view =
+      file.with_names([&](const std::string& name) -> std::string {
+        if (name.compare(0, dec_prefix.size(), dec_prefix) == 0) {
+          const std::string rest = name.substr(dec_prefix.size());
+          if (rest == eoi) return "other." + name;
+          return "model." + self_names(rest);
+        }
+        if (!has_dec_embed && name == enc_prefix + embed) {
+          return "model." + embed;
+        }
+        if (name == "lm_head.out_proj.weight") {
+          return "lm_head.weight";
+        }
+        return "other." + name;
+      });
+
+  HfConfig enc_config;
+  enc_config.model = config.encoder_model;
+  enc_config.tie_embeddings = true;
+  HfConfig dec_config = config;
+  dec_config.t5gemma2 = false;
+
+  const HfImportReport enc_report =
+      import_hf_weights(encoder_view, enc_config, encoder);
+  const HfImportReport dec_report =
+      import_hf_weights(decoder_view, dec_config, decoder);
+
+  HfImportReport report;
+  report.values_copied = enc_report.values_copied + dec_report.values_copied;
+  report.tensors_used = enc_report.tensors_used + dec_report.tensors_used;
+
+  // eoi_embedding: у модели он один параметр, а в файле может быть любая из
+  // двух копий.
+  const std::string enc_eoi = enc_prefix + eoi;
+  const std::string dec_eoi = dec_prefix + eoi;
+  LLM_CHECK_MSG(file.has(enc_eoi) || file.has(dec_eoi),
+                "в файле нет eoi_embedding ни у энкодера, ни у декодера");
+  nn::Model* const models[2] = {encoder, decoder};
+  for (int i = 0; i < 2; ++i) {
+    std::vector<nn::NamedParameter> parameters = models[i]->parameters();
+    const std::string& name =
+        (i == 0 ? (file.has(enc_eoi) ? enc_eoi : dec_eoi)
+                : (file.has(dec_eoi) ? dec_eoi : enc_eoi));
+    copy_into(file.read(name), find_parameter(&parameters, "eoi_embedding"),
+              name, &report.values_copied);
+    ++report.tensors_used;
+  }
+
+  if (tower != nullptr) {
+    const std::string vision = "model.encoder.";
+    const SafeTensors vision_view =
+        file.with_names([&](const std::string& name) -> std::string {
+          if (name.compare(0, vision.size(), vision) == 0) {
+            const std::string rest = name.substr(vision.size());
+            if (rest.compare(0, 13, "vision_tower.") == 0 ||
+                rest.compare(0, 21, "multi_modal_projector") == 0) {
+              return "model." + rest;
+            }
+          }
+          return "other." + name;
+        });
+    report.tensors_used += import_siglip_weights(vision_view, tower);
+  }
+
+  const auto leftover = [&](const std::vector<std::string>& names) {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (names[i].compare(0, 6, "other.") != 0) {
+        report.unused.push_back(names[i]);
+      }
+    }
+  };
+  leftover(enc_report.unused);
+  leftover(dec_report.unused);
+  return report;
+}
+
 int64_t import_deepseek_vl_weights(const SafeTensors& file,
                                    nn::DeepseekVlEncoder* encoder) {
   LLM_CHECK(encoder != nullptr);

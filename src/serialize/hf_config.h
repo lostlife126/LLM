@@ -93,6 +93,11 @@ struct HfConfig {
   // cross_attention_width = ширине энкодера), encoder_model — энкодер
   // (двунаправленный, с окном радиуса sliding_window - 1).
   bool t5gemma = false;
+  // T5Gemma 2 (model_type t5gemma2): энкодер-декодер Gemma 3 со слитым
+  // вниманием. model — декодер (cross_merged), encoder_model — энкодер с
+  // SigLIP (has_siglip/siglip, image_token_id — заглушка, vision_start/end —
+  // boi и eoi). Признак t5gemma при этом ложен: импорт у них разный.
+  bool t5gemma2 = false;
   nn::ModelConfig encoder_model;
   int64_t yes_token_index = 10784;
   int64_t no_token_index = 3771;

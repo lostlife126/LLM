@@ -538,7 +538,8 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 Var Attention::forward(const Var& input, int64_t position_offset,
                        KvCache* cache, int64_t layer, ForwardStats* stats,
                        const MropePositions* mrope, const SharedKv* reuse,
-                       SharedKv* store, const AttentionReachPtr& reach) const {
+                       SharedKv* store, const AttentionReachPtr& reach,
+                       const CrossMemory* memory) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
@@ -721,6 +722,54 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     store->defined = true;
   }
 
+  // Слитое перекрёстное внимание (T5Gemma 2, T5Gemma2MergedAttention): ключи
+  // и значения памяти считаются ЭТИМИ ЖЕ проекциями. Ключи памяти проходят
+  // нормировку ключей, но не поворот: позиции в энкодере уже учтены его
+  // собственным поворотом. Значения — без нормировки. Приписываются после
+  // своих: [свои; память].
+  const int64_t self_length = key_length;
+  int64_t cross_length = 0;
+  if (config_.cross_merged) {
+    LLM_CHECK_MSG(memory != nullptr && !reusing &&
+                      memory->states.value().defined() &&
+                      memory->states.shape().rank() == 3 &&
+                      memory->states.shape().dim(0) == batch &&
+                      memory->states.shape().dim(2) == config_.d_model,
+                  "слитому вниманию нужна память энкодера (батч, длина, "
+                      << config_.d_model << ")");
+    cross_length = memory->states.shape().dim(1);
+    Var cross_keys;
+    Var cross_values;
+    const bool cacheable = !autograd::grad_enabled();
+    if (cacheable && layer < static_cast<int64_t>(memory->cache.size()) &&
+        memory->cache[static_cast<std::size_t>(layer)].defined) {
+      cross_keys = memory->cache[static_cast<std::size_t>(layer)].keys;
+      cross_values = memory->cache[static_cast<std::size_t>(layer)].values;
+    } else {
+      cross_keys = autograd::rms_norm(
+          split_heads(key_.forward(memory->states), batch, cross_length,
+                      config_.n_kv_heads),
+          key_norm_, config_.norm_eps, config_.zero_centered_norm);
+      cross_values = split_heads(value_.forward(memory->states), batch,
+                                 cross_length, config_.n_kv_heads);
+      if (cacheable) {
+        if (static_cast<int64_t>(memory->cache.size()) <= layer) {
+          memory->cache.resize(static_cast<std::size_t>(layer) + 1);
+        }
+        SharedKv& slot = memory->cache[static_cast<std::size_t>(layer)];
+        slot.keys = cross_keys;
+        slot.values = cross_values;
+        slot.defined = true;
+      }
+    }
+    keys = autograd::cat({keys, cross_keys}, 2);
+    values = autograd::cat({values, cross_values}, 2);
+    key_length += cross_length;
+  } else {
+    LLM_CHECK_MSG(memory == nullptr,
+                  "память передана слою без слитого перекрёстного внимания");
+  }
+
   keys = repeat_kv(keys, batch, config_.n_kv_heads, config_.heads_per_kv(),
                    key_length, head_dim);
   values = repeat_kv(values, batch, config_.n_kv_heads, config_.heads_per_kv(),
@@ -817,10 +866,33 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // закрытые позиции не считает вовсе, поэтому порядок соблюдён сам собой —
   // но назвать это стоит, потому что при раздельной цепочке порядок пришлось
   // бы выдерживать руками.
-  const Var weights =
-      autograd::masked_softmax(scores, softmax_scale, position_offset,
-                               config_.layer_window(layer), sinks_, reach);
-  if (stats != nullptr) {
+  Var weights;
+  if (config_.cross_merged) {
+    // Видимое множество уже не отрезок (окно, а за ним вся память), поэтому
+    // слитое ядро не годится: маска явная, прибавляется после масштаба.
+    // Свой ключ j виден запросу на позиции p, если j <= p и (окна нет или
+    // p - j < окно); память видна целиком (encoder_attention_mask нет).
+    const int64_t window = config_.layer_window(layer);
+    Tensor mask = Tensor::zeros(Shape({1, seq, key_length}));
+    const float closed = -std::numeric_limits<float>::infinity();
+    for (int64_t t = 0; t < seq; ++t) {
+      const int64_t p = position_offset + t;
+      float* row = mask.data() + t * key_length;
+      for (int64_t j = 0; j < self_length; ++j) {
+        if (j > p || (window > 0 && p - j >= window)) {
+          row[j] = closed;
+        }
+      }
+    }
+    weights = autograd::softmax(
+        autograd::add(autograd::mul_scalar(scores, softmax_scale),
+                      Var::constant(std::move(mask))));
+  } else {
+    weights =
+        autograd::masked_softmax(scores, softmax_scale, position_offset,
+                                 config_.layer_window(layer), sinks_, reach);
+  }
+  if (stats != nullptr && !config_.cross_merged) {
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));
   }
@@ -2802,7 +2874,7 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
     // получают одни и те же веса у всех прочих слоёв.
     attention_post_norm_ = Norm(config, rng);
     mlp_post_norm_ = Norm(config, rng);
-    if (config.cross_attention()) {
+    if (config.cross_separate()) {
       cross_norm_ = Norm(config, rng);
       cross_post_norm_ = Norm(config, rng);
     }
@@ -2823,7 +2895,7 @@ Block::Block(const ModelConfig& config, LayerKind kind, bool sparse, Rng* rng,
   } else {
     attention_ = Attention(config, rng, storage, config.layer_shares_kv(layer));
   }
-  if (config.cross_attention()) {
+  if (config.cross_separate()) {
     cross_attention_ = CrossAttention(config, rng, storage);
   }
   // Та же причина, что и у смешивания позиций: веса рисуются подряд, и если
@@ -2900,7 +2972,8 @@ Var Block::feed_forward(const Var& input, ForwardStats* stats,
 
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
                int64_t layer, ForwardStats* stats, const MropePositions* mrope,
-               IndexTrace* index_trace, const AttentionReachPtr& reach) const {
+               IndexTrace* index_trace, const AttentionReachPtr& reach,
+               const CrossMemory* memory) const {
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
@@ -2930,7 +3003,8 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
                                      stats, index_trace);
   }
   return attention_.forward(input, position_offset, cache, layer, stats, mrope,
-                            nullptr, nullptr, reach);
+                            nullptr, nullptr, reach,
+                            config_.cross_merged ? memory : nullptr);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
@@ -2951,7 +3025,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
     const Var attended = dropout(mix(input, position_offset, cache, layer,
-                                     stats, mrope, index_trace, reach),
+                                     stats, mrope, index_trace, reach, memory),
                                  config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
@@ -2970,13 +3044,13 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // зануляется та поправка, которая идёт в остаток, то есть уже
     // нормированная.
     Var attended = mix(attention_norm_.forward(input), position_offset, cache,
-                       layer, stats, mrope, index_trace, reach);
+                       layer, stats, mrope, index_trace, reach, memory);
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
     Var after_attention =
         autograd::add(input, dropout(attended, config_.dropout));
-    if (config_.cross_attention()) {
+    if (config_.cross_separate()) {
       // Подслой между самовниманием и FFN (T5GemmaDecoderLayer): нормировка,
       // перекрёстное внимание, нормировка, остаток.
       Var crossed = cross_attention_.forward(
@@ -3039,7 +3113,7 @@ void Block::freeze() {
     attention_post_norm_.freeze();
     mlp_post_norm_.freeze();
   }
-  if (config_.cross_attention()) {
+  if (config_.cross_separate()) {
     cross_norm_.freeze();
     cross_post_norm_.freeze();
     cross_attention_.freeze();
@@ -3133,7 +3207,7 @@ void Block::collect(const std::string& prefix, std::vector<NamedParameter>* out,
   } else {
     attention_.collect(prefix + ".attention", out, prepared);
   }
-  if (config_.cross_attention()) {
+  if (config_.cross_separate()) {
     cross_norm_.collect(prefix + ".cross_norm", out);
     cross_attention_.collect(prefix + ".cross_attention", out, prepared);
     cross_post_norm_.collect(prefix + ".cross_post_norm", out);
@@ -3227,10 +3301,45 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
     module.out_norm = Norm(config, &rng);
     mtp_.push_back(module);
   }
+
+  // Строка eoi — последней: случайные числа тратятся после всего, и модель без
+  // неё получает прежние веса. Начало — как у таблицы эмбеддингов, но уже
+  // масштабированной не будет: вектор подставляется как есть.
+  if (config.eoi_token >= 0) {
+    eoi_embedding_ =
+        Var::leaf(normal_tensor(Shape({config.d_model}), config.init_std, &rng),
+                  true, "eoi_embedding");
+  }
 }
 
 Var Model::embed(const std::vector<int32_t>& ids, int64_t batch,
                  int64_t seq) const {
+  const Var rows = embed_rows(ids, batch, seq);
+  if (config_.eoi_token < 0) {
+    return rows;
+  }
+  // T5Gemma2TextScaledWordEmbedding: строки токена eoi заменяются обучаемым
+  // вектором уже ПОСЛЕ масштаба sqrt(d_model), то есть без него.
+  Tensor keep = Tensor::full(Shape({batch, seq, 1}), 1.0f);
+  Tensor pick = Tensor::zeros(Shape({batch, seq, 1}));
+  bool any = false;
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    if (ids[i] == config_.eoi_token) {
+      keep.data()[i] = 0.0f;
+      pick.data()[i] = 1.0f;
+      any = true;
+    }
+  }
+  if (!any) {
+    return rows;
+  }
+  return autograd::add(
+      autograd::mul(rows, Var::constant(std::move(keep))),
+      autograd::mul(Var::constant(std::move(pick)), eoi_embedding_));
+}
+
+Var Model::embed_rows(const std::vector<int32_t>& ids, int64_t batch,
+                      int64_t seq) const {
   // Множитель входа (Gemma): единица для остальных, и тогда умножения нет
   // вовсе, чтобы прежние модели считали ровно то же, что считали.
   const float multiplier = config_.embedding_multiplier();
@@ -3317,9 +3426,16 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   AttentionReachPtr reach;
   AttentionReachPtr local_reach;  // слои с окном при двунаправленном внимании
   if (config_.bidirectional_attention) {
-    LLM_CHECK_MSG(images == nullptr && position_offset == 0 && cache == nullptr,
+    LLM_CHECK_MSG(position_offset == 0 && cache == nullptr,
                   "двунаправленное внимание считает вход целиком с нулевой "
-                  "позиции: ни кэша, ни смещения, ни изображений");
+                  "позиции: ни кэша, ни смещения");
+    // Изображения энкодера T5Gemma 2 только подменяют строки входа; видимость
+    // и так двунаправленная, поэтому блоки изображения и префикс (они
+    // переписали бы таблицу видимости) здесь не нужны и не допускаются.
+    LLM_CHECK_MSG(images == nullptr || (!images->bidirectional_blocks &&
+                                        images->prefix_lengths.empty()),
+                  "у двунаправленного энкодера блоки изображения и префикс "
+                  "лишние: видимость и так полная");
     // Полные слои видят весь вход; слои с окном — не дальше radius вперёд
     // (окно r + 1 позади и верхняя граница q + r дают [q - r, q + r]).
     std::shared_ptr<ops::AttentionReach> full =
@@ -3333,7 +3449,8 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
           std::make_shared<ops::AttentionReach>();
       local->batches = batch;
       local->last.resize(static_cast<std::size_t>(batch * seq));
-      const int64_t radius = config_.sliding_window - 1;
+      const int64_t radius = config_.sliding_window - 1 +
+                             (config_.bidirectional_extra_right ? 1 : 0);
       for (int64_t b = 0; b < batch; ++b) {
         for (int64_t q = 0; q < seq; ++q) {
           local->last[static_cast<std::size_t>(b * seq + q)] =
@@ -4027,6 +4144,13 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
   }
   result.push_back(embedding);
 
+  if (config_.eoi_token >= 0) {
+    NamedParameter eoi;
+    eoi.name = "eoi_embedding";
+    eoi.value = &eoi_embedding_;
+    result.push_back(eoi);
+  }
+
   if (config_.position == PositionKind::kLearned) {
     NamedParameter positions;
     positions.name = "position_embedding";
@@ -4088,6 +4212,9 @@ void Model::enable_lora(const LoraConfig& config) {
   // Сначала замораживается всё, потом навешиваются адаптеры. Порядок важен:
   // иначе заморозка накрыла бы и только что созданные матрицы адаптера.
   token_embedding_ = Var::constant(token_embedding_.value());
+  if (config_.eoi_token >= 0) {
+    eoi_embedding_ = Var::constant(eoi_embedding_.value());
+  }
   if (config_.position == PositionKind::kLearned) {
     position_embedding_ = Var::constant(position_embedding_.value());
   }

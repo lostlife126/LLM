@@ -81,6 +81,19 @@ HfImportReport import_t5gemma_weights(const SafeTensors& file,
                                       const HfConfig& config,
                                       nn::Model* encoder, nn::Model* decoder);
 
+// T5Gemma 2: энкодер (model.encoder.text_model.*), декодер (model.decoder.*) и,
+// если задана башня, SigLIP с проектором (model.encoder.vision_tower.*,
+// model.encoder.multi_modal_projector.*). Слои — Gemma 3 с именами
+// pre_self_attn_layernorm / post_self_attn_layernorm вместо input_layernorm /
+// post_attention_layernorm; внимание декодера слитое, поэтому у него те же
+// q/k/v/o_proj и q_norm/k_norm, что у обычного слоя, а перекрёстных тензоров
+// нет. Таблица эмбеддингов и eoi_embedding общие у энкодера и декодера
+// (_tied_weights_keys): в файле может остаться одна копия, любая из двух.
+HfImportReport import_t5gemma2_weights(const SafeTensors& file,
+                                       const HfConfig& config,
+                                       nn::Model* encoder, nn::Model* decoder,
+                                       nn::SiglipEncoder* tower = nullptr);
+
 // Загружает веса в готовую модель. Форма модели обязана совпадать с описанием
 // из config.json — за этим следит вызывающий, создавая модель по нему же.
 HfImportReport import_hf_weights(const SafeTensors& file,

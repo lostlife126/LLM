@@ -1076,8 +1076,11 @@ HfConfig parse_t5gemma(const JsonValue& root, const std::string& origin,
       LLM_CHECK_MSG(module.is_object(),
                     origin << ": " << field << " не объект");
     }
-    std::string text =
-        std::string("{") + defaults + ",\"model_type\":\"gemma2\"";
+    // model_type — первым: у каждого умолчания тогда есть запятая спереди, и
+    // замена по ",\"имя\":" находит и самое первое из них (раньше первое
+    // умолчание, vocab_size, не заменялось, а дописывалось вторым ключом, и
+    // побеждало умолчание).
+    std::string text = std::string("{\"model_type\":\"gemma2\",") + defaults;
     if (given(module)) {
       for (std::size_t i = 0; i < module.size(); ++i) {
         const std::string name = module.key_at(i);
@@ -1137,6 +1140,167 @@ HfConfig parse_t5gemma(const JsonValue& root, const std::string& origin,
   result.model.validate();
   result.t5gemma = true;
   result.encoder_model = enc;
+  for (std::size_t i = 0; i < encoder.ignored.size(); ++i) {
+    result.ignored.push_back("encoder." + encoder.ignored[i]);
+  }
+  return result;
+}
+
+// --- T5Gemma 2 ---
+//
+// Источники (прочитаны): configuration_t5gemma2.py, modeling_t5gemma2.py.
+// Модули (текст энкодера и декодер) — Gemma 3 (gemma3_text) с умолчаниями
+// T5Gemma2TextConfig; различия накладываются сверху: энкодер двунаправленный с
+// асимметричным окном, декодер читает память слитым вниманием.
+HfConfig parse_t5gemma2(const JsonValue& root, const std::string& origin,
+                        int64_t max_seq_len) {
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string name = root.key_at(i);
+    const bool known =
+        name == "model_type" || name == "architectures" || name == "encoder" ||
+        name == "decoder" || name == "is_encoder_decoder" ||
+        name == "dropout_rate" || name == "classifier_dropout_rate" ||
+        name == "attention_dropout" || name == "tie_word_embeddings" ||
+        name == "vocab_size" || name == "quantization_config" ||
+        name == "initializer_range" || name == "bos_token_id" ||
+        name == "eos_token_id" || name == "pad_token_id" ||
+        name == "image_token_index" || name == "image_token_id" ||
+        name == "eoi_token_index" || name == "eoi_token_id" ||
+        is_harmless(name);
+    LLM_CHECK_MSG(known, origin << ": у t5gemma2 поле \"" << name
+                                << "\", которого мы не разбираем");
+  }
+  const JsonValue is_ed = root.find("is_encoder_decoder");
+  LLM_CHECK_MSG(!given(is_ed) || truthy(is_ed),
+                origin << ": T5Gemma 2 только энкодер-декодер");
+  // Умолчания T5Gemma2TextConfig и T5Gemma2DecoderConfig совпадают.
+  const char* const defaults =
+      "\"vocab_size\":262208,\"hidden_size\":2304,"
+      "\"intermediate_size\":9216,\"num_hidden_layers\":26,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":4,"
+      "\"head_dim\":256,\"hidden_activation\":\"gelu_pytorch_tanh\","
+      "\"max_position_embeddings\":131072,\"rms_norm_eps\":1e-6,"
+      "\"query_pre_attn_scalar\":256,\"sliding_window\":4096,"
+      "\"tie_word_embeddings\":true,\"attention_bias\":false,"
+      "\"bos_token_id\":2,\"eos_token_id\":1,\"pad_token_id\":0";
+  const auto module_text = [&](const JsonValue& module) {
+    // model_type — первым: у каждого умолчания тогда есть запятая спереди, и
+    // замена по ",\"имя\":" находит и самое первое из них.
+    std::string text =
+        std::string("{\"model_type\":\"gemma3_text\",") + defaults;
+    if (given(module)) {
+      LLM_CHECK_MSG(module.is_object(),
+                    origin << ": описание модуля не объект");
+      for (std::size_t i = 0; i < module.size(); ++i) {
+        const std::string name = module.key_at(i);
+        if (name == "model_type" || name == "is_decoder" ||
+            name == "dropout_rate" || name == "tie_word_embeddings") {
+          continue;
+        }
+        const std::string needle = ",\"" + name + "\":";
+        std::string field_text = "\"" + name + "\":";
+        append_json_text(module.value_at(i), &field_text);
+        const std::size_t at = text.find(needle);
+        if (at != std::string::npos) {
+          std::size_t end = text.find(',', at + 1);
+          if (end == std::string::npos) end = text.size();
+          text.replace(at + 1, end - at - 1, field_text);
+        } else {
+          text += "," + field_text;
+        }
+      }
+    }
+    return text + "}";
+  };
+  const JsonValue encoder_json = root.find("encoder");
+  const JsonValue decoder_json = root.find("decoder");
+  JsonValue text_json;
+  JsonValue vision_json;
+  int64_t boi = 255999;
+  int64_t eoi = 256000;
+  int64_t mm_tokens = 256;
+  if (given(encoder_json)) {
+    LLM_CHECK_MSG(encoder_json.is_object(), origin << ": encoder не объект");
+    for (std::size_t i = 0; i < encoder_json.size(); ++i) {
+      const std::string name = encoder_json.key_at(i);
+      const bool known =
+          name == "model_type" || name == "text_config" ||
+          name == "vision_config" || name == "mm_tokens_per_image" ||
+          name == "boi_token_index" || name == "eoi_token_index" ||
+          name == "image_token_index" || name == "initializer_range" ||
+          name == "tie_word_embeddings" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": у encoder поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+    text_json = encoder_json.find("text_config");
+    vision_json = encoder_json.find("vision_config");
+    const JsonValue b = encoder_json.find("boi_token_index");
+    const JsonValue e = encoder_json.find("eoi_token_index");
+    const JsonValue m = encoder_json.find("mm_tokens_per_image");
+    if (given(b)) boi = b.integer();
+    if (given(e)) eoi = e.integer();
+    if (given(m)) mm_tokens = m.integer();
+  }
+  // Заглушка изображения — поле верхнего уровня (умолчание 256001): собственное
+  // поле энкодера в __post_init__ им перезаписывается.
+  const JsonValue top_image = root.find("image_token_index");
+  const JsonValue top_image_id = root.find("image_token_id");
+  const int64_t image_token =
+      given(top_image)
+          ? top_image.integer()
+          : (given(top_image_id) ? top_image_id.integer() : 256001);
+
+  HfConfig encoder = parse_hf_config(module_text(text_json),
+                                     origin + " (энкодер)", max_seq_len);
+  HfConfig result = parse_hf_config(module_text(decoder_json),
+                                    origin + " (декодер)", max_seq_len);
+  LLM_CHECK_MSG(encoder.model.d_model == result.model.d_model,
+                origin << ": ширина энкодера " << encoder.model.d_model
+                       << " и декодера " << result.model.d_model
+                       << " различны: T5Gemma 2 такого не допускает");
+  LLM_CHECK_MSG(encoder.model.vocab_size == result.model.vocab_size,
+                origin << ": словари энкодера и декодера различны");
+
+  // Окно энкодера — sliding_window_mask_function(W, is_causal=False): позади
+  // (W + 1) // 2 ключей вместе с собой, впереди W // 2. Наше окно — число
+  // видимых позади; передний радиус при чётном W на единицу больше.
+  // Предел логитов внимания (attn_logit_softcapping) в T5Gemma 2 читается
+  // конфигом, но в вызов внимания не передаётся (softcap=None по умолчанию во
+  // всех трёх вызовах, modeling_t5gemma2.py), так что на вычисление не влияет.
+  // Предел финальных логитов — влияет, и разбор Gemma 3 его уже взял.
+  encoder.model.attn_logit_softcap = 0.0f;
+  result.model.attn_logit_softcap = 0.0f;
+  nn::ModelConfig enc = encoder.model;
+  enc.bidirectional_attention = true;
+  if (enc.sliding_window > 0) {
+    const int64_t w = enc.sliding_window;
+    enc.sliding_window = (w + 1) / 2;
+    enc.bidirectional_extra_right = w % 2 == 0;
+  }
+  enc.tie_embeddings = true;
+  enc.eoi_token = eoi;
+  enc.validate();
+
+  const JsonValue tie = root.find("tie_word_embeddings");
+  result.tie_embeddings = given(tie) ? truthy(tie) : true;
+  result.model.tie_embeddings = result.tie_embeddings;
+  result.model.cross_attention_width = result.model.d_model;
+  result.model.cross_merged = true;
+  result.model.eoi_token = eoi;
+  result.model.validate();
+  result.t5gemma2 = true;
+  result.encoder_model = enc;
+  result.image_token_id = image_token;
+  result.vision_start_token_id = boi;
+  result.vision_end_token_id = eoi;
+  if (given(vision_json)) {
+    nn::SiglipConfig& s = result.siglip;
+    parse_siglip_json(vision_json, origin, &s, &result.ignored);
+    s.mm_tokens_per_image = mm_tokens;
+    s.text_hidden = result.model.d_model;
+    s.validate();
+    result.has_siglip = true;
+  }
   for (std::size_t i = 0; i < encoder.ignored.size(); ++i) {
     result.ignored.push_back("encoder." + encoder.ignored[i]);
   }
@@ -1451,6 +1615,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
   if (outer_name == "t5gemma") {
     return parse_t5gemma(file_root, origin, max_seq_len);
+  }
+  if (outer_name == "t5gemma2") {
+    return parse_t5gemma2(file_root, origin, max_seq_len);
   }
   const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
                   outer_name == "qwen3_vl";
