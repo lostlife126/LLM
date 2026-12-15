@@ -112,6 +112,7 @@ add_library(llm_core
   src/nn/vision.cpp
   src/nn/siglip.cpp
   src/nn/gemma3n_audio.cpp
+  src/nn/mobilenet_v5.cpp
   src/nn/audio_input.cpp
   src/nn/deepseek_vl.cpp
   src/nn/image_input.cpp
@@ -251,6 +252,7 @@ add_executable(llm_tests
   tests/test_t5gemma.cpp
   tests/test_t5gemma2.cpp
   tests/test_gemma3n_audio.cpp
+  tests/test_mobilenet_v5.cpp
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp

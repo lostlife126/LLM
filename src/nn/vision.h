@@ -186,6 +186,9 @@ struct VisionParameter {
   // Тензор файла (…, last) сводится в матрицу (numel / last, last): абсолютная
   // позиция SAM (1, g, g, E) в (g * g, E).
   bool merge_leading = false;
+  // Ядро depthwise-свёртки (C, 1, kh, kw) сводится в (kh * kw, C) с порядком
+  // строки (ky, kx): так его умножает сумма по отводам (nn/mobilenet_v5.h).
+  bool depthwise_taps = false;
 };
 
 class VisionEncoder {

@@ -2376,6 +2376,19 @@ void load_vision_parameter(const SafeTensors& file, const std::string& name,
                 dense.data()[((o * cin + c) * kh + y) * kw + x];
     value = out;
   }
+  if (p.depthwise_taps) {
+    LLM_CHECK_MSG(value.rank() == 4 && value.dim(1) == 1,
+                  name << ": ждали (C, 1, kh, kw) у depthwise-свёртки, а "
+                       << value.shape());
+    const Tensor dense = value.contiguous();
+    const int64_t channels = dense.dim(0);
+    const int64_t taps = dense.dim(2) * dense.dim(3);
+    Tensor out = Tensor::uninitialized(Shape({taps, channels}));
+    for (int64_t c = 0; c < channels; ++c)
+      for (int64_t t = 0; t < taps; ++t)
+        out.data()[t * channels + c] = dense.data()[c * taps + t];
+    value = out;
+  }
   if (p.merge_leading) {
     const int64_t last = value.dim(value.rank() - 1);
     value = value.contiguous().reshape(Shape({value.numel() / last, last}));
@@ -2739,6 +2752,37 @@ int64_t import_gemma3n_audio_weights(const SafeTensors& file,
   for (std::size_t i = 0; i < embedder.size(); ++i) {
     load_vision_parameter(file, "model.embed_audio." + embedder[i].name,
                           embedder[i]);
+    ++used;
+  }
+  return used;
+}
+
+int64_t import_gemma3n_vision_weights(const SafeTensors& file,
+                                      nn::MobileNetV5Encoder* encoder) {
+  LLM_CHECK(encoder != nullptr);
+  // Приставка башни: model.vision_tower.timm_model. у нынешней выкладки,
+  // vision_tower.timm_model. — у прежней; выбирается по тензору-метке.
+  const char* const options[2] = {"model.vision_tower.timm_model.",
+                                  "vision_tower.timm_model."};
+  std::string tower_prefix;
+  for (int i = 0; i < 2 && tower_prefix.empty(); ++i)
+    if (file.has(std::string(options[i]) + "conv_stem.conv.weight"))
+      tower_prefix = options[i];
+  LLM_CHECK_MSG(!tower_prefix.empty(),
+                "в файле нет башни MobileNetV5 (vision_tower.timm_model.*)");
+  const std::string embed_prefix = tower_prefix.compare(0, 6, "model.") == 0
+                                       ? "model.embed_vision."
+                                       : "embed_vision.";
+  int64_t used = 0;
+  const std::vector<nn::VisionParameter> tower = encoder->tower_parameters();
+  for (std::size_t i = 0; i < tower.size(); ++i) {
+    load_vision_parameter(file, tower_prefix + tower[i].name, tower[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> embedder =
+      encoder->embedder_parameters();
+  for (std::size_t i = 0; i < embedder.size(); ++i) {
+    load_vision_parameter(file, embed_prefix + embedder[i].name, embedder[i]);
     ++used;
   }
   return used;
