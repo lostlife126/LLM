@@ -252,10 +252,12 @@ double act_reference(llm::nn::VisionActivation a, double x) {
 
 // Эталон: всё на циклах и double, позиции — разложением плоского номера, а не
 // вложенными циклами реализации.
-std::vector<Vec> reference_forward(VisionEncoder* encoder,
-                                   const Tensor& patches,
-                                   const std::vector<VisionGrid>& grids) {
+std::vector<Vec> reference_forward(
+    VisionEncoder* encoder, const Tensor& patches,
+    const std::vector<VisionGrid>& grids,
+    std::vector<std::vector<Vec>>* deepstack = nullptr) {
   const VisionConfig& c = encoder->config();
+  const bool is3 = c.family == llm::nn::VisionFamily::kQwen3Vl;
   const int64_t e = c.embed_dim;
   const int64_t heads = c.num_heads;
   const int64_t d = c.head_dim();
@@ -271,6 +273,8 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
   // границами; здесь — прямо по принадлежности.
   std::vector<int64_t> frame_group;
   std::vector<int64_t> window_group;
+  std::vector<int64_t> grid_h;  // размеры сетки того изображения, где токен
+  std::vector<int64_t> grid_w;
   const bool is25 = c.family == llm::nn::VisionFamily::kQwen25Vl;
   const int64_t v_blocks = is25 ? c.window_blocks() : 1;
   int64_t frame_counter = 0;
@@ -285,6 +289,8 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
         pos_h.push_back(hb * m + iy);
         pos_w.push_back(wb * m + ix);
         frame_group.push_back(frame_counter);
+        grid_h.push_back(g.h);
+        grid_w.push_back(g.w);
         window_group.push_back(frame_counter * 1000000 +
                                (hb / v_blocks) * 1000 + wb / v_blocks);
       }
@@ -344,6 +350,40 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
       x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)] =
           patches.data()[i * c.patch_dim() + k];
   x = matmul(x, weight("patch_embed.proj.weight"), nullptr);
+  if (is3) {
+    // Смещение патча и обучаемые позиции: билинейно, align_corners = True,
+    // в double и прямо по формуле (соседние строки и столбцы таблицы).
+    const Tensor& table = weight("pos_embed.weight");
+    const int64_t side = static_cast<int64_t>(
+        std::llround(std::sqrt(static_cast<double>(table.dim(0)))));
+    const Tensor& bias = weight("patch_embed.proj.bias");
+    for (int64_t i = 0; i < n; ++i) {
+      const auto at = [&](int64_t index, int64_t size, int64_t* low,
+                          int64_t* high, double* fraction) {
+        const double src = static_cast<double>(index) *
+                           static_cast<double>(side - 1) /
+                           static_cast<double>(std::max<int64_t>(size - 1, 1));
+        *low = static_cast<int64_t>(std::floor(src));
+        *high = std::min(*low + 1, side - 1);
+        *fraction = src - static_cast<double>(*low);
+      };
+      int64_t r0, r1, c0, c1;
+      double fr, fc;
+      at(pos_h[static_cast<std::size_t>(i)],
+         grid_h[static_cast<std::size_t>(i)], &r0, &r1, &fr);
+      at(pos_w[static_cast<std::size_t>(i)],
+         grid_w[static_cast<std::size_t>(i)], &c0, &c1, &fc);
+      for (int64_t k = 0; k < e; ++k) {
+        const auto cell = [&](int64_t r, int64_t col) {
+          return static_cast<double>(table.data()[(r * side + col) * e + k]);
+        };
+        x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)] +=
+            bias.data()[k] + (1 - fr) * (1 - fc) * cell(r0, c0) +
+            (1 - fr) * fc * cell(r0, c1) + fr * (1 - fc) * cell(r1, c0) +
+            fr * fc * cell(r1, c1);
+      }
+    }
+  }
 
   // Частоты: 1 / theta^(2i / (d / 2)), i < d / 4.
   const int64_t quarter = d / 4;
@@ -469,22 +509,49 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
       back = matmul(hidden, weight(p + "mlp.down_proj.weight"),
                     &weight(p + "mlp.down_proj.bias"));
     } else {
+      const std::string fc = is3 ? "mlp.linear_fc" : "mlp.fc";
       hidden =
-          matmul(n2, weight(p + "mlp.fc1.weight"), &weight(p + "mlp.fc1.bias"));
+          matmul(n2, weight(p + fc + "1.weight"), &weight(p + fc + "1.bias"));
       for (Vec& row : hidden)
         for (double& value : row) value = act_reference(c.activation, value);
-      back = matmul(hidden, weight(p + "mlp.fc2.weight"),
-                    &weight(p + "mlp.fc2.bias"));
+      back = matmul(hidden, weight(p + fc + "2.weight"),
+                    &weight(p + fc + "2.bias"));
     }
     for (int64_t i = 0; i < n; ++i)
       for (int64_t k2 = 0; k2 < e; ++k2)
         x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)] +=
             back[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)];
+    // DeepStack: выход блока из списка склеивается 2x2, нормируется ПОСЛЕ
+    // склейки, и дальше fc1, точный GELU, fc2.
+    for (std::size_t ds = 0; ds < c.deepstack_indexes.size(); ++ds) {
+      if (!is3 || deepstack == nullptr || c.deepstack_indexes[ds] != layer)
+        continue;
+      std::vector<Vec> joined(static_cast<std::size_t>(n / (m * m)),
+                              Vec(static_cast<std::size_t>(e * m * m), 0.0));
+      for (int64_t i = 0; i < n; ++i)
+        for (int64_t k2 = 0; k2 < e; ++k2)
+          joined[static_cast<std::size_t>(
+              i / (m * m))][static_cast<std::size_t>((i % (m * m)) * e + k2)] =
+              x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)];
+      const std::string q = "deepstack_merger_list." + std::to_string(ds) + ".";
+      std::vector<Vec> mid = matmul(
+          layer_norm(joined, weight(q + "norm.weight"),
+                     &weight(q + "norm.bias")),
+          weight(q + "linear_fc1.weight"), &weight(q + "linear_fc1.bias"));
+      for (Vec& row : mid)
+        for (double& value : row)
+          value = act_reference(llm::nn::VisionActivation::kGelu, value);
+      deepstack->push_back(matmul(mid, weight(q + "linear_fc2.weight"),
+                                  &weight(q + "linear_fc2.bias")));
+    }
   }
 
+  const std::string norm_name = is3 ? "merger.norm" : "merger.ln_q";
+  const std::string first_name = is3 ? "merger.linear_fc1" : "merger.mlp.0";
+  const std::string second_name = is3 ? "merger.linear_fc2" : "merger.mlp.2";
   const std::vector<Vec> normed =
-      layer_norm(x, weight("merger.ln_q.weight"),
-                 is25 ? nullptr : &weight("merger.ln_q.bias"));
+      layer_norm(x, weight(norm_name + ".weight"),
+                 is25 ? nullptr : &weight(norm_name + ".bias"));
   std::vector<Vec> glued(static_cast<std::size_t>(n / (m * m)),
                          Vec(static_cast<std::size_t>(e * m * m), 0.0));
   for (int64_t i = 0; i < n; ++i)
@@ -492,13 +559,13 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
       glued[static_cast<std::size_t>(i / (m * m))][static_cast<std::size_t>(
           (i % (m * m)) * e + k2)] =
           normed[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)];
-  std::vector<Vec> mid = matmul(glued, weight("merger.mlp.0.weight"),
-                                &weight("merger.mlp.0.bias"));
+  std::vector<Vec> mid = matmul(glued, weight(first_name + ".weight"),
+                                &weight(first_name + ".bias"));
   for (Vec& row : mid)
     for (double& value : row)
       value = act_reference(llm::nn::VisionActivation::kGelu, value);
-  return matmul(mid, weight("merger.mlp.2.weight"),
-                &weight("merger.mlp.2.bias"));
+  return matmul(mid, weight(second_name + ".weight"),
+                &weight(second_name + ".bias"));
 }
 
 }  // namespace
@@ -745,7 +812,8 @@ LLM_TEST(VisionFiles, WeightsAreReadFromBothPrefixesWithTheirTransposes) {
         } else if (p.transpose) {
           dims = {shape_of.dim(1), shape_of.dim(0)};
         } else {
-          dims = {shape_of.dim(0)};
+          for (int axis = 0; axis < shape_of.rank(); ++axis)
+            dims.push_back(shape_of.dim(axis));
         }
         llm::serialize::NamedTensor tensor;
         tensor.name = prefix + p.name;
@@ -1178,4 +1246,393 @@ LLM_TEST(Vision25, ImagesAreIndependentAndParametersMatchTheirFiles) {
       total += std::fabs(grad.data()[i]);
     LLM_CHECK_MSG(total > 0.0, "градиент " << p.name << " нулевой");
   }
+}
+
+namespace {
+
+VisionConfig tiny_vision3() {
+  VisionConfig config = tiny_vision(llm::nn::VisionActivation::kGeluTanh);
+  config.family = llm::nn::VisionFamily::kQwen3Vl;
+  config.depth = 3;
+  config.intermediate_size = 24;
+  config.num_position_embeddings = 16;  // сторона 4
+  config.deepstack_indexes = {0, 2};
+  return config;
+}
+
+}  // namespace
+
+LLM_TEST(Vision3, PositionTableIsStretchedBilinearlyWithAlignedCorners) {
+  std::vector<int32_t> indices;
+  std::vector<float> weights;
+  // Сетка 2x2 патча на таблице 4x4: строки 0 и 1 попадают на 0 и 3 (углы
+  // выровнены), веса единичные.
+  llm::nn::vision_position_interpolation({{1, 2, 2}}, 4, 2, &indices, &weights);
+  LLM_CHECK_EQ(indices.size(), static_cast<std::size_t>(16));
+  // Первый патч (0, 0): строки 0 и 1 таблицы, столбцы 0 и 1, вес 1 у (0, 0).
+  LLM_CHECK(indices[0] == 0 && indices[1] == 1 && indices[2] == 4 &&
+            indices[3] == 5);
+  LLM_CHECK(weights[0] == 1.0f && weights[1] == 0.0f && weights[2] == 0.0f &&
+            weights[3] == 0.0f);
+  // Последний патч (1, 1) — угол таблицы (3, 3): отводы зажаты, вес у первого.
+  LLM_CHECK(indices[12] == 15 && indices[13] == 15 && indices[14] == 15 &&
+            indices[15] == 15);
+  LLM_CHECK(weights[12] == 1.0f && weights[13] == 0.0f);
+
+  // Таблица 5x5, сетка 4x4: src = i * 4 / 3, у i = 1 это 1.3333: строки 1 и 2
+  // с весами 2/3 и 1/3. Патч (1, 1) стоит на втором месте блока (0, 0): в
+  // порядке блоков слияния это четвёртый патч.
+  llm::nn::vision_position_interpolation({{1, 4, 4}}, 5, 2, &indices, &weights);
+  const std::size_t fourth = 3 * 4;
+  LLM_CHECK(indices[fourth] == 1 * 5 + 1 && indices[fourth + 1] == 1 * 5 + 2 &&
+            indices[fourth + 2] == 2 * 5 + 1 &&
+            indices[fourth + 3] == 2 * 5 + 2);
+  LLM_CHECK(std::fabs(weights[fourth] - 4.0 / 9.0) < 1e-6);
+  LLM_CHECK(std::fabs(weights[fourth + 1] - 2.0 / 9.0) < 1e-6);
+  LLM_CHECK(std::fabs(weights[fourth + 2] - 2.0 / 9.0) < 1e-6);
+  LLM_CHECK(std::fabs(weights[fourth + 3] - 1.0 / 9.0) < 1e-6);
+
+  // Свойства на разных сетках, включая видео (кадры повторяют раскладку) и
+  // одну строку (размер 1: знаменатель зажат до единицы): веса дают единицу,
+  // отводы в таблице.
+  const std::vector<VisionGrid> grids = {{1, 2, 6}, {2, 8, 4}, {1, 6, 2}};
+  llm::nn::vision_position_interpolation(grids, 7, 2, &indices, &weights);
+  int64_t patches = 0;
+  for (const VisionGrid& g : grids) patches += g.patches();
+  LLM_CHECK_EQ(indices.size(), static_cast<std::size_t>(4 * patches));
+  for (int64_t i = 0; i < patches; ++i) {
+    double total = 0.0;
+    for (int k = 0; k < 4; ++k) {
+      LLM_CHECK(indices[static_cast<std::size_t>(i * 4 + k)] >= 0 &&
+                indices[static_cast<std::size_t>(i * 4 + k)] < 49);
+      total += weights[static_cast<std::size_t>(i * 4 + k)];
+    }
+    LLM_CHECK_MSG(std::fabs(total - 1.0) < 1e-6, "патч " << i << ": " << total);
+  }
+  // Второй кадр видео получает ровно те же индексы, что первый.
+  const std::size_t second_grid_start = 4 * 12;
+  const std::size_t frame = 4 * 32;
+  for (std::size_t k = 0; k < frame; ++k)
+    LLM_CHECK(indices[second_grid_start + k] ==
+              indices[second_grid_start + frame + k]);
+  LLM_EXPECT_THROWS(llm::nn::vision_position_interpolation({{1, 3, 4}}, 4, 2,
+                                                           &indices, &weights));
+}
+
+LLM_TEST(Vision3, TowerAndDeepStackMatchIndependentReference) {
+  VisionEncoder encoder(tiny_vision3(), 31);
+  scatter(&encoder, 1000);
+  const std::vector<VisionGrid> grids = {{1, 4, 6}, {2, 2, 4}};
+  const int64_t n = 24 + 16;
+  const Tensor patches = random_tensor(
+      llm::Shape({n, encoder.config().patch_dim()}), 1001, -1.5f, 1.5f);
+  std::vector<Var> deepstack;
+  const Tensor got =
+      encoder.forward(patches, grids, &deepstack).value().contiguous();
+  std::vector<std::vector<Vec>> want_deepstack;
+  const std::vector<Vec> want =
+      reference_forward(&encoder, patches, grids, &want_deepstack);
+  LLM_CHECK_EQ(deepstack.size(), static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(want_deepstack.size(), static_cast<std::size_t>(2));
+  double worst = 0.0;
+  double spread = 0.0;
+  const auto compare = [&](const Tensor& have, const std::vector<Vec>& ref) {
+    LLM_CHECK_EQ(have.dim(0), static_cast<int64_t>(ref.size()));
+    for (int64_t i = 0; i < have.dim(0); ++i)
+      for (int64_t k = 0; k < 12; ++k) {
+        const double w =
+            ref[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+        worst = std::max(worst, std::fabs(have.data()[i * 12 + k] - w));
+        spread = std::max(spread, std::fabs(w));
+      }
+  };
+  compare(got, want);
+  for (std::size_t k = 0; k < 2; ++k)
+    compare(deepstack[k].value().contiguous(), want_deepstack[k]);
+  std::printf("  Qwen3-VL: наибольшее расхождение %.2e при размахе %.2f\n",
+              worst, spread);
+  LLM_CHECK_GT(spread, 0.5);
+  LLM_CHECK_MSG(worst < 5e-6 * spread, "расхождение " << worst);
+  // Уровни DeepStack различны и отличны от выхода: без этого сравнение с
+  // эталоном не отличило бы их порядок.
+  double apart = 0.0;
+  for (int64_t i = 0; i < got.numel(); ++i)
+    apart = std::max(apart, static_cast<double>(std::fabs(
+                                deepstack[0].value().contiguous().data()[i] -
+                                deepstack[1].value().contiguous().data()[i])));
+  LLM_CHECK_GT(apart, 1e-3 * spread);
+
+  // Обучаемая таблица позиций влияет: сдвиг одной её строки меняет выход.
+  VisionEncoder other(tiny_vision3(), 31);
+  scatter(&other, 1000);
+  for (const llm::nn::VisionParameter& p : other.parameters())
+    if (p.name == "pos_embed.weight") p.value->value().data()[5] += 3.0f;
+  const Tensor moved = other.forward(patches, grids).value().contiguous();
+  double shift = 0.0;
+  for (int64_t i = 0; i < got.numel(); ++i)
+    shift = std::max(
+        shift, static_cast<double>(std::fabs(got.data()[i] - moved.data()[i])));
+  LLM_CHECK_GT(shift, 1e-4);
+
+  // Параметры: смещение патча, таблица, три слияния; 12 на блок.
+  LLM_CHECK_EQ(encoder.parameters().size(),
+               static_cast<std::size_t>(3 * 12 + 2 + 1 + 6 + 2 * 6));
+}
+
+namespace {
+
+std::string vl3_json(const std::string& vision) {
+  return std::string(
+             "{\"architectures\":[\"Qwen3VLForConditionalGeneration\"],"
+             "\"model_type\":\"qwen3_vl\",\"image_token_id\":15,"
+             "\"video_token_id\":14,\"vision_start_token_id\":13,"
+             "\"vision_end_token_id\":12,\"tie_word_embeddings\":true,"
+             "\"vision_config\":") +
+         vision +
+         ",\"text_config\":{\"model_type\":\"qwen3_vl_text\","
+         "\"vocab_size\":16,\"hidden_size\":48,\"intermediate_size\":24,"
+         "\"num_hidden_layers\":2,\"num_attention_heads\":4,"
+         "\"num_key_value_heads\":2,\"head_dim\":12,"
+         "\"hidden_act\":\"silu\",\"rms_norm_eps\":1e-06,"
+         "\"attention_bias\":false,\"max_position_embeddings\":32768,"
+         "\"rope_parameters\":{\"rope_type\":\"default\","
+         "\"rope_theta\":5000000.0,\"mrope_interleaved\":true,"
+         "\"mrope_section\":[3,2,1]}}}";
+}
+
+const char* kVision3 =
+    "{\"model_type\":\"qwen3_vl\",\"depth\":3,\"hidden_size\":16,"
+    "\"hidden_act\":\"gelu_pytorch_tanh\",\"intermediate_size\":24,"
+    "\"num_heads\":2,\"in_channels\":3,\"patch_size\":2,"
+    "\"spatial_merge_size\":2,\"temporal_patch_size\":2,"
+    "\"out_hidden_size\":48,\"num_position_embeddings\":16,"
+    "\"deepstack_visual_indexes\":[0,2]}";
+
+}  // namespace
+
+LLM_TEST(Vision3Files, ConfigAndWeightsAreReadAndForeignTowersAreRefused) {
+  const llm::serialize::HfConfig config =
+      llm::serialize::parse_hf_config(vl3_json(kVision3), "vl3", 16);
+  LLM_CHECK(config.has_vision);
+  const VisionConfig& v = config.vision;
+  LLM_CHECK(v.family == llm::nn::VisionFamily::kQwen3Vl);
+  LLM_CHECK_EQ(v.embed_dim, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(v.hidden_size, static_cast<int64_t>(48));
+  LLM_CHECK_EQ(v.intermediate_size, static_cast<int64_t>(24));
+  LLM_CHECK_EQ(v.num_position_embeddings, static_cast<int64_t>(16));
+  LLM_CHECK(v.deepstack_indexes == std::vector<int64_t>({0, 2}));
+  LLM_CHECK(v.activation == llm::nn::VisionActivation::kGeluTanh);
+  LLM_CHECK_EQ(config.image_token_id, static_cast<int64_t>(15));
+  // Умолчания Qwen3VLVisionConfig, когда поля нет: 27 слоёв, 1152, патч 16.
+  const llm::serialize::HfConfig defaults = llm::serialize::parse_hf_config(
+      vl3_json("{\"deepstack_visual_indexes\":[8,16,24]}"), "vl3", 16);
+  LLM_CHECK_EQ(defaults.vision.depth, static_cast<int64_t>(27));
+  LLM_CHECK_EQ(defaults.vision.embed_dim, static_cast<int64_t>(1152));
+  LLM_CHECK_EQ(defaults.vision.patch_size, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(defaults.vision.num_position_embeddings,
+               static_cast<int64_t>(2304));
+  // Таблица не квадратная, блок DeepStack вне глубины или повторён — отказ.
+  std::string bad = kVision3;
+  bad.replace(bad.find("\"num_position_embeddings\":16"), 28,
+              "\"num_position_embeddings\":15");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(vl3_json(bad), "vl3", 16));
+  // 17 ближе всего к квадрату 16, но сам не квадрат.
+  bad = kVision3;
+  bad.replace(bad.find("\"num_position_embeddings\":16"), 28,
+              "\"num_position_embeddings\":17");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(vl3_json(bad), "vl3", 16));
+  bad = kVision3;
+  bad.replace(bad.find("[0,2]"), 5, "[0,3]");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(vl3_json(bad), "vl3", 16));
+  bad = kVision3;
+  bad.replace(bad.find("[0,2]"), 5, "[1,1]");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(vl3_json(bad), "vl3", 16));
+
+  // Веса: оба префикса, транспонирования, число тензоров.
+  for (int prefix_kind = 0; prefix_kind < 2; ++prefix_kind) {
+    const std::string prefix = prefix_kind == 0 ? "visual." : "model.visual.";
+    VisionEncoder source(v, 1);
+    std::vector<llm::serialize::NamedTensor> file;
+    int index = 0;
+    for (const llm::nn::VisionParameter& p : source.parameters()) {
+      const Tensor& shape_of = p.value->value();
+      std::vector<int64_t> dims;
+      if (p.flatten) {
+        dims = {shape_of.dim(1), v.in_channels, v.temporal_patch_size,
+                v.patch_size, v.patch_size};
+      } else if (p.transpose) {
+        dims = {shape_of.dim(1), shape_of.dim(0)};
+      } else {
+        for (int axis = 0; axis < shape_of.rank(); ++axis)
+          dims.push_back(shape_of.dim(axis));
+      }
+      llm::serialize::NamedTensor tensor;
+      tensor.name = prefix + p.name;
+      tensor.value = Tensor::zeros(llm::Shape(dims));
+      for (int64_t i = 0; i < tensor.value.numel(); ++i)
+        tensor.value.data()[i] =
+            static_cast<float>((index * 7919 + i * 31) % 1009) / 100.0f;
+      file.push_back(tensor);
+      ++index;
+    }
+    const std::string path = "/tmp/llm_vision3_weights.safetensors";
+    llm::serialize::write_safetensors(path, file);
+    VisionEncoder tower(v, 2);
+    LLM_CHECK_EQ(llm::serialize::import_vision_weights(
+                     llm::serialize::SafeTensors::load(path), &tower),
+                 static_cast<int64_t>(3 * 12 + 2 + 1 + 6 + 12));
+    index = 0;
+    for (const llm::nn::VisionParameter& p : tower.parameters()) {
+      const Tensor& got = p.value->value();
+      const Tensor& raw = file[static_cast<std::size_t>(index)].value;
+      if (p.flatten) {
+        for (int64_t e = 0; e < got.dim(1); ++e)
+          for (int64_t k = 0; k < got.dim(0); ++k)
+            LLM_CHECK_MSG(got.data()[k * got.dim(1) + e] ==
+                              raw.data()[e * got.dim(0) + k],
+                          p.name);
+      } else if (p.transpose) {
+        for (int64_t i = 0; i < got.dim(0); ++i)
+          for (int64_t o = 0; o < got.dim(1); ++o)
+            LLM_CHECK_MSG(got.data()[i * got.dim(1) + o] ==
+                              raw.data()[o * got.dim(0) + i],
+                          p.name);
+      } else {
+        for (int64_t i = 0; i < got.numel(); ++i)
+          LLM_CHECK_MSG(got.data()[i] == raw.data()[i], p.name);
+      }
+      ++index;
+    }
+    // Башня другого семейства из этого файла не читается.
+    VisionEncoder foreign(tiny_vision(llm::nn::VisionActivation::kQuickGelu),
+                          3);
+    LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
+        llm::serialize::SafeTensors::load(path), &foreign));
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Vision3Model, DeepStackIsAddedAfterItsLayerAtImagePositionsOnly) {
+  const llm::nn::ModelConfig config = image_text_config();  // два слоя
+  llm::nn::Model model(config, 41);
+  const std::vector<int32_t> ids = {1, 2, 15, 15, 15, 15, 4, 5, 6};
+  llm::Rng rng(77);
+  const auto features = [&](float scale) {
+    Tensor t = Tensor::zeros(llm::Shape({4, config.d_model}));
+    for (int64_t i = 0; i < t.numel(); ++i)
+      t.data()[i] = rng.normal(0.0f, scale);
+    return Var::constant(t);
+  };
+  llm::nn::ImageFeatures base;
+  base.positions = {2, 3, 4, 5};
+  base.features = features(1.0f);
+  const llm::autograd::NoGradGuard no_grad;
+  const Tensor plain =
+      model.forward_with_images(ids, 1, 9, base).value().contiguous();
+
+  // Нулевые признаки DeepStack ничего не меняют (побитово).
+  llm::nn::ImageFeatures zero = base;
+  zero.deepstack = {Var::constant(Tensor::zeros(base.features.shape())),
+                    Var::constant(Tensor::zeros(base.features.shape()))};
+  const Tensor same =
+      model.forward_with_images(ids, 1, 9, zero).value().contiguous();
+  for (int64_t i = 0; i < plain.numel(); ++i)
+    LLM_CHECK_MSG(same.data()[i] == plain.data()[i], "логит " << i);
+
+  const int64_t vocab = config.vocab_size;
+  // Признаки после ПОСЛЕДНЕГО слоя: дальше только нормировка и голова по
+  // строкам, поэтому меняются логиты на позициях изображения и больше нигде.
+  llm::nn::ImageFeatures last = base;
+  last.deepstack = {Var::constant(Tensor::zeros(base.features.shape())),
+                    features(0.5f)};
+  const Tensor after_last =
+      model.forward_with_images(ids, 1, 9, last).value().contiguous();
+  for (int64_t pos = 0; pos < 9; ++pos) {
+    double change = 0.0;
+    for (int64_t k = 0; k < vocab; ++k)
+      change = std::max(
+          change,
+          static_cast<double>(std::fabs(after_last.data()[pos * vocab + k] -
+                                        plain.data()[pos * vocab + k])));
+    if (pos >= 2 && pos <= 5) {
+      LLM_CHECK_MSG(change > 1e-4, "позиция " << pos << " не изменилась");
+    } else {
+      LLM_CHECK_MSG(change == 0.0,
+                    "позиция " << pos << " изменилась: " << change);
+    }
+  }
+  // Признаки после ПЕРВОГО слоя видит и второй слой: меняются и позиции после
+  // изображения, а до него — нет (причинность).
+  llm::nn::ImageFeatures first = base;
+  first.deepstack = {features(0.5f)};
+  const Tensor after_first =
+      model.forward_with_images(ids, 1, 9, first).value().contiguous();
+  double later = 0.0;
+  for (int64_t pos = 0; pos < 9; ++pos)
+    for (int64_t k = 0; k < vocab; ++k) {
+      const double change = std::fabs(after_first.data()[pos * vocab + k] -
+                                      plain.data()[pos * vocab + k]);
+      if (pos < 2) LLM_CHECK_MSG(change == 0.0, "до картинки: позиция " << pos);
+      if (pos >= 6) later = std::max(later, change);
+    }
+  LLM_CHECK_MSG(later > 1e-4, "текст после картинки не увидел DeepStack");
+}
+
+LLM_TEST(Vision3Model, GradientReachesEveryDeepStackLevelAndRefusalsHold) {
+  const llm::nn::ModelConfig config = image_text_config();
+  llm::nn::Model model(config, 42);
+  const std::vector<int32_t> ids = {1, 2, 15, 15, 15, 15, 4, 5, 6};
+  llm::nn::ImageFeatures images;
+  images.positions = {2, 3, 4, 5};
+  images.features = Var::leaf(random_tensor(llm::Shape({4, config.d_model}), 5),
+                              true, "features");
+  const Var level0 =
+      Var::leaf(random_tensor(llm::Shape({4, config.d_model}), 6, -0.5f, 0.5f),
+                true, "d0");
+  const Var level1 =
+      Var::leaf(random_tensor(llm::Shape({4, config.d_model}), 7, -0.5f, 0.5f),
+                true, "d1");
+  images.deepstack = {level0, level1};
+  llm::testing::weighted_sum(model.forward_with_images(ids, 1, 9, images), 9)
+      .backward();
+  for (const Var& leaf : {images.features, level0, level1}) {
+    const Tensor grad = leaf.grad();
+    LLM_CHECK(grad.defined());
+    double total = 0.0;
+    for (int64_t i = 0; i < grad.numel(); ++i)
+      total += std::fabs(grad.data()[i]);
+    LLM_CHECK_MSG(total > 0.0, "нулевой градиент");
+  }
+
+  // Уровней больше слоёв; не та форма уровня.
+  llm::nn::ImageFeatures too_many = images;
+  too_many.deepstack = {level0, level1, level1};
+  LLM_EXPECT_THROWS(model.forward_with_images(ids, 1, 9, too_many));
+  llm::nn::ImageFeatures wrong = images;
+  wrong.deepstack = {
+      Var::constant(Tensor::zeros(llm::Shape({3, config.d_model})))};
+  LLM_EXPECT_THROWS(model.forward_with_images(ids, 1, 9, wrong));
+}
+
+LLM_TEST(Vision3, NormalisationUsesTheConfiguredMeanAndSpread) {
+  VisionConfig config = tiny_vision3();
+  config.image_mean = {0.5f, 0.25f, 0.75f};
+  config.image_std = {0.5f, 0.125f, 0.25f};
+  Tensor image = Tensor::zeros(llm::Shape({3, 8, 8}));
+  for (int64_t i = 0; i < image.numel(); ++i)
+    image.data()[i] = static_cast<float>(i % 256);
+  VisionGrid grid;
+  const Tensor patches = llm::nn::patchify_image(image, config, &grid);
+  // Первый патч, значение (канал c, кадр 0, строка 0, столбец 0) лежит в
+  // изображении на (c, 0, 0): индекс c * 64.
+  for (int c = 0; c < 3; ++c) {
+    const float raw = static_cast<float>((c * 64) % 256);
+    const float want =
+        (raw * (1.0f / 255.0f) - config.image_mean[c]) / config.image_std[c];
+    LLM_CHECK_MSG(patches.data()[c * 8] == want, "канал " << c);
+  }
+  config.image_std = {0.5f, 0.0f, 0.25f};
+  LLM_EXPECT_THROWS(llm::nn::patchify_image(image, config, &grid));
+  config.image_std = {0.5f, 0.5f};
+  LLM_EXPECT_THROWS(llm::nn::patchify_image(image, config, &grid));
 }

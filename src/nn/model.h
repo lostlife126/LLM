@@ -314,9 +314,15 @@ constexpr int64_t kInt4OnlyMaxRows = 32;
 // d_model) в порядке появления заглушек, positions[i] — номер строки
 // плоского входа (batch * seq, в порядке «батч, позиция»), которую заменяет
 // features[i]. Позиции различны.
+//
+// deepstack — векторы DeepStack Qwen3-VL (_deepstack_process в
+// modeling_qwen3_vl.py): deepstack[i] — (m, d_model) в том же порядке, и после
+// слоя номер i они ПРИБАВЛЯЮТСЯ к скрытому состоянию на тех же позициях. Слоёв
+// не больше, чем у модели; пусто — как у Qwen2-VL и Qwen2.5-VL.
 struct ImageFeatures {
   std::vector<int32_t> positions;
   autograd::Var features;
+  std::vector<autograd::Var> deepstack;
 };
 
 class Linear {

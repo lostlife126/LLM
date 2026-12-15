@@ -1277,7 +1277,10 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       }
     }
   }
-  const bool vision_25 = outer_name == "qwen2_5_vl";
+  const bool vision_q3 = outer_name == "qwen3_vl";
+  // У Qwen2.5-VL и Qwen3-VL hidden_size в vision_config — ширина БАШНИ, а
+  // ширина языковой модели — out_hidden_size.
+  const bool vision_25 = outer_name == "qwen2_5_vl" || vision_q3;
   const JsonValue vision_json = (outer_name == "qwen2_vl" || vision_25)
                                     ? file_root.find("vision_config")
                                     : JsonValue();
@@ -1285,7 +1288,16 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     LLM_CHECK_MSG(vision_json.is_object(),
                   origin << ": vision_config не объект");
     nn::VisionConfig& v = result.vision;
-    if (vision_25) {
+    if (vision_q3) {
+      // Qwen3VLVisionConfig (configuration_qwen3_vl.py): свои умолчания.
+      v.family = nn::VisionFamily::kQwen3Vl;
+      v.activation = nn::VisionActivation::kGeluTanh;
+      v.depth = 27;
+      v.embed_dim = 1152;
+      v.hidden_size = 3584;
+      v.intermediate_size = 4304;
+      v.patch_size = 16;
+    } else if (vision_25) {
       // Qwen2_5_VLVisionConfig (configuration_qwen2_5_vl.py): у башни свои
       // умолчания, и ширина башни зовётся hidden_size, а ширина языковой модели
       // — out_hidden_size.
@@ -1311,9 +1323,16 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
         v.hidden_size = value.integer();
       else if (name == "intermediate_size" && vision_25)
         v.intermediate_size = value.integer();
-      else if (name == "window_size" && vision_25)
+      else if (name == "num_position_embeddings" && vision_q3)
+        v.num_position_embeddings = value.integer();
+      else if (name == "deepstack_visual_indexes" && vision_q3) {
+        v.deepstack_indexes.clear();
+        for (std::size_t k = 0; k < value.size(); ++k) {
+          v.deepstack_indexes.push_back(value.at(k).integer());
+        }
+      } else if (name == "window_size" && vision_25 && !vision_q3)
         v.window_size = value.integer();
-      else if (name == "fullatt_block_indexes" && vision_25) {
+      else if (name == "fullatt_block_indexes" && vision_25 && !vision_q3) {
         v.fullatt_blocks.clear();
         for (std::size_t k = 0; k < value.size(); ++k) {
           v.fullatt_blocks.push_back(value.at(k).integer());

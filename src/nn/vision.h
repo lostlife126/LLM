@@ -53,8 +53,13 @@ enum class VisionActivation {
 // везде по кадрам. Qwen2.5-VL (Qwen2_5_VisionTransformerPretrainedModel):
 // RMSNorm, MLP gate/up/down со смещениями и активацией на вентиле, внимание
 // ОКНАМИ во всех блоках, кроме перечисленных в fullatt_blocks, где оно по
-// кадрам.
-enum class VisionFamily { kQwen2Vl, kQwen25Vl };
+// кадрам. Qwen3-VL (Qwen3VLVisionModel): как Qwen2-VL (LayerNorm,
+// fc1-активация- fc2, внимание по кадрам), но патч-эмбеддинг со смещением, к
+// нему прибавляется обучаемая таблица позиций, билинейно растянутая на сетку
+// изображения, и из блоков с номерами deepstack_indexes снимаются
+// ДОПОЛНИТЕЛЬНЫЕ признаки (DeepStack), которые модель прибавляет к скрытому
+// состоянию первых слоёв.
+enum class VisionFamily { kQwen2Vl, kQwen25Vl, kQwen3Vl };
 
 struct VisionConfig {
   VisionFamily family = VisionFamily::kQwen2Vl;
@@ -83,11 +88,21 @@ struct VisionConfig {
   int64_t intermediate_size = 3420;
   int64_t window_size = 112;
   std::vector<int64_t> fullatt_blocks = {7, 15, 23, 31};
+  // Только Qwen3-VL: intermediate_size (ширина fc1; общая с Qwen2.5-VL),
+  // размер обучаемой таблицы позиций (квадратная сетка со стороной
+  // sqrt(num_position_embeddings)) и блоки, с которых снимается DeepStack.
+  int64_t num_position_embeddings = 2304;
+  std::vector<int64_t> deepstack_indexes = {8, 16, 24};
+  // Нормировка пикселей. По умолчанию CLIP (OPENAI_CLIP_MEAN/STD из
+  // utils/constants.py, прочитано); у Qwen3-VL значения лежат в
+  // preprocessor_config.json, которого мы не читали, — их задаёт вызывающий.
+  std::vector<float> image_mean = {0.48145466f, 0.4578275f, 0.40821073f};
+  std::vector<float> image_std = {0.26862954f, 0.26130258f, 0.27577711f};
 
   int64_t head_dim() const { return embed_dim / num_heads; }
   int64_t mlp_hidden() const {
-    return family == VisionFamily::kQwen25Vl ? intermediate_size
-                                             : embed_dim * mlp_ratio;
+    return family == VisionFamily::kQwen2Vl ? embed_dim * mlp_ratio
+                                            : intermediate_size;
   }
   // Сторона окна в блоках слияния: window_size // merge // patch.
   int64_t window_blocks() const {
@@ -122,6 +137,25 @@ struct VisionBlock {
   autograd::Var down_weight, down_bias;  // (mlp, E), (E)
 };
 
+// Слияние: LayerNorm, склейка, fc1, точный GELU, fc2. Основное у всех семейств,
+// у Qwen3-VL ещё по одному на уровень DeepStack — с нормировкой уже ПОСЛЕ
+// склейки (use_postshuffle_norm), то есть по m^2 E значений.
+struct VisionMerger {
+  autograd::Var norm_weight, norm_bias;
+  autograd::Var fc1_weight, fc1_bias;  // (m^2 E, m^2 E)
+  autograd::Var fc2_weight, fc2_bias;  // (m^2 E, hidden)
+};
+
+// Растяжение обучаемой квадратной таблицы позиций (side x side) на сетки
+// (get_vision_interpolation_indices_and_weights, билинейно, align_corners):
+// для каждого патча в порядке блоков слияния четыре строки таблицы и их веса.
+// indices — по четыре на патч (индекс строки таблицы), weights — по четыре.
+// Кадры видео повторяют одну и ту же раскладку.
+void vision_position_interpolation(const std::vector<VisionGrid>& grids,
+                                   int64_t side, int64_t merge_size,
+                                   std::vector<int32_t>* indices,
+                                   std::vector<float>* weights);
+
 // Окна внимания Qwen2.5-VL (get_vision_window_index из vision_utils.py).
 // index — перестановка БЛОКОВ СЛИЯНИЯ: новый j-й блок — старый index[j]; окна
 // идут подряд, внутри окна блоки по строкам. cu_tokens — границы окон В ПАТЧАХ
@@ -152,8 +186,12 @@ class VisionEncoder {
 
   // patches — (N, patch_dim), N = сумма patches() по сеткам, в порядке
   // блоков слияния внутри кадра; результат — (N / m^2, hidden_size).
+  // deepstack (необязательный) получает признаки DeepStack Qwen3-VL — по одному
+  // (N / m^2, hidden_size) на номер из deepstack_indexes; у других семейств
+  // остаётся пустым.
   autograd::Var forward(const Tensor& patches,
-                        const std::vector<VisionGrid>& grids) const;
+                        const std::vector<VisionGrid>& grids,
+                        std::vector<autograd::Var>* deepstack = nullptr) const;
 
   // Все параметры под именами HF без приставки: patch_embed.proj.weight,
   // blocks.N.attn.qkv.weight, merger.mlp.0.weight и т. д.
@@ -167,11 +205,12 @@ class VisionEncoder {
   autograd::Var activate(const autograd::Var& input) const;
 
   VisionConfig config_;
-  autograd::Var patch_weight_;  // (C*T*P*P, E), без смещения
+  autograd::Var patch_weight_;  // (C*T*P*P, E)
+  autograd::Var patch_bias_;    // только Qwen3-VL
+  autograd::Var pos_embed_;  // только Qwen3-VL: (num_position_embeddings, E)
   std::vector<VisionBlock> blocks_;
-  autograd::Var merger_norm_weight_, merger_norm_bias_;
-  autograd::Var merger_fc1_weight_, merger_fc1_bias_;  // (m^2 E, m^2 E)
-  autograd::Var merger_fc2_weight_, merger_fc2_bias_;  // (m^2 E, hidden)
+  VisionMerger merger_;
+  std::vector<VisionMerger> deepstack_mergers_;  // только Qwen3-VL
 };
 
 // --- Подготовка изображения (image_processing_qwen2_vl.py) ---

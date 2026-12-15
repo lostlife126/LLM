@@ -3189,6 +3189,17 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
         kept.push_back(static_cast<int32_t>(i));
       }
     }
+    LLM_CHECK_MSG(
+        static_cast<int64_t>(images->deepstack.size()) <= config_.n_layers,
+        "уровней DeepStack " << images->deepstack.size()
+                             << " больше слоёв модели " << config_.n_layers);
+    for (std::size_t i = 0; i < images->deepstack.size(); ++i) {
+      LLM_CHECK_MSG(images->deepstack[i].shape() == images->features.shape(),
+                    "уровень DeepStack " << i << " формы "
+                                         << images->deepstack[i].shape()
+                                         << ", а векторов изображения "
+                                         << images->features.shape());
+    }
     const Var flat = autograd::reshape(hidden, Shape({rows, config_.d_model}));
     hidden = autograd::reshape(
         autograd::combine_rows(
@@ -3217,6 +3228,16 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     static_cast<int64_t>(layer), stats, trace,
                                     mrope, index_trace);
+    // DeepStack: после первых слоёв к строкам изображения прибавляются
+    // признаки промежуточных слоёв башни.
+    if (images != nullptr && layer < images->deepstack.size()) {
+      const int64_t rows = batch * seq;
+      const Var spread =
+          autograd::reshape(autograd::combine_rows({images->deepstack[layer]},
+                                                   {images->positions}, rows),
+                            Shape({batch, seq, config_.d_model}));
+      hidden = autograd::add(hidden, spread);
+    }
   }
   // Длина кэша сдвигается один раз, после всех слоёв: они дописывают один и
   // тот же блок позиций, и сдвиг внутри цикла сбил бы отсчёт для следующего

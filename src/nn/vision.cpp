@@ -64,6 +64,33 @@ void VisionConfig::validate() const {
                           << " не делится на четыре: осевой поворот по двум "
                              "осям требует head_dim % 4 == 0");
   LLM_CHECK_MSG(rope_theta > 1.0, "основание поворота " << rope_theta);
+  if (family == VisionFamily::kQwen3Vl) {
+    LLM_CHECK_MSG(intermediate_size >= 1,
+                  "intermediate_size " << intermediate_size);
+    const int64_t side = static_cast<int64_t>(
+        std::llround(std::sqrt(static_cast<double>(num_position_embeddings))));
+    LLM_CHECK_MSG(side >= 1 && side * side == num_position_embeddings,
+                  "num_position_embeddings "
+                      << num_position_embeddings
+                      << " не квадрат: таблица позиций "
+                         "должна быть квадратной сеткой");
+    for (std::size_t i = 0; i < deepstack_indexes.size(); ++i) {
+      LLM_CHECK_MSG(deepstack_indexes[i] >= 0 && deepstack_indexes[i] < depth,
+                    "deepstack_visual_indexes: блок " << deepstack_indexes[i]
+                                                      << " вне 0.." << depth);
+      for (std::size_t j = 0; j < i; ++j) {
+        LLM_CHECK_MSG(
+            deepstack_indexes[i] != deepstack_indexes[j],
+            "deepstack_visual_indexes повторяет блок " << deepstack_indexes[i]);
+      }
+    }
+  }
+  LLM_CHECK_MSG(image_mean.size() == 3 && image_std.size() == 3,
+                "image_mean и image_std — по три числа");
+  for (int i = 0; i < 3; ++i) {
+    LLM_CHECK_MSG(image_std[static_cast<std::size_t>(i)] > 0.0f,
+                  "image_std должен быть положительным");
+  }
   if (family == VisionFamily::kQwen25Vl) {
     LLM_CHECK_MSG(intermediate_size >= 1,
                   "intermediate_size " << intermediate_size);
@@ -131,6 +158,12 @@ VisionEncoder::VisionEncoder(const VisionConfig& config, uint64_t seed)
   Rng rng(seed);
   const int64_t e = config_.embed_dim;
   patch_weight_ = weight(Shape({config_.patch_dim(), e}), &rng, "patch");
+  const bool q3 = config_.family == VisionFamily::kQwen3Vl;
+  if (q3) {
+    patch_bias_ = zeros(e, "patch.bias");
+    pos_embed_ =
+        weight(Shape({config_.num_position_embeddings, e}), &rng, "pos_embed");
+  }
   for (int64_t i = 0; i < config_.depth; ++i) {
     VisionBlock b;
     const bool gated = config_.family == VisionFamily::kQwen25Vl;
@@ -160,15 +193,25 @@ VisionEncoder::VisionEncoder(const VisionConfig& config, uint64_t seed)
   }
   const int64_t merged =
       e * config_.spatial_merge_size * config_.spatial_merge_size;
-  merger_norm_weight_ = ones(e, "merger.ln_q.weight");
-  if (config_.family == VisionFamily::kQwen2Vl) {
-    merger_norm_bias_ = zeros(e, "merger.ln_q.bias");
+  const auto make_merger = [&](int64_t norm_width) {
+    VisionMerger m;
+    m.norm_weight = ones(norm_width, "merger.norm.weight");
+    if (config_.family != VisionFamily::kQwen25Vl) {
+      m.norm_bias = zeros(norm_width, "merger.norm.bias");
+    }
+    m.fc1_weight = weight(Shape({merged, merged}), &rng, "merger.fc1");
+    m.fc1_bias = zeros(merged, "merger.fc1.bias");
+    m.fc2_weight =
+        weight(Shape({merged, config_.hidden_size}), &rng, "merger.fc2");
+    m.fc2_bias = zeros(config_.hidden_size, "merger.fc2.bias");
+    return m;
+  };
+  merger_ = make_merger(e);
+  if (q3) {
+    for (std::size_t i = 0; i < config_.deepstack_indexes.size(); ++i) {
+      deepstack_mergers_.push_back(make_merger(merged));
+    }
   }
-  merger_fc1_weight_ = weight(Shape({merged, merged}), &rng, "merger.fc1");
-  merger_fc1_bias_ = zeros(merged, "merger.fc1.bias");
-  merger_fc2_weight_ =
-      weight(Shape({merged, config_.hidden_size}), &rng, "merger.fc2");
-  merger_fc2_bias_ = zeros(config_.hidden_size, "merger.fc2.bias");
 }
 
 std::vector<VisionParameter> VisionEncoder::parameters() {
@@ -182,7 +225,12 @@ std::vector<VisionParameter> VisionEncoder::parameters() {
     p.flatten = flatten;
     out.push_back(p);
   };
+  const bool q3 = config_.family == VisionFamily::kQwen3Vl;
   add("patch_embed.proj.weight", &patch_weight_, true, true);
+  if (q3) {
+    add("patch_embed.proj.bias", &patch_bias_);
+    add("pos_embed.weight", &pos_embed_);
+  }
   for (std::size_t i = 0; i < blocks_.size(); ++i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
     VisionBlock& b = blocks_[i];
@@ -203,20 +251,34 @@ std::vector<VisionParameter> VisionEncoder::parameters() {
       add(p + "mlp.down_proj.weight", &b.down_weight, true);
       add(p + "mlp.down_proj.bias", &b.down_bias);
     } else {
-      add(p + "mlp.fc1.weight", &b.fc1_weight, true);
-      add(p + "mlp.fc1.bias", &b.fc1_bias);
-      add(p + "mlp.fc2.weight", &b.fc2_weight, true);
-      add(p + "mlp.fc2.bias", &b.fc2_bias);
+      // У Qwen3-VL линейные слои MLP зовутся linear_fc1/linear_fc2.
+      const std::string mlp = q3 ? "mlp.linear_fc" : "mlp.fc";
+      add(p + mlp + "1.weight", &b.fc1_weight, true);
+      add(p + mlp + "1.bias", &b.fc1_bias);
+      add(p + mlp + "2.weight", &b.fc2_weight, true);
+      add(p + mlp + "2.bias", &b.fc2_bias);
     }
   }
-  add("merger.ln_q.weight", &merger_norm_weight_);
-  if (config_.family == VisionFamily::kQwen2Vl) {
-    add("merger.ln_q.bias", &merger_norm_bias_);
+  const auto add_merger = [&](const std::string& prefix, VisionMerger* m) {
+    // Qwen2-VL и Qwen2.5-VL: ln_q и Sequential mlp.0/mlp.2; Qwen3-VL: norm,
+    // linear_fc1, linear_fc2.
+    const std::string norm = q3 ? prefix + "norm" : prefix + "ln_q";
+    const std::string first = q3 ? prefix + "linear_fc1" : prefix + "mlp.0";
+    const std::string second = q3 ? prefix + "linear_fc2" : prefix + "mlp.2";
+    add(norm + ".weight", &m->norm_weight);
+    if (config_.family != VisionFamily::kQwen25Vl) {
+      add(norm + ".bias", &m->norm_bias);
+    }
+    add(first + ".weight", &m->fc1_weight, true);
+    add(first + ".bias", &m->fc1_bias);
+    add(second + ".weight", &m->fc2_weight, true);
+    add(second + ".bias", &m->fc2_bias);
+  };
+  add_merger("merger.", &merger_);
+  for (std::size_t i = 0; i < deepstack_mergers_.size(); ++i) {
+    add_merger("deepstack_merger_list." + std::to_string(i) + ".",
+               &deepstack_mergers_[i]);
   }
-  add("merger.mlp.0.weight", &merger_fc1_weight_, true);
-  add("merger.mlp.0.bias", &merger_fc1_bias_);
-  add("merger.mlp.2.weight", &merger_fc2_weight_, true);
-  add("merger.mlp.2.bias", &merger_fc2_bias_);
   return out;
 }
 
@@ -293,8 +355,70 @@ void VisionEncoder::rope_tables(const std::vector<VisionGrid>& grids,
   }
 }
 
+void vision_position_interpolation(const std::vector<VisionGrid>& grids,
+                                   int64_t side, int64_t merge_size,
+                                   std::vector<int32_t>* indices,
+                                   std::vector<float>* weights) {
+  LLM_CHECK_MSG(side >= 1 && merge_size >= 1,
+                "side " << side << ", merge " << merge_size);
+  indices->clear();
+  weights->clear();
+  // Одна ось: src = index * (side - 1) / max(size - 1, 1) в float
+  // (align_corners = True у _interpolation_axis_taps_weights), два отвода floor
+  // и floor + 1, зажатые в таблицу, вес 1 - |src - floor - смещение|.
+  const auto axis = [&](int64_t index, int64_t size, int32_t taps[2],
+                        float w[2]) {
+    const float src = static_cast<float>(index) * static_cast<float>(side - 1) /
+                      static_cast<float>(std::max<int64_t>(size - 1, 1));
+    const float floor_value = std::floor(src);
+    for (int k = 0; k < 2; ++k) {
+      const int64_t raw = static_cast<int64_t>(floor_value) + k;
+      taps[k] =
+          static_cast<int32_t>(std::min(std::max<int64_t>(raw, 0), side - 1));
+      const float distance =
+          std::fabs(src - floor_value - static_cast<float>(k));
+      w[k] = std::max(1.0f - distance, 0.0f);
+    }
+  };
+  for (std::size_t g = 0; g < grids.size(); ++g) {
+    const VisionGrid& grid = grids[g];
+    LLM_CHECK_MSG(grid.t >= 1 && grid.h >= 1 && grid.w >= 1 &&
+                      grid.h % merge_size == 0 && grid.w % merge_size == 0,
+                  "сетка " << grid.t << "x" << grid.h << "x" << grid.w
+                           << " не делится на блок слияния " << merge_size);
+    for (int64_t t = 0; t < grid.t; ++t) {
+      for (int64_t by = 0; by < grid.h / merge_size; ++by) {
+        for (int64_t bx = 0; bx < grid.w / merge_size; ++bx) {
+          for (int64_t iy = 0; iy < merge_size; ++iy) {
+            for (int64_t ix = 0; ix < merge_size; ++ix) {
+              int32_t h_taps[2];
+              int32_t w_taps[2];
+              float h_weights[2];
+              float w_weights[2];
+              axis(by * merge_size + iy, grid.h, h_taps, h_weights);
+              axis(bx * merge_size + ix, grid.w, w_taps, w_weights);
+              // Внешнее произведение отводов: строка таблицы h * side + w.
+              for (int i = 0; i < 2; ++i) {
+                for (int j = 0; j < 2; ++j) {
+                  indices->push_back(
+                      static_cast<int32_t>(h_taps[i] * side + w_taps[j]));
+                  weights->push_back(h_weights[i] * w_weights[j]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 Var VisionEncoder::forward(const Tensor& patches,
-                           const std::vector<VisionGrid>& grids) const {
+                           const std::vector<VisionGrid>& grids,
+                           std::vector<Var>* deepstack) const {
+  if (deepstack != nullptr) {
+    deepstack->clear();
+  }
   const int64_t e = config_.embed_dim;
   const int64_t heads = config_.num_heads;
   const int64_t d = config_.head_dim();
@@ -359,6 +483,37 @@ Var VisionEncoder::forward(const Tensor& patches,
   }
 
   Var x = autograd::matmul(Var::constant(patches), patch_weight_);
+  const bool q3 = config_.family == VisionFamily::kQwen3Vl;
+  if (q3) {
+    // Conv3d со смещением, затем обучаемые позиции, растянутые на сетку:
+    // sum_k таблица[индекс_k] * вес_k по четырём отводам.
+    x = autograd::add(x, patch_bias_);
+    const int64_t side = static_cast<int64_t>(std::llround(
+        std::sqrt(static_cast<double>(config_.num_position_embeddings))));
+    std::vector<int32_t> indices;
+    std::vector<float> weights;
+    vision_position_interpolation(grids, side, config_.spatial_merge_size,
+                                  &indices, &weights);
+    Var positions;
+    for (int tap = 0; tap < 4; ++tap) {
+      std::vector<int32_t> ids(static_cast<std::size_t>(total));
+      Tensor w = Tensor::zeros(Shape({total, 1}));
+      for (int64_t i = 0; i < total; ++i) {
+        ids[static_cast<std::size_t>(i)] =
+            indices[static_cast<std::size_t>(i * 4 + tap)];
+        w.data()[i] = weights[static_cast<std::size_t>(i * 4 + tap)];
+      }
+      const Var term =
+          autograd::mul(autograd::embedding(pos_embed_, ids), Var::constant(w));
+      positions = tap == 0 ? term : autograd::add(positions, term);
+    }
+    x = autograd::add(x, positions);
+  }
+  // Хвост слияния: fc1, точный GELU, fc2 (после склейки и нормировки).
+  const auto merge_tail = [&](const Var& glued, const VisionMerger& m) {
+    return affine(autograd::gelu_exact(affine(glued, m.fc1_weight, m.fc1_bias)),
+                  m.fc2_weight, m.fc2_bias);
+  };
   if (windowed) {
     x = autograd::take_rows(x, row_order);
   }
@@ -425,13 +580,25 @@ Var VisionEncoder::forward(const Tensor& patches,
       x = autograd::add(x, affine(activate(affine(n, b.fc1_weight, b.fc1_bias)),
                                   b.fc2_weight, b.fc2_bias));
     }
+    // DeepStack: после блока из списка его выход проходит своё слияние, где
+    // нормировка стоит ПОСЛЕ склейки (use_postshuffle_norm).
+    if (q3 && deepstack != nullptr) {
+      for (std::size_t k = 0; k < config_.deepstack_indexes.size(); ++k) {
+        if (config_.deepstack_indexes[k] == static_cast<int64_t>(i)) {
+          const VisionMerger& m = deepstack_mergers_[k];
+          const Var glued = autograd::reshape(x, Shape({total / m2, e * m2}));
+          deepstack->push_back(merge_tail(
+              autograd::layer_norm(glued, m.norm_weight, m.norm_bias, 1e-6f),
+              m));
+        }
+      }
+    }
   }
 
-  const Var normed = normalize(x, merger_norm_weight_, merger_norm_bias_);
-  const Var merged = autograd::reshape(normed, Shape({total / m2, e * m2}));
-  const Var out = affine(autograd::gelu_exact(affine(merged, merger_fc1_weight_,
-                                                     merger_fc1_bias_)),
-                         merger_fc2_weight_, merger_fc2_bias_);
+  // Основное слияние: нормировка ДО склейки, по ширине башни.
+  const Var normed = normalize(x, merger_.norm_weight, merger_.norm_bias);
+  const Var out = merge_tail(
+      autograd::reshape(normed, Shape({total / m2, e * m2})), merger_);
   return windowed ? autograd::take_rows(out, restore) : out;
 }
 
@@ -495,8 +662,10 @@ Tensor patchify_image(const Tensor& pixels, const VisionConfig& config,
                               "растянуто до нужного размера");
   const int64_t gh = height / p;
   const int64_t gw = width / p;
-  const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
-  const float stddev[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  LLM_CHECK_MSG(config.image_mean.size() == 3 && config.image_std.size() == 3,
+                "нормировке нужно три среднего и три разброса");
+  const float* const mean = config.image_mean.data();
+  const float* const stddev = config.image_std.data();
   const Tensor dense = pixels.contiguous();
   const int64_t t = config.temporal_patch_size;
   Tensor out = Tensor::uninitialized(Shape({gh * gw, config.patch_dim()}));
