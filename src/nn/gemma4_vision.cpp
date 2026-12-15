@@ -345,6 +345,27 @@ Var Gemma4VisionEncoder::encode(const Tensor& patches,
   return out;
 }
 
+Var Gemma4VisionEncoder::encode_frames(
+    const std::vector<Tensor>& patches,
+    const std::vector<std::vector<int32_t>>& positions,
+    std::vector<int64_t>* frame_counts) const {
+  LLM_CHECK_MSG(
+      !patches.empty() && patches.size() == positions.size(),
+      "кадров " << patches.size() << ", позиций для " << positions.size());
+  std::vector<Var> parts;
+  if (frame_counts != nullptr) {
+    frame_counts->clear();
+  }
+  for (std::size_t f = 0; f < patches.size(); ++f) {
+    const Var rows = encode(patches[f], positions[f]);
+    parts.push_back(rows);
+    if (frame_counts != nullptr) {
+      frame_counts->push_back(rows.shape().dim(0));
+    }
+  }
+  return parts.size() == 1 ? parts[0] : autograd::cat(parts, 0);
+}
+
 Var Gemma4VisionEncoder::embed(const Var& hidden) const {
   // Gemma4MultimodalEmbedder: RMSNorm без веса, затем матрица.
   const Var unit =

@@ -84,6 +84,15 @@ class Gemma4VisionEncoder {
                        const std::vector<int32_t>& positions,
                        std::vector<int64_t>* cells = nullptr) const;
 
+  // Видео (get_video_features): кадры кодируются каждый как отдельная картинка
+  // (у них кадры всех роликов лежат подряд по оси кадров), строки признаков
+  // склеиваются в порядке кадров; frame_counts получает число строк каждого
+  // кадра. Каждый кадр — (patches, positions) в смысле encode.
+  autograd::Var encode_frames(
+      const std::vector<Tensor>& patches,
+      const std::vector<std::vector<int32_t>>& positions,
+      std::vector<int64_t>* frame_counts = nullptr) const;
+
   // Мягкие признаки башни -> ширина языковой модели.
   autograd::Var embed(const autograd::Var& hidden) const;
 

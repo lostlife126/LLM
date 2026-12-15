@@ -113,6 +113,7 @@ add_library(llm_core
   src/nn/siglip.cpp
   src/nn/gemma3n_audio.cpp
   src/nn/gemma4_audio.cpp
+  src/nn/gemma4_inputs.cpp
   src/nn/gemma4_vision.cpp
   src/nn/gemma3n_inputs.cpp
   src/nn/mobilenet_v5.cpp
@@ -235,6 +236,7 @@ add_executable(llm_tests
   tests/test_gemma3n.cpp
   tests/test_gemma4.cpp
   tests/test_gemma4_audio.cpp
+  tests/test_gemma4_inputs.cpp
   tests/test_gemma4_vision.cpp
   tests/test_dropout.cpp
   tests/test_elementwise.cpp
