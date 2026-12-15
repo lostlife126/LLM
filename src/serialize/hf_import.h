@@ -33,6 +33,7 @@
 
 #include "nn/deepseek_vl.h"
 #include "nn/gemma3n_audio.h"
+#include "nn/gemma4_audio.h"
 #include "nn/gemma4_vision.h"
 #include "nn/mobilenet_v5.h"
 #include "nn/model.h"
@@ -147,6 +148,16 @@ int64_t import_gemma3n_vision_weights(const SafeTensors& file,
 // тензоров.
 int64_t import_gemma4_vision_weights(const SafeTensors& file,
                                      nn::Gemma4VisionEncoder* encoder);
+
+// Веса звуковой башни Gemma 4: башня под model.audio_tower. и проектор
+// model.embed_audio. (источник имён — modeling_gemma4.py). Ядро свёртки
+// сводится в раскладку im2col, depthwise Conv1d (E, 1, K) — в (E, K), матрицы
+// линейных слоёв (в том числе <имя>.linear.weight у ограничиваемых) и
+// output_proj.weight транспонируются, границы ограничения и веса нормировок
+// читаются как есть. Отказ, если тензора нет или форма не та. Возвращает число
+// прочитанных тензоров.
+int64_t import_gemma4_audio_weights(const SafeTensors& file,
+                                    nn::Gemma4AudioEncoder* encoder);
 
 // Веса зрительной части DeepSeek-VL: башня SigLIP под model.vision_model.
 // (либо model.vision_model.vision_model. у прежней выкладки), выравниватель

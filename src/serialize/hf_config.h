@@ -20,6 +20,7 @@
 
 #include "nn/config.h"
 #include "nn/deepseek_vl.h"
+#include "nn/gemma4_audio.h"
 #include "nn/gemma4_vision.h"
 #include "nn/siglip.h"
 #include "nn/vision.h"
@@ -109,6 +110,14 @@ struct HfConfig {
   // boi_token_id и eoi_token_id.
   bool has_gemma4_vision = false;
   nn::Gemma4VisionConfig gemma4_vision;
+  // Звуковая башня Gemma 4 (audio_config); text_hidden берётся у текстовой
+  // части. audio_token_id — заглушка, boa/eoa — начало и конец звука (-1, если
+  // поля нет).
+  bool has_gemma4_audio = false;
+  nn::Gemma4AudioConfig gemma4_audio;
+  int64_t audio_token_id = -1;
+  int64_t audio_start_token_id = -1;
+  int64_t audio_end_token_id = -1;
   int64_t image_token_id = -1;
   int64_t video_token_id = -1;
   int64_t vision_start_token_id = -1;

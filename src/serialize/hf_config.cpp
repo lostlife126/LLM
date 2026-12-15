@@ -1689,6 +1689,75 @@ void parse_gemma4_vision(const JsonValue& vision, const std::string& origin,
   result->has_gemma4_vision = true;
 }
 
+// Описание звуковой башни: audio_config с полями Gemma4AudioConfig
+// (configuration_gemma4.py, прочитан); пропущенные поля берут умолчания класса.
+void parse_gemma4_audio(const JsonValue& audio, const std::string& origin,
+                        HfConfig* result) {
+  LLM_CHECK_MSG(audio.is_object(), origin << ": audio_config не объект");
+  nn::Gemma4AudioConfig& c = result->gemma4_audio;
+  c = nn::Gemma4AudioConfig();
+  const auto integer = [&](const char* name, int64_t* target) {
+    const JsonValue value = audio.find(name);
+    if (given(value)) *target = value.integer();
+  };
+  const auto real = [&](const char* name, float* target) {
+    const JsonValue value = audio.find(name);
+    if (given(value)) *target = static_cast<float>(value.number());
+  };
+  integer("hidden_size", &c.hidden_size);
+  integer("num_hidden_layers", &c.num_hidden_layers);
+  integer("num_attention_heads", &c.num_attention_heads);
+  integer("conv_kernel_size", &c.conv_kernel_size);
+  integer("attention_chunk_size", &c.attention_chunk_size);
+  integer("attention_context_left", &c.attention_context_left);
+  integer("attention_context_right", &c.attention_context_right);
+  integer("output_proj_dims", &c.output_proj_dims);
+  real("residual_weight", &c.residual_weight);
+  real("attention_logit_cap", &c.attention_logit_cap);
+  real("attention_invalid_logits_value", &c.attention_invalid_logits_value);
+  real("rms_norm_eps", &c.rms_norm_eps);
+  real("gradient_clipping", &c.gradient_clipping);
+  const JsonValue clipped = audio.find("use_clipped_linears");
+  if (given(clipped)) c.use_clipped_linears = truthy(clipped);
+  const JsonValue channels = audio.find("subsampling_conv_channels");
+  if (given(channels)) {
+    LLM_CHECK_MSG(channels.is_array() && channels.size() == 2,
+                  origin << ": subsampling_conv_channels не список из двух");
+    c.subsampling_conv_channels[0] = channels.at(0).integer();
+    c.subsampling_conv_channels[1] = channels.at(1).integer();
+  }
+  const JsonValue activation = audio.find("hidden_act");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "silu",
+                origin << ": audio_config.hidden_act=\"" << activation.text()
+                       << "\", а у нас SiLU");
+  static const char* const handled[] = {"model_type",
+                                        "hidden_size",
+                                        "num_hidden_layers",
+                                        "num_attention_heads",
+                                        "hidden_act",
+                                        "subsampling_conv_channels",
+                                        "conv_kernel_size",
+                                        "residual_weight",
+                                        "attention_chunk_size",
+                                        "attention_context_left",
+                                        "attention_context_right",
+                                        "attention_logit_cap",
+                                        "attention_invalid_logits_value",
+                                        "use_clipped_linears",
+                                        "rms_norm_eps",
+                                        "gradient_clipping",
+                                        "output_proj_dims",
+                                        "initializer_range"};
+  for (std::size_t i = 0; i < audio.size(); ++i) {
+    const std::string name = audio.key_at(i);
+    bool known = is_harmless(name);
+    for (const char* h : handled) known = known || name == h;
+    LLM_CHECK_MSG(known, origin << ": в audio_config поле \"" << name
+                                << "\", смысл которого нам неизвестен");
+  }
+  result->has_gemma4_audio = true;
+}
+
 // --- Gemma 4 (текст, плотные варианты) ---
 //
 // Источник — configuration_gemma4.py и modeling_gemma4.py (прочитаны);
@@ -1740,9 +1809,16 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
     result.video_token_id = token("video_token_id");
     result.vision_start_token_id = token("boi_token_id");
     result.vision_end_token_id = token("eoi_token_id");
+    result.audio_token_id = token("audio_token_id");
+    result.audio_start_token_id = token("boa_token_id");
+    result.audio_end_token_id = token("eoa_token_index");
     const JsonValue vision = file_root.find("vision_config");
     if (given(vision)) {
       parse_gemma4_vision(vision, origin, &result);
+    }
+    const JsonValue audio = file_root.find("audio_config");
+    if (given(audio)) {
+      parse_gemma4_audio(audio, origin, &result);
     }
   }
 
@@ -1984,6 +2060,10 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   if (result.has_gemma4_vision) {
     result.gemma4_vision.text_hidden = model.d_model;
     result.gemma4_vision.validate();
+  }
+  if (result.has_gemma4_audio) {
+    result.gemma4_audio.text_hidden = model.d_model;
+    result.gemma4_audio.validate();
   }
   return result;
 }

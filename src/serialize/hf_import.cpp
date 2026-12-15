@@ -2882,6 +2882,25 @@ int64_t import_gemma3n_audio_weights(const SafeTensors& file,
   return used;
 }
 
+int64_t import_gemma4_audio_weights(const SafeTensors& file,
+                                    nn::Gemma4AudioEncoder* encoder) {
+  LLM_CHECK(encoder != nullptr);
+  int64_t used = 0;
+  const std::vector<nn::VisionParameter> tower = encoder->tower_parameters();
+  for (std::size_t i = 0; i < tower.size(); ++i) {
+    load_vision_parameter(file, "model.audio_tower." + tower[i].name, tower[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> embedder =
+      encoder->embedder_parameters();
+  for (std::size_t i = 0; i < embedder.size(); ++i) {
+    load_vision_parameter(file, "model.embed_audio." + embedder[i].name,
+                          embedder[i]);
+    ++used;
+  }
+  return used;
+}
+
 int64_t import_gemma4_vision_weights(const SafeTensors& file,
                                      nn::Gemma4VisionEncoder* encoder) {
   LLM_CHECK(encoder != nullptr);
