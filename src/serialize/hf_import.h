@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "nn/deepseek_vl.h"
+#include "nn/gemma3n_audio.h"
 #include "nn/model.h"
 #include "nn/siglip.h"
 #include "serialize/hf_config.h"
@@ -117,6 +118,15 @@ int64_t import_vision_weights(const SafeTensors& file,
 // last_hidden_state. Возвращает число прочитанных тензоров.
 int64_t import_siglip_weights(const SafeTensors& file,
                               nn::SiglipEncoder* tower);
+
+// Веса звуковой башни Gemma 3n: model.audio_tower.* (свёртки, конформер) и
+// проектор model.embed_audio.* (таблица жёстких токенов, две нормировки,
+// проекция). Матрицы линейных слоёв транспонируются, ядро Conv2d сводится в
+// раскладку im2col, ядро depthwise Conv1d (E, 1, K) — в (E, K); веса
+// нормировок и per_dim_scale читаются как есть. Отказ, если тензора нет или
+// его форма не та. Возвращает число прочитанных тензоров.
+int64_t import_gemma3n_audio_weights(const SafeTensors& file,
+                                     nn::Gemma3nAudioEncoder* encoder);
 
 // Веса зрительной части DeepSeek-VL: башня SigLIP под model.vision_model.
 // (либо model.vision_model.vision_model. у прежней выкладки), выравниватель
