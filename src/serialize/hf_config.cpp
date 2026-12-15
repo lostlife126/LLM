@@ -1287,7 +1287,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // Многомодальная Gemma 3: текст — в text_config (Gemma3TextConfig), рядом
   // SigLIP и проектор. Умолчания полей текста — класса, а не нули: в
   // config.json настоящих выпусков перечислено лишь то, что отличается от них.
-  const bool g3 = outer_name == "gemma3";
+  const bool shield = outer_name == "shieldgemma2";
+  const bool g3 = outer_name == "gemma3" || shield;
   // Gemma3TextConfig (configuration_gemma3.py, прочитан): умолчания полей.
   const JsonDocument g3_defaults = JsonDocument::parse(
       "{\"vocab_size\":262208,\"hidden_size\":2304,\"intermediate_size\":9216,"
@@ -1309,8 +1310,51 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       "\"max_position_embeddings\":2048,\"rms_norm_eps\":1e-6,"
       "\"bos_token_id\":1,\"eos_token_id\":2,"
       "\"attention_bias\":false}");
+  // PaliGemma: текст — Gemma или Gemma 2 (text_config.model_type, умолчание
+  // gemma), рядом SigLIP. Умолчания подконфигов — классов плюс
+  // sub_configs_defaults из configuration_paligemma.py (прочитан): 2048,
+  // 18 слоёв, FFN 16384, 8 голов, 1 голова ключей, словарь 257152. Как у них
+  // эти значения сливаются с классовыми, мы не читали — берём классовые,
+  // поверх них эти.
+  const bool pg = outer_name == "paligemma";
+  if (pg) {
+    const JsonValue peek = file_root.find("text_config");
+    const JsonValue peek_type =
+        peek.is_object() ? peek.find("model_type") : JsonValue();
+    const std::string text_type =
+        given(peek_type) ? peek_type.text() : std::string("gemma");
+    LLM_CHECK_MSG(text_type == "gemma" || text_type == "gemma2",
+                  origin << ": текст PaliGemma — " << text_type
+                         << ", а читаем gemma и gemma2");
+  }
+  const JsonDocument pg_defaults = JsonDocument::parse(
+      "{\"vocab_size\":257152,\"hidden_size\":2048,"
+      "\"intermediate_size\":16384,\"num_hidden_layers\":18,"
+      "\"num_attention_heads\":8,\"num_key_value_heads\":1,"
+      "\"head_dim\":256,\"max_position_embeddings\":8192,"
+      "\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":true,"
+      "\"attention_bias\":false}");
   JsonValue root = file_root;
   bool nested_text = false;
+  if (pg) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(given(root) && root.is_object(),
+                  origin << ": у paligemma нет text_config");
+    nested_text = true;
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known = name == "model_type" || name == "architectures" ||
+                         name == "text_config" || name == "vision_config" ||
+                         name == "image_token_index" ||
+                         name == "image_token_id" || name == "vocab_size" ||
+                         name == "projection_dim" || name == "hidden_size" ||
+                         name == "tie_word_embeddings" ||
+                         name == "quantization_config" ||
+                         name == "initializer_range" || is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+  }
   if (dsvl) {
     root = file_root.find("text_config");
     LLM_CHECK_MSG(given(root) && root.is_object(),
@@ -1346,6 +1390,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
           name == "boi_token_id" || name == "eoi_token_id" ||
           name == "image_token_id" || name == "initializer_range" ||
           name == "tie_word_embeddings" || name == "quantization_config" ||
+          (shield && (name == "yes_token_index" || name == "no_token_index")) ||
           is_harmless(name);
       LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
                                   << "\", которого мы не разбираем");
@@ -1372,7 +1417,40 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   HfConfig result;
-  result.vision_wrapper = vl || g3 || dsvl;
+  result.vision_wrapper = vl || g3 || dsvl || pg;
+  if (pg) {
+    // SiglipVisionConfig с умолчаниями PaliGemma (sub_configs_defaults): 1152,
+    // 4096, патч 14, кадр 224, 27 слоёв, 16 голов; проектор — один Linear
+    // (hidden башни -> projection_dim) над каждым патчем.
+    nn::SiglipConfig& s = result.siglip;
+    s.hidden_size = 1152;
+    s.intermediate_size = 4096;
+    s.patch_size = 14;
+    s.image_size = 224;
+    s.num_layers = 27;
+    s.num_heads = 16;
+    s.linear_projector = true;
+    const JsonValue vision = file_root.find("vision_config");
+    if (given(vision)) parse_siglip_json(vision, origin, &s, &result.ignored);
+    const JsonValue token = file_root.find("image_token_index");
+    const JsonValue token_id = file_root.find("image_token_id");
+    result.image_token_id =
+        given(token) ? token.integer()
+                     : (given(token_id) ? token_id.integer() : 256000);
+    const JsonValue projection = file_root.find("projection_dim");
+    s.text_hidden = given(projection) ? projection.integer() : 2048;
+    s.mm_tokens_per_image = s.patches();
+    const int64_t text_width =
+        root.find("hidden_size").defined()
+            ? root.find("hidden_size").integer()
+            : pg_defaults.root().find("hidden_size").integer();
+    LLM_CHECK_MSG(s.text_hidden == text_width,
+                  origin << ": projection_dim " << s.text_hidden
+                         << " не равен ширине текста " << text_width
+                         << ": признаки изображения не легли бы на токены");
+    s.validate();
+    result.has_siglip = true;
+  }
   if (dsvl) {
     nn::DeepseekVlConfig& d = result.deepseek_vl;
     d.hybrid = outer_name == "deepseek_vl_hybrid";
@@ -1485,6 +1563,17 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                         : g3_defaults.root().find("hidden_size").integer();
     s.validate();
     result.has_siglip = given(vision);
+    if (shield) {
+      result.shieldgemma2 = true;
+      const JsonValue yes = file_root.find("yes_token_index");
+      const JsonValue no = file_root.find("no_token_index");
+      if (given(yes)) result.yes_token_index = yes.integer();
+      if (given(no)) result.no_token_index = no.integer();
+      LLM_CHECK_MSG(result.yes_token_index >= 0 && result.no_token_index >= 0 &&
+                        result.yes_token_index != result.no_token_index,
+                    origin << ": yes_token_index и no_token_index обязаны быть "
+                              "разными неотрицательными номерами");
+    }
   }
   if (vl) {
     const char* const token_fields[4] = {"image_token_id", "video_token_id",
@@ -1606,8 +1695,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   std::vector<std::string> consumed;
   // У многомодальной Gemma 3 отсутствующее поле текста берётся из умолчаний
   // Gemma3TextConfig.
-  const auto take = [&root, &consumed, g3, dsvl, &g3_defaults,
-                     &llama_defaults](const char* name) -> JsonValue {
+  const auto take = [&root, &consumed, g3, dsvl, pg, &g3_defaults,
+                     &llama_defaults,
+                     &pg_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
     const JsonValue found = root.find(name);
     if (g3 && !found.defined()) {
@@ -1616,19 +1706,26 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     if (dsvl && !found.defined()) {
       return llama_defaults.root().find(name);
     }
+    if (pg && !found.defined()) {
+      return pg_defaults.root().find(name);
+    }
     return found;
   };
   // Для обязательных полей — field, а не find: отсутствие обязано называть
   // имя. «Обращение к неопределённому значению» вместо «нет поля
   // hidden_size» отличается ровно тем, что по второму видно, что делать.
-  const auto require = [&root, &consumed, g3, dsvl, &g3_defaults,
-                        &llama_defaults](const char* name) -> JsonValue {
+  const auto require = [&root, &consumed, g3, dsvl, pg, &g3_defaults,
+                        &llama_defaults,
+                        &pg_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
     if (g3 && !root.find(name).defined()) {
       return g3_defaults.root().field(name);
     }
     if (dsvl && !root.find(name).defined()) {
       return llama_defaults.root().field(name);
+    }
+    if (pg && !root.find(name).defined()) {
+      return pg_defaults.root().field(name);
     }
     return root.field(name);
   };
@@ -1646,8 +1743,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                : (dsvl ? (root.find("model_type").defined()
                               ? root.find("model_type").text()
                               : std::string("llama"))
-                       : (type_field.defined() ? type_field.text()
-                                               : std::string())));
+                       : (pg ? (root.find("model_type").defined()
+                                    ? root.find("model_type").text()
+                                    : std::string("gemma"))
+                             : (type_field.defined() ? type_field.text()
+                                                     : std::string()))));
 
   LLM_CHECK_MSG(
       model_type != "qwen3_5",
@@ -1810,9 +1910,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   if (given(outer_tied) && truthy(outer_tied)) {
     result.tie_embeddings = true;
   }
-  if (dsvl) {
-    // Связь решает поле ВНЕШНЕГО класса (DeepseekVLConfig.tie_word_embeddings
-    // по умолчанию True), а не text_config: у Llama внутри умолчание False.
+  if (dsvl || pg) {
+    // Связь решает поле ВНЕШНЕГО класса (DeepseekVLConfig и PaliGemmaConfig:
+    // tie_word_embeddings = True по умолчанию), а не text_config.
     result.tie_embeddings = given(outer_tied) ? truthy(outer_tied) : true;
   }
   model.tie_embeddings = result.tie_embeddings;
@@ -2162,9 +2262,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     // маска каузальная, и молча принять файл значило бы считать не то.
     const JsonValue bidirectional = take("use_bidirectional_attention");
     model.bidirectional_attention = truthy(bidirectional);
-    LLM_CHECK_MSG(!model.bidirectional_attention || family != Family::kGemma,
-                  origin << ": use_bidirectional_attention есть у классов "
-                            "Gemma 2 и 3, а у первой Gemma его нет");
+    if (pg) {
+      // У PaliGemma флаг в text_config стоит «истиной» по умолчанию, но маска
+      // у неё своя — префикс изображения и запроса видит себя целиком, а ответ
+      // причинно (modeling_paligemma.py: create_causal_mask с
+      // block_sequence_ids); флаг маски текстовой модели не определяет.
+      model.bidirectional_attention = false;
+      take("num_image_tokens");
+      take("is_encoder_decoder");
+    }
 
     if (family != Family::kGemma) {
       // Значения по умолчанию — их класса (configuration_gemma2.py:86-93,

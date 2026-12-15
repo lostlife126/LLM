@@ -831,6 +831,8 @@ bool is_vision_tensor(const std::string& name) {
   // и эмбеддеры мультимодальных токенов рядом с языковой моделью.
   return starts_with(name, "visual.") || starts_with(name, "model.visual.") ||
          starts_with(name, "model.vision_tower.") ||
+         starts_with(name, "model.model.vision_tower.") ||
+         starts_with(name, "model.model.multi_modal_projector.") ||
          starts_with(name, "vision_tower.") ||
          starts_with(name, "multi_modal_projector.") ||
          starts_with(name, "model.multi_modal_projector.") ||
@@ -883,6 +885,18 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     // имя в обеих выкладках одно.
     const SafeTensors view =
         file.with_names([](const std::string& name) -> std::string {
+          // ShieldGemma 2: ShieldGemma2ForImageClassification держит
+          // Gemma3ForConditionalGeneration в поле model, поэтому у всех имён
+          // ещё одно model. спереди (modeling_shieldgemma2.py, прочитан).
+          if (starts_with(name, "model.model.language_model.")) {
+            return "model." +
+                   name.substr(
+                       std::string("model.model.language_model.").size());
+          }
+          if (starts_with(name, "model.lm_head.")) {
+            return "lm_head." +
+                   name.substr(std::string("model.lm_head.").size());
+          }
           if (starts_with(name, "model.language_model.")) {
             return "model." +
                    name.substr(std::string("model.language_model.").size());
@@ -2439,11 +2453,15 @@ int64_t import_siglip_weights(const SafeTensors& file,
   // Приставка башни: прежняя выкладка держит SiglipVisionModel с вложенным
   // vision_model, нынешняя — без него; поверх — model. у нынешней обёртки
   // Gemma3Model. Выбирается по тензору-метке, а не «что найдётся».
-  const char* const tower_options[4] = {"vision_tower.vision_model.",
-                                        "model.vision_tower.vision_model.",
-                                        "model.vision_tower.", "vision_tower."};
+  const char* const tower_options[6] = {
+      "vision_tower.vision_model.",
+      "model.vision_tower.vision_model.",
+      "model.vision_tower.",
+      "vision_tower.",
+      "model.model.vision_tower.vision_model.",
+      "model.model.vision_tower."};
   std::string prefix;
-  for (int i = 0; i < 4 && prefix.empty(); ++i) {
+  for (int i = 0; i < 6 && prefix.empty(); ++i) {
     if (file.has(std::string(tower_options[i]) +
                  "embeddings.patch_embedding.weight")) {
       prefix = tower_options[i];
@@ -2451,12 +2469,15 @@ int64_t import_siglip_weights(const SafeTensors& file,
   }
   LLM_CHECK_MSG(!prefix.empty(),
                 "в файле нет весов башни SigLIP (vision_tower.*)");
-  const char* const projector_options[2] = {"multi_modal_projector.",
-                                            "model.multi_modal_projector."};
+  const char* const projector_options[3] = {
+      "multi_modal_projector.", "model.multi_modal_projector.",
+      "model.model.multi_modal_projector."};
   std::string projector;
-  for (int i = 0; i < 2 && projector.empty(); ++i) {
+  for (int i = 0; i < 3 && projector.empty(); ++i) {
     if (file.has(std::string(projector_options[i]) +
-                 "mm_input_projection_weight")) {
+                 (tower->config().linear_projector
+                      ? "linear.weight"
+                      : "mm_input_projection_weight"))) {
       projector = projector_options[i];
     }
   }

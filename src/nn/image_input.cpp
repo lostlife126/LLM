@@ -14,6 +14,15 @@ Tensor gemma3_prepare_image(const image::Image& picture,
   return siglip_patchify(image::to_chw_tensor(fitted), config);
 }
 
+Tensor paligemma_prepare_image(const image::Image& picture,
+                               const SiglipConfig& config) {
+  config.validate();
+  const image::Image fitted =
+      image::resize(picture, config.image_size, config.image_size,
+                    image::ResizeFilter::kBicubic);
+  return siglip_patchify(image::to_chw_tensor(fitted), config);
+}
+
 namespace {
 
 // Один вход DeepSeek-VL: сторона size, патч patch.

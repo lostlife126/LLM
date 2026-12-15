@@ -333,6 +333,15 @@ struct ImageFeatures {
   // get_block_sequence_ids_for_mask. Только для входа с нуля (смещение позиции
   // нуль, кэш пуст): блок целиком обязан попасть в один вызов.
   bool bidirectional_blocks = false;
+  // PaliGemma (prefix-LM, modeling_paligemma.py): первые prefix_lengths[b]
+  // позиций строки b — изображение, [bos] и запрос — видят друг друга целиком
+  // (token_type_ids == 0 у них — один блок), а суффикс (ответ) — только
+  // причинно. С окном (PaliGemma 2) видимое — пересечение окна с этим. Пусто —
+  // обычная причинная маска; иначе по одному числу на строку батча, и условия
+  // те же, что у bidirectional_blocks (вход с нуля, кэш пуст). Как оно
+  // сочетается с блоками изображения Gemma 3 — не читали, и вместе их
+  // включать нельзя.
+  std::vector<int64_t> prefix_lengths;
   std::vector<int32_t> positions;
   autograd::Var features;
   std::vector<autograd::Var> deepstack;

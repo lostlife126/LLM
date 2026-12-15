@@ -40,6 +40,12 @@ struct DeepseekVlPixels {
 DeepseekVlPixels deepseek_vl_prepare_image(const image::Image& picture,
                                            const DeepseekVlConfig& config);
 
+// PaliGemma (SiglipImageProcessor: resample BICUBIC, размер image_size x
+// image_size без сохранения отношения сторон, среднее и разброс 0.5, прочитан
+// image_processing_siglip.py): бикубически в квадрат и siglip_patchify.
+Tensor paligemma_prepare_image(const image::Image& picture,
+                               const SiglipConfig& config);
+
 // Qwen2-VL, Qwen2.5-VL, Qwen3-VL: smart_resize (кратно patch_size * merge,
 // площадь в пределах [min_pixels, max_pixels]), бикубическое растяжение,
 // затем patchify_image. Умолчания Qwen2-VL: 56 * 56 и 28 * 28 * 1280; у других

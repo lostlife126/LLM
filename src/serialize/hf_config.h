@@ -84,6 +84,13 @@ struct HfConfig {
   // DeepSeek-VL (model_type deepseek_vl / deepseek_vl_hybrid): SigLIP, у
   // гибридной ещё SAM, и выравниватель; image_token_id — заглушка (умолчание
   // 100015).
+  // ShieldGemma 2 (model_type shieldgemma2): Gemma 3 с головой «Yes/No» —
+  // вероятность ответа Yes или No на последней позиции
+  // (modeling_shieldgemma2.py, умолчания 10784 и 3771 — getattr в
+  // конструкторе).
+  bool shieldgemma2 = false;
+  int64_t yes_token_index = 10784;
+  int64_t no_token_index = 3771;
   bool has_deepseek_vl = false;
   nn::DeepseekVlConfig deepseek_vl;
   int64_t image_token_id = -1;

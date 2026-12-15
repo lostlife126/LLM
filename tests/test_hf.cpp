@@ -3866,10 +3866,6 @@ LLM_TEST(Hf, GemmaConfigRefusesWhatItCannotExpress) {
   };
   // Многомодальная Gemma 3: зрительной башни у нас нет.
   LLM_CHECK(refused("\"model_type\": \"gemma3\"", "многомодальной"));
-  // Режим энкодера у первой Gemma не существует.
-  LLM_CHECK(refused(
-      "\"model_type\": \"gemma\", \"use_bidirectional_attention\": true",
-      "первой Gemma"));
   // Точный GELU через erf не реализован.
   LLM_CHECK(
       refused("\"model_type\": \"gemma2\", \"hidden_activation\": "

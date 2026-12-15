@@ -54,6 +54,11 @@ struct SiglipConfig {
   // Проектор Gemma 3.
   int64_t text_hidden = 2304;
   int64_t mm_tokens_per_image = 256;
+  // PaliGemma (modeling_paligemma.py, прочитан): проектор — один nn.Linear
+  // (ширина башни -> projection_dim, со смещением) над КАЖДЫМ патчем: ни
+  // усреднения, ни нормировки. text_hidden тогда — projection_dim, а токенов
+  // столько же, сколько патчей.
+  bool linear_projector = false;
   // IMAGENET_STANDARD_MEAN / STD: 0.5 и 0.5.
   std::vector<float> image_mean = {0.5f, 0.5f, 0.5f};
   std::vector<float> image_std = {0.5f, 0.5f, 0.5f};
@@ -94,7 +99,8 @@ class SiglipEncoder {
   // Параметры башни под именами SiglipVisionModel без приставки
   // (embeddings.patch_embedding.weight,
   // encoder.layers.N.self_attn.q_proj.weight, post_layernorm.weight, ...) и
-  // проектора (mm_input_projection_weight, mm_soft_emb_norm.weight).
+  // проектора (mm_input_projection_weight, mm_soft_emb_norm.weight; у
+  // PaliGemma — linear.weight и linear.bias).
   std::vector<VisionParameter> tower_parameters();
   std::vector<VisionParameter> projector_parameters();
 
@@ -105,7 +111,8 @@ class SiglipEncoder {
   std::vector<SiglipLayer> layers_;
   autograd::Var post_weight_, post_bias_;
   autograd::Var projection_;  // (E, text_hidden), без смещения
-  autograd::Var soft_norm_;   // (E): RMSNorm по (1 + вес)
+  autograd::Var projection_bias_;  // только у линейного проектора
+  autograd::Var soft_norm_;  // (E): RMSNorm по (1 + вес)
 };
 
 // Изображение (3, image_size, image_size) со значениями 0..255, уже нужного

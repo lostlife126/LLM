@@ -51,6 +51,9 @@ void SiglipConfig::validate() const {
   LLM_CHECK_MSG(image_size % patch_size == 0,
                 "image_size " << image_size << " не делится на patch_size "
                               << patch_size);
+  LLM_CHECK_MSG(!linear_projector || mm_tokens_per_image == patches(),
+                "у линейного проектора токенов столько же, сколько патчей ("
+                    << patches() << "), а не " << mm_tokens_per_image);
   const int64_t side = tokens_per_side();
   LLM_CHECK_MSG(side * side == mm_tokens_per_image,
                 "mm_tokens_per_image " << mm_tokens_per_image << " не квадрат");
@@ -106,6 +109,9 @@ SiglipEncoder::SiglipEncoder(const SiglipConfig& config, uint64_t seed)
   projection_ =
       make_weight(Shape({e, config_.text_hidden}), &rng, "projection");
   soft_norm_ = make_zeros(e, "soft_norm");
+  if (config_.linear_projector) {
+    projection_bias_ = make_zeros(config_.text_hidden, "projection_bias");
+  }
 }
 
 std::vector<VisionParameter> SiglipEncoder::tower_parameters() {
@@ -151,6 +157,18 @@ std::vector<VisionParameter> SiglipEncoder::tower_parameters() {
 
 std::vector<VisionParameter> SiglipEncoder::projector_parameters() {
   std::vector<VisionParameter> out;
+  if (config_.linear_projector) {
+    VisionParameter weight;
+    weight.name = "linear.weight";
+    weight.value = &projection_;
+    weight.transpose = true;  // в файле (выход, вход), как у nn.Linear
+    out.push_back(weight);
+    VisionParameter bias;
+    bias.name = "linear.bias";
+    bias.value = &projection_bias_;
+    out.push_back(bias);
+    return out;
+  }
   VisionParameter projection;
   projection.name = "mm_input_projection_weight";
   projection.value = &projection_;  // уже (hidden башни, hidden текста)
@@ -235,6 +253,15 @@ Var SiglipEncoder::encode(const Tensor& patches, int64_t images) const {
 }
 
 Var SiglipEncoder::project(const Var& hidden, int64_t images) const {
+  if (config_.linear_projector) {
+    LLM_CHECK_MSG(hidden.shape().rank() == 2 &&
+                      hidden.shape().dim(0) == images * config_.patches() &&
+                      hidden.shape().dim(1) == config_.hidden_size,
+                  "выход башни " << hidden.shape() << ", ждали ("
+                                 << images * config_.patches() << ", "
+                                 << config_.hidden_size << ")");
+    return affine(hidden, projection_, projection_bias_);
+  }
   const int64_t g = config_.grid();
   const int64_t side = config_.tokens_per_side();
   const int64_t k = config_.pool_kernel();

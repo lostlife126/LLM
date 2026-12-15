@@ -85,7 +85,7 @@ float max_gap(const Tensor& a, const Tensor& b, int64_t row, int64_t width,
 
 }  // namespace
 
-LLM_TEST(GemmaEncoder, ConfigHalvesTheWindowIntoRadiusAndRefusesGemmaOne) {
+LLM_TEST(GemmaEncoder, ConfigHalvesTheWindowIntoRadiusAndReadsGemmaOne) {
   const std::string head =
       "{\"vocab_size\": 40, \"hidden_size\": 32, \"num_hidden_layers\": 6, "
       "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
@@ -124,9 +124,12 @@ LLM_TEST(GemmaEncoder, ConfigHalvesTheWindowIntoRadiusAndRefusesGemmaOne) {
       "\"full_attention\", \"full_attention\"]");
   LLM_CHECK(none.model.bidirectional_attention);
   LLM_CHECK_EQ(none.model.sliding_window, static_cast<int64_t>(0));
-  // У первой Gemma поля нет.
-  LLM_EXPECT_THROWS(parse(
-      "\"model_type\": \"gemma\", \"use_bidirectional_attention\": true"));
+  // У первой Gemma поле тоже есть (configuration_gemma.py), окна у неё нет.
+  const HfConfig first =
+      parse("\"model_type\": \"gemma\", \"use_bidirectional_attention\": true");
+  LLM_CHECK(first.model.bidirectional_attention);
+  LLM_CHECK_EQ(first.model.sliding_window, static_cast<int64_t>(0));
+  LLM_CHECK(!first.model.sandwich_norm);
 }
 
 LLM_TEST(GemmaEncoder, FlagIsPartOfIdentityCheckpointAndValidation) {

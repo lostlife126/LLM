@@ -3214,6 +3214,36 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                     "позиция изображения " << at << " повторена");
       replaced[static_cast<std::size_t>(at)] = 1;
     }
+    if (!images->prefix_lengths.empty()) {
+      LLM_CHECK_MSG(!images->bidirectional_blocks,
+                    "блоки изображения Gemma 3 и префикс PaliGemma вместе "
+                    "включать нельзя");
+      LLM_CHECK_MSG(
+          static_cast<int64_t>(images->prefix_lengths.size()) == batch,
+          "длин префикса " << images->prefix_lengths.size() << " при батче "
+                           << batch);
+      LLM_CHECK_MSG(
+          position_offset == 0 && (cache == nullptr || cache->length() == 0),
+          "двунаправленный префикс считается только на входе с нуля "
+          "(смещение 0, кэш пуст): весь префикс обязан лежать в одном "
+          "вызове");
+      std::shared_ptr<ops::AttentionReach> made =
+          std::make_shared<ops::AttentionReach>();
+      made->batches = batch;
+      made->last.assign(static_cast<std::size_t>(rows), 0);
+      for (int64_t b = 0; b < batch; ++b) {
+        const int64_t prefix =
+            images->prefix_lengths[static_cast<std::size_t>(b)];
+        LLM_CHECK_MSG(prefix >= 0 && prefix <= seq,
+                      "длина префикса " << prefix << " вне 0.." << seq);
+        for (int64_t s = 0; s < seq; ++s) {
+          // Внутри префикса — до его конца; в суффиксе — до себя.
+          made->last[static_cast<std::size_t>(b * seq + s)] =
+              static_cast<int32_t>(s < prefix ? prefix - 1 : s);
+        }
+      }
+      reach = made;
+    }
     if (images->bidirectional_blocks) {
       LLM_CHECK_MSG(
           position_offset == 0 && (cache == nullptr || cache->length() == 0),
