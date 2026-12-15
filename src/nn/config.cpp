@@ -179,6 +179,12 @@ void ModelConfig::validate() const {
                 "округление множителя эмбеддингов до bfloat16 задано, а "
                 "множителя нет (scale_embeddings выключено)");
   validate_gemma3n();
+  LLM_CHECK_MSG(!bidirectional_attention ||
+                    (!mla() && !dca() && full_attention_period == 0 &&
+                     !gemma3n() && mtp_depth == 0 && !attention_sinks),
+                "двунаправленное внимание описано для обычного внимания: со "
+                "скрытым представлением, двойным чанковым, линейными слоями, "
+                "стоками, Gemma 3n и MTP его не проверяли");
   LLM_CHECK_MSG(!ffn_bias || moe_experts == 0,
                 "свободные члены FFN описаны для плотного FFN; у экспертов их "
                 "не проверяли");
@@ -936,6 +942,9 @@ std::string ModelConfig::to_string() const {
   if (embedding_multiplier_bf16) {
     oss << " embed_bf16";
   }
+  if (bidirectional_attention) {
+    oss << " bidirectional";
+  }
   if (gemma3n()) {
     oss << " altup=" << altup_inputs << " laurel=" << laurel_rank
         << " per_layer=" << per_layer_dim << "x" << per_layer_vocab;
@@ -1165,6 +1174,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.attention_out_bias == rhs.attention_out_bias &&
          lhs.ffn_bias == rhs.ffn_bias &&
          lhs.embedding_multiplier_bf16 == rhs.embedding_multiplier_bf16 &&
+         lhs.bidirectional_attention == rhs.bidirectional_attention &&
          lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&
          lhs.altup_correct_scale == rhs.altup_correct_scale &&

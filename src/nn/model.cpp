@@ -3167,6 +3167,34 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   // сами, чтобы слой эмбеддингов не знал про батчи.
   Var hidden = embed(ids, batch, seq);
   AttentionReachPtr reach;
+  AttentionReachPtr local_reach;  // слои с окном при двунаправленном внимании
+  if (config_.bidirectional_attention) {
+    LLM_CHECK_MSG(images == nullptr && position_offset == 0 && cache == nullptr,
+                  "двунаправленное внимание считает вход целиком с нулевой "
+                  "позиции: ни кэша, ни смещения, ни изображений");
+    // Полные слои видят весь вход; слои с окном — не дальше radius вперёд
+    // (окно r + 1 позади и верхняя граница q + r дают [q - r, q + r]).
+    std::shared_ptr<ops::AttentionReach> full =
+        std::make_shared<ops::AttentionReach>();
+    full->batches = batch;
+    full->last.assign(static_cast<std::size_t>(batch * seq),
+                      static_cast<int32_t>(seq - 1));
+    reach = full;
+    if (config_.sliding_window > 0) {
+      std::shared_ptr<ops::AttentionReach> local =
+          std::make_shared<ops::AttentionReach>();
+      local->batches = batch;
+      local->last.resize(static_cast<std::size_t>(batch * seq));
+      const int64_t radius = config_.sliding_window - 1;
+      for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t q = 0; q < seq; ++q) {
+          local->last[static_cast<std::size_t>(b * seq + q)] =
+              static_cast<int32_t>(std::min(seq - 1, q + radius));
+        }
+      }
+      local_reach = local;
+    }
+  }
   if (images != nullptr) {
     const int64_t rows = batch * seq;
     const int64_t m = static_cast<int64_t>(images->positions.size());
@@ -3263,9 +3291,13 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   }
 
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
-    hidden = blocks_[layer].forward(hidden, position_offset, cache,
-                                    static_cast<int64_t>(layer), stats, trace,
-                                    mrope, index_trace, reach);
+    const bool windowed_layer =
+        config_.layer_window(static_cast<int64_t>(layer)) != 0;
+    hidden = blocks_[layer].forward(
+        hidden, position_offset, cache, static_cast<int64_t>(layer), stats,
+        trace, mrope, index_trace,
+        config_.bidirectional_attention && windowed_layer ? local_reach
+                                                          : reach);
     // DeepStack: после первых слоёв к строкам изображения прибавляются
     // признаки промежуточных слоёв башни.
     if (images != nullptr && layer < images->deepstack.size()) {

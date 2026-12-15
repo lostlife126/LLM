@@ -113,6 +113,7 @@ add_library(llm_core
   src/nn/siglip.cpp
   src/nn/deepseek_vl.cpp
   src/nn/image_input.cpp
+  src/nn/embedding.cpp
   src/image/image.cpp
   src/image/resize.cpp
   src/image/inflate.cpp
@@ -242,6 +243,7 @@ add_executable(llm_tests
   tests/test_siglip.cpp
   tests/test_deepseek_vl.cpp
   tests/test_image.cpp
+  tests/test_gemma_encoder.cpp
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp

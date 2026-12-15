@@ -284,6 +284,19 @@ struct ModelConfig {
   // 50.596, а 50.5. Разница в 0.19% на входе — не шум, а другой вход модели.
   bool embedding_multiplier_bf16 = false;
 
+  // Режим энкодера (EmbeddingGemma: use_bidirectional_attention). Каждый токен
+  // видит ВСЕ позиции входа, а не только прошлые; у слоёв с окном — все позиции
+  // на расстоянии не больше r в обе стороны. Источник — modeling_gemma3.py и
+  // masking_utils.py (прочитаны): create_bidirectional_sliding_window_mask
+  // берёт config.sliding_window как радиус r (в __post_init__ класса он уже
+  // поделён на два из значения в config.json), условие |q - k| <= r. Наше окно
+  // задано числом ВИДИМЫХ ключей позади (запрос видит себя и window - 1
+  // позади), то есть окно r + 1 даёт ровно [q - r, q + r] вместе с верхней
+  // границей из AttentionReach; поэтому при этом режиме sliding_window = r + 1.
+  // Генерация и кэш в этом режиме не имеют смысла: модель считает вход целиком
+  // с нулевой позиции.
+  bool bidirectional_attention = false;
+
   // --- Gemma 3n (текстовая часть) -----------------------------------------
   //
   // Источник — modeling_gemma3n.py и configuration_gemma3n.py (прочитаны). Всё

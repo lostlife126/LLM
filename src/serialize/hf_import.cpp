@@ -257,7 +257,8 @@ enum class Layout {
   kGemma2,
   kGemma3,
   kRecurrentGemma,
-  kGemma3n
+  kGemma3n,
+  kVaultGemma
 };
 
 bool is_gemma(Layout layout) {
@@ -414,6 +415,18 @@ Layout check_rest(const nn::ModelConfig& shape, Layout layout,
   return layout;
 }
 
+// VaultGemma (modeling_vaultgemma.py, прочитан): блок Gemma 2 БЕЗ двух
+// нормировок после подслоёв — остаются input_layernorm и
+// pre_feedforward_layernorm, а пределы логитов, окно через слой и масштаб
+// внимания те же. В нашей модели это «не сэндвич, но есть что-то из развилок
+// Gemma 2»; у первой Gemma ни одной из них нет.
+bool is_vaultgemma(const nn::ModelConfig& shape) {
+  return shape.ffn == nn::FfnKind::kGeGlu && !shape.sandwich_norm &&
+         (shape.attn_logit_softcap != 0.0f ||
+          shape.final_logit_softcap != 0.0f || shape.sliding_window != 0 ||
+          shape.query_pre_attn_scalar != 0.0f);
+}
+
 // Раскладка Gemma. Три семейства различаются НАБОРОМ развилок, и перечислены
 // именно наборы — по той же причине, что у Qwen: в чужом файле признаков нет,
 // их выбирает одно слово model_type.
@@ -449,6 +462,12 @@ Layout check_gemma(const nn::ModelConfig& shape, const char* what) {
                 what << ": у Gemma скользящие слои чередуются с полными, а "
                         "схемы «первые N полных» в их описании нет");
 
+  if (is_vaultgemma(shape)) {
+    LLM_CHECK_MSG(!shape.qk_norm && shape.rope_local_theta == 0.0f,
+                  what << ": VaultGemma — блок Gemma 2: нормировки запросов с "
+                          "ключами и локального основания поворота у неё нет");
+    return Layout::kVaultGemma;
+  }
   if (!shape.sandwich_norm) {
     // Первая Gemma.
     LLM_CHECK_MSG(!shape.qk_norm && shape.attn_logit_softcap == 0.0f &&
@@ -841,6 +860,17 @@ HfImportReport import_hf_weights(const SafeTensors& file,
     HfConfig plain = config;
     plain.quant = QuantInfo();
     return import_hf_weights(view, plain, model);
+  }
+  if (!file.has("model.embed_tokens.weight") &&
+      file.has("embed_tokens.weight")) {
+    // Базовая модель без головы (Gemma3TextModel у EmbeddingGemma, LlamaModel):
+    // transformers сохраняет её без приставки model., и tied-эмбеддинг у неё
+    // единственный. Приставка возвращается, голова lm_head имя не меняет.
+    const SafeTensors view =
+        file.with_names([](const std::string& name) -> std::string {
+          return starts_with(name, "lm_head.") ? name : "model." + name;
+        });
+    return import_hf_weights(view, config, model);
   }
   if (config.vision_wrapper) {
     // Файл модели с изображениями. Текстовая часть названа
@@ -1360,8 +1390,11 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       plain(source + "post_feedforward_layernorm.weight",
             target + "mlp_post_norm.weight");
     } else {
+      // У VaultGemma нормировка перед FFN зовётся так же, как у Gemma 2.
       plain(source + (rg ? "channel_pre_norm.weight"
-                         : "post_attention_layernorm.weight"),
+                         : (is_vaultgemma(shape)
+                                ? "pre_feedforward_layernorm.weight"
+                                : "post_attention_layernorm.weight")),
             target + "mlp_norm.weight");
     }
 
@@ -1585,9 +1618,10 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   const nn::ModelConfig& shape = model->config();
   const Layout written = check_layout(shape, "запись весов");
   LLM_CHECK_MSG(
-      written != Layout::kRecurrentGemma && written != Layout::kGemma3n,
-      "запись весов: раскладки RecurrentGemma и Gemma 3n мы только "
-      "читаем");
+      written != Layout::kRecurrentGemma && written != Layout::kGemma3n &&
+          written != Layout::kVaultGemma,
+      "запись весов: раскладки RecurrentGemma, Gemma 3n и VaultGemma мы "
+      "только читаем");
   LLM_CHECK_MSG(shape.mtp_depth <= 1, "запись весов: модулей MTP "
                                           << shape.mtp_depth
                                           << ", а у Qwen3.5 склейка fc и "
@@ -1960,9 +1994,10 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // тензоров и model_type обязаны описывать одну и ту же модель, иначе
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
-  LLM_CHECK_MSG(layout != Layout::kRecurrentGemma && layout != Layout::kGemma3n,
-                "описание модели: config.json RecurrentGemma и Gemma 3n мы "
-                "только читаем");
+  LLM_CHECK_MSG(layout != Layout::kRecurrentGemma &&
+                    layout != Layout::kGemma3n && layout != Layout::kVaultGemma,
+                "описание модели: config.json RecurrentGemma, Gemma 3n и "
+                "VaultGemma мы только читаем");
   LLM_CHECK_MSG(!config.mrope(),
                 "описание модели: M-RoPE записывается в config.json моделей "
                 "с изображениями (qwen2_vl, qwen3_vl), а их описания мы не "

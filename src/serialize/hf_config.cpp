@@ -1726,7 +1726,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     family = Family::kQwen3;
   } else if (model_type == "gemma") {
     family = Family::kGemma;
-  } else if (model_type == "gemma2") {
+  } else if (model_type == "gemma2" || model_type == "vaultgemma") {
+    // VaultGemma — Gemma 2 без нормировок после подслоёв (класс и умолчания
+    // те же, разница только в блоке: modeling_vaultgemma.py, прочитан).
     family = Family::kGemma2;
   } else if (model_type == "gemma3_text") {
     family = Family::kGemma3;
@@ -2153,14 +2155,16 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   if (gemma) {
     model.ffn = nn::FfnKind::kGeGlu;
     model.scale_embeddings = true;
-    model.sandwich_norm = family != Family::kGemma;
+    model.sandwich_norm =
+        family != Family::kGemma && model_type != "vaultgemma";
 
     // Бидирекциональное внимание — режим энкодера (EmbeddingGemma): у нас
     // маска каузальная, и молча принять файл значило бы считать не то.
     const JsonValue bidirectional = take("use_bidirectional_attention");
-    LLM_CHECK_MSG(!truthy(bidirectional),
-                  origin << ": use_bidirectional_attention=true — модель "
-                            "смотрит и вперёд, а у нас каузальная маска");
+    model.bidirectional_attention = truthy(bidirectional);
+    LLM_CHECK_MSG(!model.bidirectional_attention || family != Family::kGemma,
+                  origin << ": use_bidirectional_attention есть у классов "
+                            "Gemma 2 и 3, а у первой Gemma его нет");
 
     if (family != Family::kGemma) {
       // Значения по умолчанию — их класса (configuration_gemma2.py:86-93,
@@ -2266,7 +2270,11 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                             << (full_here ? "быть полным" : "быть скользящим")
                             << ", и подогнать список молча нельзя");
         }
-        model.sliding_window = window_size;
+        // Двунаправленный режим: в config.json лежит удвоенный радиус, а сам
+        // радиус r = window // 2 (configuration_gemma3.py, __post_init__); наше
+        // окно — это r + 1 (см. ModelConfig::bidirectional_attention).
+        model.sliding_window =
+            model.bidirectional_attention ? window_size / 2 + 1 : window_size;
         model.sliding_window_period = period;
       }
     } else {

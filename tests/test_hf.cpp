@@ -3866,10 +3866,10 @@ LLM_TEST(Hf, GemmaConfigRefusesWhatItCannotExpress) {
   };
   // Многомодальная Gemma 3: зрительной башни у нас нет.
   LLM_CHECK(refused("\"model_type\": \"gemma3\"", "многомодальной"));
-  // Режим энкодера.
+  // Режим энкодера у первой Gemma не существует.
   LLM_CHECK(refused(
-      "\"model_type\": \"gemma2\", \"use_bidirectional_attention\": true",
-      "каузальная"));
+      "\"model_type\": \"gemma\", \"use_bidirectional_attention\": true",
+      "первой Gemma"));
   // Точный GELU через erf не реализован.
   LLM_CHECK(
       refused("\"model_type\": \"gemma2\", \"hidden_activation\": "
@@ -4329,4 +4329,166 @@ LLM_TEST(Hf, Qwen35MtpRefusalsAreSpecific) {
   const SafeTensors file = SafeTensors::load(path);
   LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(file, wanted, &target));
   std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, VaultGemmaIsGemma2WithoutPostNormsAndReadsItsOwnNames) {
+  // modeling_vaultgemma.py (прочитан): блок Gemma 2, у которого нет
+  // post_attention_layernorm и post_feedforward_layernorm; остаются
+  // input_layernorm и pre_feedforward_layernorm. Config — тот же класс
+  // (configuration_vaultgemma.py отличается от gemma2 только отсутствием
+  // use_bidirectional_attention), поэтому умолчания Gemma 2.
+  const std::string json =
+      "{\"model_type\": \"vaultgemma\", \"vocab_size\": 40, "
+      "\"hidden_size\": 32, \"num_hidden_layers\": 4, "
+      "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
+      "\"intermediate_size\": 48, \"head_dim\": 8, \"rms_norm_eps\": 1e-6, "
+      "\"max_position_embeddings\": 64, \"sliding_window\": 3, "
+      "\"query_pre_attn_scalar\": 7, \"attn_logit_softcapping\": 40.0, "
+      "\"final_logit_softcapping\": 25.0}";
+  const HfConfig read = llm::serialize::parse_hf_config(json, "vault", 16);
+  const llm::nn::ModelConfig& m = read.model;
+  LLM_CHECK(!m.sandwich_norm && m.scale_embeddings && m.zero_centered_norm &&
+            !m.qk_norm);
+  LLM_CHECK(m.ffn == llm::nn::FfnKind::kGeGlu);
+  LLM_CHECK_EQ(m.attn_logit_softcap, 40.0f);
+  LLM_CHECK_EQ(m.final_logit_softcap, 25.0f);
+  LLM_CHECK_EQ(m.sliding_window, static_cast<int64_t>(3));
+  LLM_CHECK_EQ(m.sliding_window_period, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(m.query_pre_attn_scalar, 7.0f);
+  // Без полей — умолчания Gemma 2: пределы 50 и 30, окно 4096.
+  const HfConfig bare = llm::serialize::parse_hf_config(
+      "{\"model_type\": \"vaultgemma\", \"vocab_size\": 40, "
+      "\"hidden_size\": 32, \"num_hidden_layers\": 4, "
+      "\"num_attention_heads\": 4, \"num_key_value_heads\": 2, "
+      "\"intermediate_size\": 48, \"head_dim\": 8, \"rms_norm_eps\": 1e-6, "
+      "\"max_position_embeddings\": 64}",
+      "vault", 16);
+  LLM_CHECK(!bare.model.sandwich_norm);
+  LLM_CHECK_EQ(bare.model.attn_logit_softcap, 50.0f);
+  LLM_CHECK_EQ(bare.model.final_logit_softcap, 30.0f);
+  LLM_CHECK(bare.tie_embeddings);
+
+  // Файл. Значения берутся из модели Gemma 2 с теми же весами, а имена
+  // выкидываются так, как они выкинуты у VaultGemma: две нормировки после
+  // подслоёв отсутствуют, а pre_feedforward_layernorm — нормировка перед FFN.
+  llm::nn::ModelConfig twin_config = m;
+  twin_config.sandwich_norm = true;
+  twin_config.validate();
+  llm::nn::Model vault(m, 91);
+  scatter_parameters(&vault, 55);
+  llm::nn::Model twin(twin_config, 92);
+  {
+    std::vector<llm::nn::NamedParameter> from = vault.parameters();
+    std::vector<llm::nn::NamedParameter> to = twin.parameters();
+    for (std::size_t i = 0; i < to.size(); ++i) {
+      bool found = false;
+      for (std::size_t k = 0; k < from.size(); ++k) {
+        if (from[k].name == to[i].name) {
+          to[i].value->value() = from[k].value->value().contiguous();
+          found = true;
+        }
+      }
+      LLM_CHECK_MSG(found || to[i].name.find("_post_norm") != std::string::npos,
+                    to[i].name);
+    }
+  }
+  std::vector<NamedTensor> file;
+  const std::vector<NamedTensor> all = llm::serialize::export_hf_weights(&twin);
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    const std::string& name = all[i].name;
+    if (name.find("post_attention_layernorm") != std::string::npos ||
+        name.find("post_feedforward_layernorm") != std::string::npos) {
+      continue;
+    }
+    file.push_back(all[i]);
+  }
+  const std::string path = "/tmp/llm_vaultgemma.safetensors";
+  llm::serialize::write_safetensors(path, file);
+  llm::nn::Model restored(m, 1);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(SafeTensors::load(path), read,
+                                        &restored);
+  LLM_CHECK(report.unused.empty());
+  LLM_CHECK_EQ(report.values_copied, vault.parameter_count());
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+  const llm::Tensor want = vault.forward(ids, 2, 3).value().contiguous();
+  const llm::Tensor got = restored.forward(ids, 2, 3).value().contiguous();
+  float spread = 0.0f;
+  for (int64_t i = 1; i < want.numel(); ++i)
+    spread = std::max(spread, std::fabs(want.data()[i] - want.data()[0]));
+  LLM_CHECK_GT(spread, 1e-3f);
+  for (int64_t i = 0; i < want.numel(); ++i)
+    LLM_CHECK_MSG(want.data()[i] == got.data()[i], "логит " << i);
+  // Страж: если бы нормировка перед FFN читалась под именем Gemma 1
+  // (post_attention_layernorm), файл без него не прочитался бы вовсе — а у
+  // Gemma 1 модель с этими же полями отвергается.
+  std::vector<NamedTensor> without;
+  for (std::size_t i = 0; i < file.size(); ++i)
+    if (file[i].name.find("pre_feedforward_layernorm") == std::string::npos)
+      without.push_back(file[i]);
+  llm::serialize::write_safetensors(path, without);
+  llm::nn::Model other(m, 2);
+  LLM_EXPECT_THROWS(
+      llm::serialize::import_hf_weights(SafeTensors::load(path), read, &other));
+  // Записать VaultGemma мы не пишем: отказ, а не молчаливые имена Gemma 1.
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&vault));
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(m));
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Hf, VaultGemmaIsRecognisedByAnyOneOfTheGemma2Features) {
+  // Любой из признаков Gemma 2 без сэндвича — это VaultGemma, а не первая
+  // Gemma: пределы логитов, окно, масштаб внимания. По одному, чтобы
+  // потерянное условие не пряталось за соседним.
+  const auto variant = [&](int which) {
+    llm::nn::ModelConfig m = small_gemma();
+    if (which == 0) m.attn_logit_softcap = 40.0f;
+    if (which == 1) m.final_logit_softcap = 25.0f;
+    if (which == 2) {
+      m.sliding_window = 3;
+      m.sliding_window_period = 2;
+    }
+    if (which == 3) m.query_pre_attn_scalar = 7.0f;
+    m.validate();
+    return m;
+  };
+  for (int which = 0; which < 4; ++which) {
+    const llm::nn::ModelConfig m = variant(which);
+    llm::nn::ModelConfig twin_config = m;
+    twin_config.sandwich_norm = true;
+    twin_config.validate();
+    llm::nn::Model vault(m, 91 + which);
+    scatter_parameters(&vault, 55 + which);
+    llm::nn::Model twin(twin_config, 92);
+    std::vector<llm::nn::NamedParameter> from = vault.parameters();
+    std::vector<llm::nn::NamedParameter> to = twin.parameters();
+    for (std::size_t i = 0; i < to.size(); ++i)
+      for (std::size_t k = 0; k < from.size(); ++k)
+        if (from[k].name == to[i].name)
+          to[i].value->value() = from[k].value->value().contiguous();
+    std::vector<NamedTensor> file;
+    for (const NamedTensor& t : llm::serialize::export_hf_weights(&twin)) {
+      if (t.name.find("post_attention_layernorm") == std::string::npos &&
+          t.name.find("post_feedforward_layernorm") == std::string::npos) {
+        file.push_back(t);
+      }
+    }
+    const std::string path = "/tmp/llm_vaultgemma_one.safetensors";
+    llm::serialize::write_safetensors(path, file);
+    HfConfig read;
+    read.model = m;
+    read.tie_embeddings = true;
+    llm::nn::Model restored(m, 1);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(SafeTensors::load(path), read,
+                                          &restored);
+    LLM_CHECK_MSG(report.unused.empty(), "признак " << which);
+    const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2};
+    const llm::Tensor want = vault.forward(ids, 2, 3).value().contiguous();
+    const llm::Tensor got = restored.forward(ids, 2, 3).value().contiguous();
+    for (int64_t i = 0; i < want.numel(); ++i)
+      LLM_CHECK_MSG(want.data()[i] == got.data()[i],
+                    "признак " << which << ", логит " << i);
+    std::remove(path.c_str());
+  }
 }
