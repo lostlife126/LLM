@@ -956,12 +956,12 @@ HfImportReport import_hf_weights(const SafeTensors& file,
         shape.qk_norm && shape.zero_centered_norm &&
             shape.attention_output_gate && shape.full_attention_period != 0 &&
             !shape.mla() && !shape.dca() && !shape.mrope() &&
-            shape.sliding_window == 0 && shape.mtp_depth == 0 &&
-            !shape.moe_sigmoid_router && shape.moe_groups == 0 &&
-            shape.moe_shared_hidden > 0 && shape.moe_shared_gate,
+            shape.sliding_window == 0 && !shape.moe_sigmoid_router &&
+            shape.moe_groups == 0 && shape.moe_shared_hidden > 0 &&
+            shape.moe_shared_gate,
         "чтение весов: модель не того вида, что Qwen3-Next (нужны вентиль, "
         "нулевой центр, линейные слои и общий эксперт с вентилем, без MLA, "
-        "DCA, окна и MTP)");
+        "DCA и окна)");
     LLM_CHECK_MSG(shape.linear_v_heads() % shape.linear_k_heads() == 0,
                   "чтение весов: голов значений "
                       << shape.linear_v_heads() << " не кратно голов ключей "

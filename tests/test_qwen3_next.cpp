@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "autograd/ops.h"
 #include "core/random.h"
 #include "gradcheck.h"
 #include "nn/model.h"
@@ -178,7 +179,17 @@ LLM_TEST(Qwen3Next, ConfigIsReadWithClassDefaultsAndRefusals) {
   const auto parse = [](const std::string& text) {
     return llm::serialize::parse_hf_config(text, "next", 64);
   };
-  // Модули MTP в описании Qwen3-Next не читаются: поле остаётся неразобранным.
+  // Модули MTP: число — num_nextn_predict_layers (умолчание один); имя поля
+  // Qwen3.5 у этого семейства неизвестно и отвергается.
+  LLM_CHECK_EQ(parse(next_config("")).mtp_modules_in_file,
+               static_cast<int64_t>(1));
+  LLM_CHECK_EQ(
+      parse(next_config("\"num_nextn_predict_layers\":2,")).mtp_modules_in_file,
+      static_cast<int64_t>(2));
+  LLM_CHECK_EQ(
+      parse(next_config("\"num_nextn_predict_layers\":0,")).mtp_modules_in_file,
+      static_cast<int64_t>(0));
+  LLM_EXPECT_THROWS(parse(next_config("\"num_nextn_predict_layers\":-1,")));
   LLM_EXPECT_THROWS(parse(next_config("\"mtp_num_hidden_layers\":1,")));
   // Нулевое число экспертов — слой без FFN у такого класса не выражается.
   std::string zero = next_config("");
@@ -312,4 +323,122 @@ LLM_TEST(Qwen3Next, FileWithFusedProjectionsGivesTheSameModel) {
     }
   }
   std::remove(path.c_str());
+}
+
+LLM_TEST(Qwen3Next, MtpModuleIsReadAndFollowsTheQwen35Layout) {
+  HfConfig config =
+      llm::serialize::parse_hf_config(next_config(""), "next", 64);
+  // Модуль объявлен, но не включён, пока не запрошен.
+  LLM_CHECK_EQ(config.model.mtp_depth, static_cast<int64_t>(0));
+  llm::serialize::request_mtp(&config, 1, 0.3f);
+  LLM_CHECK_EQ(config.model.mtp_depth, static_cast<int64_t>(1));
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&config, 2, 0.3f));
+
+  llm::nn::Model source(config.model, 9494);
+  std::vector<llm::nn::NamedParameter> weights = source.parameters();
+  fill_all(&weights, 8500, 1.2f);
+  const std::vector<int32_t> ids = {1, 5, 9, 3, 7, 2, 4, 8};
+  const llm::autograd::NoGradGuard no_grad;
+  const auto mtp_logits = [&](const llm::nn::Model& model) {
+    const int64_t length = static_cast<int64_t>(ids.size());
+    llm::autograd::Var previous = model.hidden_states(ids, 1, length);
+    const std::vector<int32_t> shifted(ids.begin() + 1, ids.end());
+    previous =
+        model.mtp_hidden(1, llm::autograd::slice(previous, 1, 0, length - 1),
+                         shifted, 1, length - 1);
+    return model.output_logits(previous).value().contiguous();
+  };
+  const llm::Tensor before = mtp_logits(source);
+
+  // Файл: выгрузка (слои с слитыми проекциями, как в настоящем Qwen3-Next) плюс
+  // модуль под mtp.* — имена те же, что у Qwen3.5 (qwen3_next_mtp.py).
+  const std::vector<NamedTensor> plain =
+      llm::serialize::export_hf_weights(&source);
+  const char* const names[] = {"mtp.fc.weight",
+                               "mtp.norm.weight",
+                               "mtp.pre_fc_norm_hidden.weight",
+                               "mtp.pre_fc_norm_embedding.weight",
+                               "mtp.layers.0.self_attn.q_proj.weight",
+                               "mtp.layers.0.mlp.gate.weight",
+                               "mtp.layers.0.mlp.shared_expert_gate.weight"};
+  for (const char* name : names) {
+    LLM_CHECK_MSG(find_tensor(plain, name) != nullptr,
+                  "в выгрузке нет " << name);
+  }
+  std::vector<NamedTensor> file;
+  const int64_t groups = config.model.linear_k_heads();
+  const int64_t dk = config.model.linear_k_head_dim();
+  const int64_t dv = config.model.linear_v_head_dim();
+  const int64_t per_group = config.model.linear_v_heads() / groups;
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    const std::string& name = plain[i].name;
+    const std::string tail = ".linear_attn.in_proj_qkv.weight";
+    if (name.size() > tail.size() &&
+        name.compare(name.size() - tail.size(), tail.size(), tail) == 0) {
+      const std::string base = name.substr(0, name.size() - tail.size());
+      llm::Tensor qkvz;
+      llm::Tensor ba;
+      fuse(plain[i].value.contiguous(),
+           find_tensor(plain, base + ".linear_attn.in_proj_z.weight")
+               ->value.contiguous(),
+           find_tensor(plain, base + ".linear_attn.in_proj_b.weight")
+               ->value.contiguous(),
+           find_tensor(plain, base + ".linear_attn.in_proj_a.weight")
+               ->value.contiguous(),
+           groups, dk, dv, per_group, &qkvz, &ba);
+      NamedTensor fused_qkvz;
+      fused_qkvz.name = base + ".linear_attn.in_proj_qkvz.weight";
+      fused_qkvz.value = qkvz;
+      NamedTensor fused_ba;
+      fused_ba.name = base + ".linear_attn.in_proj_ba.weight";
+      fused_ba.value = ba;
+      file.push_back(fused_qkvz);
+      file.push_back(fused_ba);
+      continue;
+    }
+    if (name.find(".linear_attn.in_proj_") != std::string::npos) continue;
+    file.push_back(plain[i]);
+  }
+  const std::string path = "/tmp/llm_qwen3_next_mtp.safetensors";
+  llm::serialize::write_safetensors(path, file);
+  llm::nn::Model restored(config.model, 1);
+  const llm::serialize::HfImportReport report =
+      llm::serialize::import_hf_weights(llm::serialize::SafeTensors::load(path),
+                                        config, &restored);
+  LLM_CHECK_MSG(report.unused.empty(),
+                "не прочитано: " << (report.unused.empty() ? std::string()
+                                                           : report.unused[0]));
+  const llm::Tensor after = mtp_logits(restored);
+  double spread = 0.0;
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_CHECK_MSG(before.data()[i] == after.data()[i], "логит модуля " << i);
+    spread = std::max(spread, static_cast<double>(std::fabs(before.data()[i] -
+                                                            before.data()[0])));
+  }
+  LLM_CHECK_MSG(spread > 1e-3, "логиты модуля почти одинаковы");
+  std::remove(path.c_str());
+
+  // Без модуля в файле при включённом MTP — отказ чтения, а не молчаливый
+  // нуль.
+  std::vector<NamedTensor> without;
+  for (std::size_t i = 0; i < file.size(); ++i)
+    if (file[i].name.compare(0, 4, "mtp.") != 0) without.push_back(file[i]);
+  llm::serialize::write_safetensors(path, without);
+  llm::nn::Model lacking(config.model, 1);
+  LLM_EXPECT_THROWS(llm::serialize::import_hf_weights(
+      llm::serialize::SafeTensors::load(path), config, &lacking));
+  std::remove(path.c_str());
+
+  // Шаг разреженных слоёв не один или плотные первые слои: FFN модуля у них
+  // выбирается иначе, и запрос отвергается.
+  std::string stepped_text = next_config("");
+  stepped_text.replace(stepped_text.find("\"decoder_sparse_step\":1"), 23,
+                       "\"decoder_sparse_step\":2");
+  HfConfig stepped = llm::serialize::parse_hf_config(stepped_text, "next", 64);
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&stepped, 1, 0.3f));
+  std::string dense_text = next_config("");
+  dense_text.replace(dense_text.find("\"mlp_only_layers\":[]"), 20,
+                     "\"mlp_only_layers\":[0]");
+  HfConfig dense = llm::serialize::parse_hf_config(dense_text, "next", 64);
+  LLM_EXPECT_THROWS(llm::serialize::request_mtp(&dense, 1, 0.3f));
 }

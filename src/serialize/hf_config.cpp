@@ -2811,11 +2811,17 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   parse_quantization(nested_text ? file_root.find("quantization_config")
                                  : take("quantization_config"),
                      origin, &result);
-  if (family == Family::kQwen35 && !next) {
-    const JsonValue mtp_layers = take("mtp_num_hidden_layers");
+  if (family == Family::kQwen35) {
+    // Число модулей: у Qwen3.5 поле зовётся mtp_num_hidden_layers, у
+    // Qwen3-Next — num_nextn_predict_layers (vLLM, qwen3_next_mtp.py:
+    // getattr(config, "num_nextn_predict_layers", 1)); в классах transformers
+    // обоих полей нет, они читаются только ради числа модулей в файле, а
+    // чужое для семейства имя по-прежнему отвергается как неизвестное.
+    const JsonValue mtp_layers =
+        take(next ? "num_nextn_predict_layers" : "mtp_num_hidden_layers");
     result.mtp_modules_in_file = given(mtp_layers) ? mtp_layers.integer() : 1;
     LLM_CHECK_MSG(result.mtp_modules_in_file >= 0,
-                  origin << ": mtp_num_hidden_layers отрицательно");
+                  origin << ": число модулей MTP отрицательно");
   }
 
   const JsonValue bos = take("bos_token_id");
@@ -3836,6 +3842,19 @@ void request_mtp(HfConfig* config, int64_t depth, float loss_coef) {
                                           << config->mtp_modules_in_file);
   LLM_CHECK_MSG(loss_coef > 0.0f && std::isfinite(loss_coef),
                 "вес потери MTP " << loss_coef << " должен быть положительным");
+  // У Qwen3-Next блок модуля — слой с номером внутри модуля (в vLLM
+  // Qwen3NextDecoderLayer берёт его из префикса mtp.layers.N), и разреженным
+  // он оказывается по правилу «(N + 1) % шаг == 0 и N не в списке плотных». У
+  // нас блок модуля берёт тип FFN у слоя с номером n_layers + глубина - 1, и
+  // эти правила совпадают лишь при шаге один и без плотных первых слоёв.
+  LLM_CHECK_MSG(
+      !config->fused_linear_projections ||
+          (config->model.moe_period == 1 && config->model.moe_first_dense == 0),
+      "модуль MTP Qwen3-Next при decoder_sparse_step="
+          << config->model.moe_period << " и плотных первых слоях "
+          << config->model.moe_first_dense
+          << ": его FFN выбирается по номеру внутри модуля, а у нас "
+             "по номеру слоя, и мы такого не выражаем");
   config->model.mtp_depth = depth;
   config->model.mtp_loss_coef = loss_coef;
   config->model.validate();
