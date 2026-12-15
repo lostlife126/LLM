@@ -2099,7 +2099,12 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     return parse_t5gemma2(file_root, origin, max_seq_len);
   }
   const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
-                  outer_name == "qwen3_vl";
+                  outer_name == "qwen3_vl" || outer_name == "qwen3_vl_moe";
+  // Qwen3-VL-MoE (configuration_qwen3_vl_moe.py, прочитан): та же башня и тот
+  // же M-RoPE с перемежением, что у Qwen3-VL, а текст — Qwen3-MoE без общего
+  // эксперта и с нормировкой весов роутера всегда.
+  const bool q3_vl_family =
+      outer_name == "qwen3_vl" || outer_name == "qwen3_vl_moe";
   // Многомодальная Gemma 3: текст — в text_config (Gemma3TextConfig), рядом
   // SigLIP и проектор. Умолчания полей текста — класса, а не нули: в
   // config.json настоящих выпусков перечислено лишь то, что отличается от них.
@@ -2405,7 +2410,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       }
     }
   }
-  const bool vision_q3 = outer_name == "qwen3_vl";
+  const bool vision_q3 =
+      outer_name == "qwen3_vl" || outer_name == "qwen3_vl_moe";
   // У Qwen2.5-VL и Qwen3-VL hidden_size в vision_config — ширина БАШНИ, а
   // ширина языковой модели — out_hidden_size.
   const bool vision_25 = outer_name == "qwen2_5_vl" || vision_q3;
@@ -2640,6 +2646,9 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     family = Family::kQwen2;
   } else if (model_type == "qwen3_vl") {
     family = Family::kQwen3;
+  } else if (model_type == "qwen3_vl_moe") {
+    family = Family::kQwen3;
+    moe = true;
   } else if (model_type == "gemma") {
     family = Family::kGemma;
   } else if (model_type == "gemma2" || model_type == "vaultgemma") {
@@ -3235,8 +3244,10 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                            << " — это два имени одного числа, и они "
                               "разошлись");
     }
+    // Умолчания Qwen3VLMoeTextConfig — 60 экспертов, 4 на токен, ширина 1408.
+    const bool q3vlmoe = model_type == "qwen3_vl_moe";
     const int64_t default_experts =
-        next ? 512 : (qwen2_moe ? 60 : (qwen35_moe ? 256 : 128));
+        next ? 512 : (qwen2_moe || q3vlmoe ? 60 : (qwen35_moe ? 256 : 128));
     if (given(experts)) {
       model.moe_experts = experts.integer();
     } else if (given(local_experts)) {
@@ -3251,13 +3262,13 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                             "блок без всяких условий");
 
     const JsonValue per_token = take("num_experts_per_tok");
-    model.moe_experts_per_token = given(per_token)
-                                      ? per_token.integer()
-                                      : (next ? 10 : (qwen2_moe ? 4 : 8));
+    model.moe_experts_per_token =
+        given(per_token) ? per_token.integer()
+                         : (next ? 10 : (qwen2_moe || q3vlmoe ? 4 : 8));
 
     const JsonValue expert_width = take("moe_intermediate_size");
     const int64_t default_width =
-        next ? 512 : (qwen2_moe ? 1408 : (qwen35_moe ? 512 : 768));
+        next ? 512 : (qwen2_moe || q3vlmoe ? 1408 : (qwen35_moe ? 512 : 768));
     model.moe_hidden =
         given(expert_width) ? expert_width.integer() : default_width;
 
@@ -3305,10 +3316,15 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
                               "плотной, — а у нас «эксперты есть, но ни в "
                               "одном слое» не выражается");
 
-      const JsonValue norm_topk = take("norm_topk_prob");
+      // У Qwen3-VL-MoE деление весов на их сумму стоит в роутере без условий
+      // (modeling_qwen3_vl_moe.py, Qwen3VLMoeTextTopKRouter), и поля
+      // norm_topk_prob их класс не объявляет — в файле оно неизвестно.
+      const JsonValue norm_topk =
+          q3vlmoe ? JsonValue() : take("norm_topk_prob");
       // Умолчание класса Qwen3-Next — истина (configuration_qwen3_next.py),
       // у Qwen2-MoE и Qwen3-MoE — ложь.
-      model.moe_normalize_weights = given(norm_topk) ? truthy(norm_topk) : next;
+      model.moe_normalize_weights =
+          q3vlmoe ? true : (given(norm_topk) ? truthy(norm_topk) : next);
 
       // Список слоёв, которым разреженный FFN не достаётся, несмотря на шаг
       // (modeling_qwen3_moe.py:310-315). Пустой список — их значение по
@@ -3492,7 +3508,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // выключено, и значение в файле на это не влияет.
   if (vl) {
     int64_t section[3] = {16, 24, 24};
-    if (outer_name == "qwen3_vl") {
+    if (q3_vl_family) {
       section[0] = 24;
       section[1] = 20;
       section[2] = 20;
@@ -3509,7 +3525,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
     model.mrope_time = section[0];
     model.mrope_height = section[1];
     model.mrope_width = section[2];
-    model.mrope_interleaved = outer_name == "qwen3_vl";
+    model.mrope_interleaved = q3_vl_family;
   }
 
   // Основание слоёв со скользящим окном (Gemma 3). Значение по умолчанию —

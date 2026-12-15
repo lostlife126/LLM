@@ -265,6 +265,7 @@ add_executable(llm_tests
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp
+  tests/test_qwen3_vl_moe.cpp
   tests/test_quant_formats.cpp
   tests/test_gguf.cpp
   tests/test_hf_tokenizer.cpp

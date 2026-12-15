@@ -684,10 +684,6 @@ LLM_TEST(MropeFiles, DefaultsRefusalsAndPlainFamilies) {
   LLM_EXPECT_THROWS(
       parse(flat_vl_config("qwen2_vl", kRopeQwen2, ",\"mystery\":1")));
   LLM_EXPECT_THROWS(parse(nested_vl_config(",\"mystery\":1")));
-  // Родственные типы, которых мы не читаем.
-  LLM_EXPECT_THROWS(
-      parse("{\"model_type\":\"qwen3_vl_moe\",\"vocab_size\":16,\"hidden_"
-            "size\":48}"));
   // mrope_section у обычного qwen2 по-прежнему не принимается: поле осмысленно
   // только вместе с позициями изображений.
   const std::string plain =

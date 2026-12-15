@@ -1169,6 +1169,49 @@ HfImportReport import_hf_weights(const SafeTensors& file,
   // линейный слой, а таблица строк.
   plain("model.embed_tokens.weight", "token_embedding");
 
+  // Эксперты тремя-четырьмя 3-мерными тензорами без суффикса .weight:
+  // gate_up_proj (эксперты, 2 * ширина, d) — вентиль первой половиной строк,
+  // «вверх» второй (chunk(2)), down_proj (эксперты, d, ширина); у нас —
+  // отдельные Mlp.
+  const auto import_fused_experts = [&](const std::string& fused_name,
+                                        const std::string& down_name,
+                                        const std::string& to) {
+    const int64_t count = shape.moe_experts;
+    const int64_t width = shape.moe_hidden;
+    const int64_t d = shape.d_model;
+    const Tensor fused = read_float(fused_name).contiguous();
+    const Tensor down = read_float(down_name).contiguous();
+    LLM_CHECK_MSG(fused.rank() == 3 && fused.dim(0) == count &&
+                      fused.dim(1) == 2 * width && fused.dim(2) == d,
+                  fused_name << ": форма " << fused.shape() << ", а ждали ("
+                             << count << ", " << 2 * width << ", " << d << ")");
+    LLM_CHECK_MSG(down.rank() == 3 && down.dim(0) == count &&
+                      down.dim(1) == d && down.dim(2) == width,
+                  down_name << ": форма " << down.shape() << ", а ждали ("
+                            << count << ", " << d << ", " << width << ")");
+    for (int64_t expert = 0; expert < count; ++expert) {
+      Tensor gate = Tensor::uninitialized(Shape({d, width}));
+      Tensor up = Tensor::uninitialized(Shape({d, width}));
+      Tensor out = Tensor::uninitialized(Shape({width, d}));
+      for (int64_t i = 0; i < width; ++i) {
+        for (int64_t j = 0; j < d; ++j) {
+          gate(j, i) = fused(expert, i, j);
+          up(j, i) = fused(expert, width + i, j);
+          out(i, j) = down(expert, j, i);
+        }
+      }
+      const std::string one = to + our_expert_prefix(expert);
+      copy_into(gate, find_parameter(&parameters, one + "gate.weight"),
+                fused_name, &report.values_copied);
+      copy_into(up, find_parameter(&parameters, one + "up.weight"), fused_name,
+                &report.values_copied);
+      copy_into(out, find_parameter(&parameters, one + "down.weight"),
+                down_name, &report.values_copied);
+    }
+    used.push_back(fused_name);
+    used.push_back(down_name);
+  };
+
   // Блок слоя: нормировки, внимание, FFN. Вынесен в функцию, потому что тот же
   // набор тензоров лежит и у основных слоёв, и у блока модуля MTP — под другим
   // префиксом и с другим номером слоя для выбора плотного/разреженного FFN.
@@ -1471,12 +1514,19 @@ HfImportReport import_hf_weights(const SafeTensors& file,
       // совсем другая матрица, вентиль SwiGLU. Здесь именно роутер, матрица
       // (экспертов, d_model).
       transposed(mlp_from + "gate.weight", mlp_to + "router.weight");
-      for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
-        const std::string from = mlp_from + expert_prefix(expert);
-        const std::string to = mlp_to + our_expert_prefix(expert);
-        for (std::size_t i = 0;
-             i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
-          transposed(from + kFfnMatrices[i].theirs, to + kFfnMatrices[i].ours);
+      if (file.has(mlp_from + "experts.gate_up_proj")) {
+        // Слитая выкладка (Qwen3-VL-MoE нынешнего transformers).
+        import_fused_experts(mlp_from + "experts.gate_up_proj",
+                             mlp_from + "experts.down_proj", mlp_to);
+      } else {
+        for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
+          const std::string from = mlp_from + expert_prefix(expert);
+          const std::string to = mlp_to + our_expert_prefix(expert);
+          for (std::size_t i = 0;
+               i < sizeof(kFfnMatrices) / sizeof(kFfnMatrices[0]); ++i) {
+            transposed(from + kFfnMatrices[i].theirs,
+                       to + kFfnMatrices[i].ours);
+          }
         }
       }
       if (shape.moe_sigmoid_router) {
@@ -1534,43 +1584,8 @@ HfImportReport import_hf_weights(const SafeTensors& file,
             target + "moe_pre_norm.weight");
       plain(source + "post_feedforward_layernorm_2.weight",
             target + "moe_post_norm.weight");
-      const int64_t count = shape.moe_experts;
-      const int64_t width = shape.moe_hidden;
-      const int64_t d = shape.d_model;
-      const std::string fused_name = source + "experts.gate_up_proj";
-      const std::string down_name = source + "experts.down_proj";
-      const Tensor fused = read_float(fused_name).contiguous();
-      const Tensor down = read_float(down_name).contiguous();
-      LLM_CHECK_MSG(fused.rank() == 3 && fused.dim(0) == count &&
-                        fused.dim(1) == 2 * width && fused.dim(2) == d,
-                    fused_name << ": форма " << fused.shape() << ", а ждали ("
-                               << count << ", " << 2 * width << ", " << d
-                               << ")");
-      LLM_CHECK_MSG(down.rank() == 3 && down.dim(0) == count &&
-                        down.dim(1) == d && down.dim(2) == width,
-                    down_name << ": форма " << down.shape() << ", а ждали ("
-                              << count << ", " << d << ", " << width << ")");
-      for (int64_t expert = 0; expert < count; ++expert) {
-        Tensor gate = Tensor::uninitialized(Shape({d, width}));
-        Tensor up = Tensor::uninitialized(Shape({d, width}));
-        Tensor out = Tensor::uninitialized(Shape({width, d}));
-        for (int64_t i = 0; i < width; ++i) {
-          for (int64_t j = 0; j < d; ++j) {
-            gate(j, i) = fused(expert, i, j);
-            up(j, i) = fused(expert, width + i, j);
-            out(i, j) = down(expert, j, i);
-          }
-        }
-        const std::string one = to + our_expert_prefix(expert);
-        copy_into(gate, find_parameter(&parameters, one + "gate.weight"),
-                  fused_name, &report.values_copied);
-        copy_into(up, find_parameter(&parameters, one + "up.weight"),
-                  fused_name, &report.values_copied);
-        copy_into(out, find_parameter(&parameters, one + "down.weight"),
-                  down_name, &report.values_copied);
-      }
-      used.push_back(fused_name);
-      used.push_back(down_name);
+      import_fused_experts(source + "experts.gate_up_proj",
+                           source + "experts.down_proj", to);
     }
 
     if (shape.ple_residual) {
