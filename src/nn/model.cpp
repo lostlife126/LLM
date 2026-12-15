@@ -3413,11 +3413,8 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
                               << config_.max_seq_len);
 
   if (config_.gemma3n()) {
-    LLM_CHECK_MSG(images == nullptr,
-                  "изображения у Gemma 3n не поддержаны: её башни мы не "
-                  "читаем");
-    return hidden_states_gemma3n(ids, batch, seq, position_offset, cache,
-                                 stats);
+    return hidden_states_gemma3n(ids, batch, seq, position_offset, cache, stats,
+                                 images);
   }
 
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
@@ -3615,11 +3612,55 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
 
 Var Model::hidden_states_gemma3n(const std::vector<int32_t>& ids, int64_t batch,
                                  int64_t seq, int64_t position_offset,
-                                 KvCache* cache, ForwardStats* stats) const {
+                                 KvCache* cache, ForwardStats* stats,
+                                 const ImageFeatures* images) const {
   const int64_t d = config_.d_model;
   const int64_t layers = config_.n_layers;
   const int64_t width = config_.per_layer_dim;
-  const Var embedded = embed(ids, batch, seq);
+  Var embedded = embed(ids, batch, seq);
+
+  // Мягкие токены башен (modeling_gemma3n.py, Gemma3nModel.forward): строки
+  // эмбеддинга на местах заглушек заменяются признаками изображения или звука
+  // (masked_scatter), и это происходит ДО входов по слоям и потоков AltUp —
+  // проекция входа по слоям берёт уже подставленные строки. Строки токенов
+  // словарей модальностей (в том числе eoi, id 262144) вызывающий кладёт сюда
+  // же, посчитав их жёстким путём проектора. Видимость остаётся причинной: у
+  // Gemma 3n двунаправленных блоков изображения нет. Входы по слоям на этих
+  // позициях берут строку нуль, как и у них (id вне словаря таблицы).
+  if (images != nullptr) {
+    LLM_CHECK_MSG(!images->bidirectional_blocks &&
+                      images->prefix_lengths.empty() &&
+                      images->deepstack.empty(),
+                  "у Gemma 3n видимость токенов башен причинная: блоки, "
+                  "префикс и DeepStack не применяются");
+    const int64_t rows = batch * seq;
+    const int64_t m = static_cast<int64_t>(images->positions.size());
+    LLM_CHECK_MSG(images->features.shape().rank() == 2 &&
+                      images->features.shape().dim(0) == m &&
+                      images->features.shape().dim(1) == d,
+                  "векторов башни " << images->features.shape() << ", ждали ("
+                                    << m << ", " << d << ")");
+    std::vector<char> replaced(static_cast<std::size_t>(rows), 0);
+    for (int64_t i = 0; i < m; ++i) {
+      const int64_t at = images->positions[static_cast<std::size_t>(i)];
+      LLM_CHECK_MSG(at >= 0 && at < rows, "позиция токена башни "
+                                              << at << " вне входа из " << rows
+                                              << " строк");
+      LLM_CHECK_MSG(!replaced[static_cast<std::size_t>(at)],
+                    "позиция токена башни " << at << " повторена");
+      replaced[static_cast<std::size_t>(at)] = 1;
+    }
+    std::vector<int32_t> kept;
+    for (int64_t i = 0; i < rows; ++i)
+      if (!replaced[static_cast<std::size_t>(i)])
+        kept.push_back(static_cast<int32_t>(i));
+    const Var flat = autograd::reshape(embedded, Shape({rows, d}));
+    embedded = autograd::reshape(
+        autograd::combine_rows(
+            {autograd::take_rows(flat, kept), images->features},
+            {kept, images->positions}, rows),
+        Shape({batch, seq, d}));
+  }
 
   // Входы по слоям (get_per_layer_inputs, project_per_layer_inputs): токен вне
   // словаря таблицы берёт строку нуль; таблица умножается на корень из ширины

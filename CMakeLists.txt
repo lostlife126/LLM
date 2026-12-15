@@ -112,6 +112,7 @@ add_library(llm_core
   src/nn/vision.cpp
   src/nn/siglip.cpp
   src/nn/gemma3n_audio.cpp
+  src/nn/gemma3n_inputs.cpp
   src/nn/mobilenet_v5.cpp
   src/nn/audio_input.cpp
   src/nn/deepseek_vl.cpp

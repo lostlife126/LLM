@@ -1358,7 +1358,8 @@ class Model {
   autograd::Var hidden_states_gemma3n(const std::vector<int32_t>& ids,
                                       int64_t batch, int64_t seq,
                                       int64_t position_offset, KvCache* cache,
-                                      ForwardStats* stats) const;
+                                      ForwardStats* stats,
+                                      const ImageFeatures* images) const;
 
   // Таблица эмбеддингов, уложенная транспонированной и в половинной
   // разрядности: d_model строк, vocab столбцов. Пуста, пока pack_half не

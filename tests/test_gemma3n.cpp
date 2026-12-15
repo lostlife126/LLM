@@ -18,6 +18,7 @@
 #include "autograd/node.h"
 #include "autograd/ops.h"
 #include "gradcheck.h"
+#include "nn/gemma3n_inputs.h"
 #include "nn/kv_cache.h"
 #include "nn/model.h"
 #include "serialize/checkpoint.h"
@@ -1088,4 +1089,220 @@ LLM_TEST(Gemma3n, ConfigIsValidatedComparedAndSerialized) {
     LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
                   "после загрузки логиты расходятся");
   }
+}
+
+LLM_TEST(Gemma3n, TowerRowsReplaceEmbeddingsBeforePerLayerInputs) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(text_config(), "g3n", 64);
+  llm::nn::Model model(config.model, 77);
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  std::uint64_t seed = 500;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    Tensor& value = params[i].value->value();
+    const bool is_norm = params[i].name.find("norm") != std::string::npos;
+    const Tensor fresh = random_tensor(
+        value.shape(), ++seed, is_norm ? 0.6f : -0.4f, is_norm ? 1.4f : 0.4f);
+    for (int64_t k = 0; k < value.numel(); ++k)
+      value.data()[k] = fresh.data()[k];
+  }
+  const llm::autograd::NoGradGuard no_grad;
+  // Заглушка — токен 14 (вне словаря входов по слоям из 12 — строка нуль, как у
+  // токена 0). Если признак на её месте равен эмбеддингу токена 0, выход
+  // обязан совпасть с выходом на токене 0 побитово: подстановка идёт до
+  // входов по слоям и потоков AltUp, и строка нуль у обоих одна.
+  const std::vector<int32_t> with_token = {3, 0, 5, 0, 7, 2};
+  std::vector<int32_t> with_placeholder = with_token;
+  with_placeholder[1] = 14;
+  with_placeholder[3] = 14;
+  const Tensor rows = model.embed(with_token, 1, 6).value().contiguous();
+  Tensor two = Tensor::zeros(llm::Shape({2, kD}));
+  for (int64_t c = 0; c < kD; ++c) {
+    two.data()[c] = rows.data()[1 * kD + c];
+    two.data()[kD + c] = rows.data()[3 * kD + c];
+  }
+  llm::nn::ImageFeatures same;
+  same.positions = {1, 3};
+  same.features = Var::constant(two);
+  const Tensor want = model.forward(with_token, 1, 6).value().contiguous();
+  const Tensor got = model.forward_with_images(with_placeholder, 1, 6, same)
+                         .value()
+                         .contiguous();
+  for (int64_t i = 0; i < want.numel(); ++i)
+    LLM_CHECK_MSG(want.data()[i] == got.data()[i], "логит " << i);
+
+  // Другие признаки — другой выход, причём не только в самих позициях, а и
+  // дальше (причинность вперёд), но не раньше первой подмены.
+  llm::nn::ImageFeatures other = same;
+  other.features =
+      Var::constant(random_tensor(llm::Shape({2, kD}), 91, -1.0f, 1.0f));
+  const Tensor changed =
+      model.forward_with_images(with_placeholder, 1, 6, other)
+          .value()
+          .contiguous();
+  const int64_t vocab = config.model.vocab_size;
+  float before = 0.0f, after = 0.0f;
+  for (int64_t k = 0; k < vocab; ++k) {
+    before = std::max(before, std::fabs(changed.data()[k] - want.data()[k]));
+    after = std::max(after, std::fabs(changed.data()[5 * vocab + k] -
+                                      want.data()[5 * vocab + k]));
+  }
+  LLM_CHECK_EQ(before, 0.0f);  // позиция 0 стоит раньше подмены
+  LLM_CHECK_GT(after, 1e-4f);
+
+  // Отказы: блоки и префикс Gemma 3 здесь не применяются, форма, повтор.
+  llm::nn::ImageFeatures bad = same;
+  bad.bidirectional_blocks = true;
+  LLM_EXPECT_THROWS(model.forward_with_images(with_placeholder, 1, 6, bad));
+  bad = same;
+  bad.positions = {1, 1};
+  LLM_EXPECT_THROWS(model.forward_with_images(with_placeholder, 1, 6, bad));
+  bad = same;
+  bad.positions = {1, 9};
+  LLM_EXPECT_THROWS(model.forward_with_images(with_placeholder, 1, 6, bad));
+  bad = same;
+  bad.features = Var::constant(Tensor::zeros(llm::Shape({3, kD})));
+  LLM_EXPECT_THROWS(model.forward_with_images(with_placeholder, 1, 6, bad));
+}
+
+LLM_TEST(Gemma3n, MultimodalInputAssemblyFollowsTheirOrder) {
+  // Малые словари: зрение с 20 (5 токенов), звук с 25 (5 токенов), текст до 30;
+  // заглушки — 21 (изображение) и 26 (звук); eoi — 20 (в словаре зрения),
+  // eoa — 25 (в словаре звука).
+  llm::nn::Gemma3nTokens tokens;
+  tokens.image = 21;
+  tokens.audio = 26;
+  tokens.text_vocab = 30;
+  tokens.audio_soft_tokens = 6;
+  tokens.vision_offset = 20;
+  tokens.audio_offset = 25;
+
+  llm::nn::MobileNetV5Config vc;
+  vc.image_size = 16;
+  vc.stem_channels = 8;
+  for (int i = 0; i < 4; ++i)
+    vc.stages.push_back(
+        llm::nn::MobileNetV5Config::parse_block("er_r1_k3_s2_e2_c8"));
+  vc.msfa_channels = 16;
+  vc.msfa_resolution = 1;
+  vc.text_hidden = kD;
+  vc.vocab_size = 5;
+  vc.vocab_offset = 20;
+  llm::nn::MobileNetV5Encoder vision(vc, 3);
+  llm::nn::Gemma3nAudioConfig ac;
+  ac.vocab_size = 5;
+  ac.vocab_offset = 25;
+  ac.hidden_size = 16;
+  ac.conf_num_attention_heads = 2;
+  ac.conf_num_hidden_layers = 1;
+  ac.input_feat_size = 8;
+  ac.sscp_channels[0] = 4;
+  ac.sscp_channels[1] = 3;
+  ac.text_hidden = kD;
+  llm::nn::Gemma3nAudioEncoder audio(ac, 4);
+  const llm::autograd::NoGradGuard no_grad;
+
+  // Два места изображения, 3 места звука-признаков... звука 6 мест (лимит).
+  const std::vector<int32_t> ids = {1,  20, 21, 21, 2,  25, 26,
+                                    26, 26, 26, 26, 26, 3};
+  const Tensor image_rows = random_tensor(llm::Shape({2, kD}), 41, -1.0f, 1.0f);
+  const Tensor audio_rows = random_tensor(llm::Shape({4, kD}), 42, -1.0f, 1.0f);
+  const Var image_features = Var::constant(image_rows);
+  const Var audio_features = Var::constant(audio_rows);
+  const std::vector<char> invalid = {0, 0, 1, 0};
+  llm::nn::Gemma3nMedia media;
+  media.vision = &vision;
+  media.image_features = &image_features;
+  media.audio = &audio;
+  media.audio_features = &audio_features;
+  media.audio_invalid = &invalid;
+  const llm::nn::ImageFeatures out =
+      llm::nn::gemma3n_multimodal_features(ids, tokens, media, kD);
+
+  // Что положено по их порядку, собрано здесь вручную по позициям.
+  const Tensor eoi = vision.embed_hard({0}).value().contiguous();
+  const Tensor eoa = audio.embed_hard({0}).value().contiguous();
+  // Заполнитель — жёсткий токен text_vocab - 1 = 29 -> 4 в словаре звука.
+  const Tensor pad = audio.embed_hard({4}).value().contiguous();
+  const Tensor features = out.features.value().contiguous();
+  LLM_CHECK_EQ(features.dim(0), static_cast<int64_t>(out.positions.size()));
+  std::map<int32_t, std::vector<float>> got;
+  for (std::size_t r = 0; r < out.positions.size(); ++r) {
+    LLM_CHECK(got.find(out.positions[r]) == got.end());
+    got[out.positions[r]] = std::vector<float>(features.data() + r * kD,
+                                               features.data() + (r + 1) * kD);
+  }
+  // Каждая подставленная позиция — это токен-заглушка или токен словаря
+  // модальности, и только они.
+  std::size_t expected = 0;
+  for (std::size_t i = 0; i < ids.size(); ++i)
+    if (ids[i] >= 20) ++expected;
+  LLM_CHECK_EQ(got.size(), expected);
+  const auto row_of = [&](const Tensor& t, int64_t r) {
+    return std::vector<float>(t.data() + r * kD, t.data() + (r + 1) * kD);
+  };
+  LLM_CHECK(got[1] == row_of(eoi, 0));  // eoi: жёсткий путь зрения
+  LLM_CHECK(got[2] == row_of(image_rows, 0));  // первое место изображения
+  LLM_CHECK(got[3] == row_of(image_rows, 1));
+  LLM_CHECK(got[5] == row_of(eoa, 0));  // eoa: жёсткий путь звука
+  LLM_CHECK(got[6] == row_of(audio_rows, 0));
+  LLM_CHECK(got[7] == row_of(audio_rows, 1));
+  LLM_CHECK(got[8] == row_of(pad, 0));  // кадр-заполнитель
+  LLM_CHECK(got[9] == row_of(audio_rows, 3));
+  LLM_CHECK(got[10] == row_of(pad, 0));  // дополнение до лимита
+  LLM_CHECK(got[11] == row_of(pad, 0));
+  LLM_CHECK(got.find(0) == got.end() && got.find(4) == got.end() &&
+            got.find(12) == got.end());
+
+  // Отказы: число мест и признаков, токены без проектора, лишние признаки.
+  llm::nn::Gemma3nMedia none;
+  LLM_EXPECT_THROWS(
+      llm::nn::gemma3n_multimodal_features(ids, tokens, none, kD));
+  llm::nn::Gemma3nMedia text_only;
+  const std::vector<int32_t> plain = {1, 2, 3};
+  LLM_CHECK_EQ(
+      llm::nn::gemma3n_multimodal_features(plain, tokens, text_only, kD)
+          .positions.size(),
+      static_cast<std::size_t>(0));
+  LLM_EXPECT_THROWS(
+      llm::nn::gemma3n_multimodal_features(plain, tokens, media, kD));
+  llm::nn::Gemma3nMedia short_audio = media;
+  const Var one_row =
+      Var::constant(random_tensor(llm::Shape({3, kD}), 43, -1.0f, 1.0f));
+  const std::vector<char> one_invalid = {0, 0, 0};
+  short_audio.audio_features = &one_row;
+  short_audio.audio_invalid = &one_invalid;
+  // 3 кадра + 3 строки дополнения = 6 мест: подходит.
+  LLM_CHECK_EQ(
+      llm::nn::gemma3n_multimodal_features(ids, tokens, short_audio, kD)
+          .positions.size(),
+      expected);
+  // 5 кадров + одна строка дополнения: граница «лимит минус один».
+  llm::nn::Gemma3nMedia five = media;
+  const Var five_rows =
+      Var::constant(random_tensor(llm::Shape({5, kD}), 44, -1.0f, 1.0f));
+  const std::vector<char> five_invalid = {0, 0, 0, 0, 0};
+  five.audio_features = &five_rows;
+  five.audio_invalid = &five_invalid;
+  const llm::nn::ImageFeatures five_out =
+      llm::nn::gemma3n_multimodal_features(ids, tokens, five, kD);
+  LLM_CHECK_EQ(five_out.positions.size(), expected);
+  {
+    const Tensor f = five_out.features.value().contiguous();
+    std::map<int32_t, int64_t> at;
+    for (std::size_t r = 0; r < five_out.positions.size(); ++r)
+      at[five_out.positions[r]] = static_cast<int64_t>(r);
+    for (int64_t c = 0; c < kD; ++c)
+      LLM_CHECK(f.data()[at[11] * kD + c] == pad.data()[c]);
+    for (int64_t c = 0; c < kD; ++c)
+      LLM_CHECK(f.data()[at[10] * kD + c] ==
+                five_rows.value().contiguous().data()[4 * kD + c]);
+  }
+  llm::nn::Gemma3nTokens fewer = tokens;
+  fewer.audio_soft_tokens = 5;  // мест 6, признаков 5
+  LLM_EXPECT_THROWS(
+      llm::nn::gemma3n_multimodal_features(ids, fewer, media, kD));
+  llm::nn::Gemma3nMedia no_vision = media;
+  no_vision.vision = nullptr;
+  LLM_EXPECT_THROWS(
+      llm::nn::gemma3n_multimodal_features(ids, tokens, no_vision, kD));
 }
