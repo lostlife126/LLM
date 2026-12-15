@@ -234,9 +234,9 @@ void smart_resize(int64_t height, int64_t width, int64_t factor,
 // Изображение (3, H, W) со значениями 0..255 — ЦЕЛИКОМ УЖЕ нужного размера (H и
 // W кратны patch_size * merge) — в патчи: умножение на 1/255, нормировка
 // средним и разбросом CLIP, нарезка в порядке блоков слияния, кадр повторяется
-// temporal_patch_size раз. Растяжение до нужного размера (бикубическое у них)
-// мы не делаем: у проекта нет ни декодера картинок, ни ресайзера, и подменять
-// его похожим значило бы выдать приближение за их обработку.
+// temporal_patch_size раз. Растяжение до нужного размера (бикубическое, по
+// smart_resize) вместе с этой нарезкой делает qwen_vl_prepare_image
+// (nn/image_input.h).
 Tensor patchify_image(const Tensor& pixels, const VisionConfig& config,
                       VisionGrid* grid);
 

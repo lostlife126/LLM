@@ -112,6 +112,12 @@ add_library(llm_core
   src/nn/vision.cpp
   src/nn/siglip.cpp
   src/nn/deepseek_vl.cpp
+  src/nn/image_input.cpp
+  src/image/image.cpp
+  src/image/resize.cpp
+  src/image/inflate.cpp
+  src/image/png.cpp
+  src/image/jpeg.cpp
   src/tokenizer/bpe.cpp
   src/tokenizer/char_bpe.cpp
   src/data/dataset.cpp
@@ -235,6 +241,7 @@ add_executable(llm_tests
   tests/test_vision.cpp
   tests/test_siglip.cpp
   tests/test_deepseek_vl.cpp
+  tests/test_image.cpp
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp

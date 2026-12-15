@@ -111,8 +111,8 @@ class SiglipEncoder {
 // Изображение (3, image_size, image_size) со значениями 0..255, уже нужного
 // размера, — в патчи: умножение на 1/255, нормировка (x - mean) / std, нарезка
 // строка за строкой, внутри патча (канал, строка, столбец). Растяжение до
-// image_size (билинейное у Gemma3ImageProcessor) и «pan and scan» мы не делаем:
-// у проекта нет ни декодера, ни ресайзера.
+// image_size (билинейное у Gemma3ImageProcessor) делает gemma3_prepare_image
+// (nn/image_input.h); «pan and scan» мы не делаем.
 Tensor siglip_patchify(const Tensor& pixels, const SiglipConfig& config);
 
 // Номера позиций, где стоит токен-заглушка изображения (маска
