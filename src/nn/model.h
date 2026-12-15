@@ -225,9 +225,18 @@ enum class Prepared {
 class Norm {
  public:
   Norm() {}
+  // Вес нормировки начинается с тождественного преобразования: единица при
+  // обычном весе, нуль при (1 + вес). Случайных чисел не тратит, rng нужен лишь
+  // ради единообразия конструкторов слоёв.
   explicit Norm(const ModelConfig& config, Rng* rng);
 
+  // Нормирует по последней оси: RMSNorm (с весом-множителем или с весом
+  // (1 + вес) при zero_centered) либо LayerNorm со свободным членом — по
+  // выбору конфигурации. Форма выхода равна форме входа.
   autograd::Var forward(const autograd::Var& input) const;
+  // Отдаёт обучаемые параметры нормировки наружу под именами prefix.weight и
+  // (только у LayerNorm) prefix.bias. Ссылки отдаются на изменение: так
+  // оптимизатор, чекпоинт и импорт чужих весов пишут прямо в слой.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
   // При дообучении адаптерами масштабы нормировок обычно тоже замораживают:
@@ -371,7 +380,18 @@ class Linear {
   // Хранится ли матрица только квантованной. См. WeightStorage.
   bool quantized_only() const { return quantized_only_; }
 
+  // y = x * W (+ b) над последней осью: вход (..., in_features), выход
+  // (..., out_features). Вид веса выбирается по обстоятельствам: без float-
+  // веса (kInt8Only/kInt4Only) считает по квантованному; иначе четырёх- или
+  // восьмиразрядная копия идёт только на проходе без градиента и при малом
+  // числе строк входа (на большом она медленнее обычной), половинная — на
+  // любом числе строк, но тоже без градиента; во всех прочих случаях — обычный
+  // float, и при включённом адаптере к нему прибавляется вклад LoRA.
   autograd::Var forward(const autograd::Var& input) const;
+  // Отдаёт параметры слоя наружу: prefix.weight (или квантованный слот у
+  // kInt8Only/kInt4Only), prefix.bias при наличии и prefix.lora_a/lora_b при
+  // навешенном адаптере. Ссылки на изменение; при prepared == kRelease
+  // подготовленные копии объявляются недействительными (см. Prepared).
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -440,6 +460,7 @@ class Linear {
   // в память, float-веса надо не держать вовсе, а для этого нужна загрузка
   // сразу в квантованный вид — отдельная работа.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
   // Пользуется ли прямой проход квантованным весом прямо сейчас. Адаптер LoRA
@@ -457,6 +478,8 @@ class Linear {
   // в режиме kInt4Only четыре разряда — единственная копия, и вернуть надо её
   // размер.
   bool uses_int4() const { return !int4_.values.empty() && !has_lora_; }
+  // Объявляет четырёхразрядную копию недействительной — по тем же причинам,
+  // что drop_int8: вес мог измениться.
   void drop_int4();
 
   // Объявляет квантованную копию недействительной. Зовётся всюду, где вес
@@ -468,6 +491,8 @@ class Linear {
   void drop_half();
 
  private:
+  // Прямой проход слоя без float-веса (режимы kInt8Only и kInt4Only): считает
+  // по квантованной матрице, градиента нет.
   autograd::Var forward_quantized_only(const autograd::Var& input) const;
 
   autograd::Var weight_;
@@ -538,8 +563,14 @@ class Attention {
             WeightStorage storage = WeightStorage::kFloat,
             bool shares_kv = false);
 
+  // Навешивает адаптеры на те из проекций q/k/v/o, которые выбраны в
+  // LoraConfig; у слоя с общим KV ключей и значений нет, и для них адаптеров
+  // тоже нет.
   void enable_lora(const LoraConfig& config, Rng* rng);
+  // Вплавляет адаптеры проекций в базовые веса (Linear::merge_lora).
   void merge_lora();
+  // Замораживает всё обучаемое слоя: проекции q/k/v/o, масштабы нормировки
+  // запросов и ключей и стоки внимания. Нужно режиму дообучения адаптерами.
   void freeze();
 
   // position_offset — абсолютная позиция первого запроса. При обучении нуль,
@@ -563,11 +594,19 @@ class Attention {
                         SharedKv* store = nullptr,
                         const AttentionReachPtr& reach = nullptr,
                         const CrossMemory* memory = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
+  // Готовит копии проекций q, k, v (если слой не берёт чужой KV) и o в
+  // половинной разрядности; подробности и причины — у Linear::pack_half.
   void pack_half();
+  // Квантует те же проекции и возвращает суммарный размер копий в байтах
+  // (Linear::pack_int8). pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
  private:
@@ -612,8 +651,12 @@ class CrossAttention {
 
   autograd::Var forward(const autograd::Var& input, const CrossMemory& memory,
                         int64_t layer) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
+  // Замораживает четыре проекции перекрёстного внимания (q, k, v, o).
   void freeze();
 
  private:
@@ -650,15 +693,25 @@ class Mlp {
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
+  // Навешивает адаптеры на gate/up/down, выбранные в LoraConfig.
   void enable_lora(const LoraConfig& config, Rng* rng);
+  // Вплавляет адаптеры в базовые веса.
   void merge_lora();
+  // Замораживает проекции FFN: gate (если FFN вентильный), up и down.
   void freeze();
 
+  // Те же матрицы в половинной разрядности: gate (если есть), up, down.
   void pack_half();
+  // Квантует gate (если есть), up и down; возвращает размер копий в
+  // байтах. pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
  private:
@@ -716,12 +769,23 @@ class LatentAttention {
                         KvCache* cache = nullptr, int64_t layer = 0,
                         ForwardStats* stats = nullptr,
                         IndexTrace* index_trace = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
+  // Замораживает проекции MLA (запроса — сразу или через сжатие, ключей и
+  // значений через сжатие, выхода), нормировки сжатых представлений и,
+  // если включён DSA, индексатор.
   void freeze();
+  // Готовит половинную копию всех проекций MLA, кроме индексатора DSA
+  // (он остаётся в float: это лёгкий отбор, а не большие матрицы).
   void pack_half();
+  // Квантует проекции MLA и возвращает размер копий в байтах. Индексатор
+  // DSA не квантуется. pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
   // Плотное внимание вместо выбора индексатором (разогрев индексатора).
@@ -809,11 +873,21 @@ class LinearAttention {
   autograd::Var forward(const autograd::Var& input,
                         const LinearState& state = LinearState(),
                         LinearState* final_state = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
+  // Замораживает проекции слоя линейного внимания, ядро свёртки,
+  // параметры забывания и вес нормировки выхода.
   void freeze();
+  // Половинная копия всех пяти проекций (qkv, gate, beta, decay, output).
   void pack_half();
+  // Квантует qkv, gate и output; beta и decay не квантуются (в теле
+  // объяснено почему). Возвращает размер копий в байтах. pack_int4 — то же
+  // в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
  private:
@@ -863,11 +937,21 @@ class RgLru {
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         const LinearState& state = LinearState(),
                         LinearState* final_state = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
+  // Замораживает три линейные проекции и все рекуррентные параметры
+  // (свёртка, два гейта, параметр забывания).
   void freeze();
+  // Половинная копия трёх линейных проекций слоя.
   void pack_half();
+  // Квантует три линейные проекции; гейты и параметр забывания остаются
+  // в float. Возвращает размер копий в байтах. pack_int4 — то же в четыре
+  // разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
  private:
@@ -917,12 +1001,21 @@ class MoeMlp {
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr,
                         RouterTrace* trace = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
+  // Замораживает роутер, всех экспертов и общий эксперт с вентилем.
   void freeze();
+  // Половинная копия роутера, экспертов и общего эксперта.
   void pack_half();
+  // Квантует экспертов и общий эксперт; роутер и вентиль общего эксперта
+  // остаются в float (причина — в теле). Возвращает размер копий в байтах.
+  // pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
   // Правило сдвига роутера по числам назначений за период (экспертов штук):
@@ -976,11 +1069,18 @@ class Gemma3nLayer {
   autograd::Var per_layer(const autograd::Var& first,
                           const autograd::Var& per_layer_input) const;
 
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
+  // Замораживает матрицы AltUp (предсказание, коррекция, роутер), LAuReL и
+  // вход по слою (вентиль и проекция) вместе с их нормировками.
   void freeze();
 
  private:
+  // Коэффициенты AltUp «модальностей»: нормировка, множитель 1/d,
+  // проекция роутера и tanh. Из них слой берёт веса предсказания и коррекции.
   autograd::Var modalities(const autograd::Var& x) const;
 
   ModelConfig config_;
@@ -1025,18 +1125,32 @@ class Block {
                         IndexTrace* index_trace = nullptr,
                         const AttentionReachPtr& reach = nullptr,
                         const CrossMemory* memory = nullptr) const;
+  // Отдаёт параметры слоя наружу под именами prefix.* — для оптимизатора,
+  // чекпоинта и импорта чужих весов. Вложенные слои получают префиксы вида
+  // prefix.query, prefix.key и так далее. prepared — см. Prepared.
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
   // Плотное внимание у слоя с индексатором: разогрев индексатора.
   void set_dsa_dense(bool dense) { latent_attention_.set_dense(dense); }
 
+  // Навешивает адаптеры на проекции внимания и FFN слоя. Для слоёв
+  // Gemma 3n, перекрёстного внимания, линейного внимания, MLA и экспертов
+  // не описано — отказ.
   void enable_lora(const LoraConfig& config, Rng* rng);
+  // Вплавляет адаптеры в базовые веса слоя.
   void merge_lora();
+  // Замораживает всё обучаемое слоя: нормировки, смешивание позиций
+  // (внимание, MLA, линейное или RG-LRU), перекрёстный подслой и FFN.
   void freeze();
 
+  // Готовит половинные копии матриц слоя: смешивание позиций и FFN. Для
+  // слоёв с перекрёстным вниманием не описано — отказ.
   void pack_half();
+  // Квантует матрицы слоя и возвращает размер копий в байтах (тот же
+  // отказ у перекрёстного внимания). pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
   // Правило сдвига роутера, см. MoeMlp::update_bias. Слой плотный — ничего не
@@ -1224,6 +1338,9 @@ class Model {
   // обычной модели ничего не делает.
   void finish_loading();
 
+  // Число параметров модели: сумма размеров всех слотов, и квантованных
+  // тоже (в логических элементах, а не в байтах). Обход идёт с kKeep, то есть
+  // подготовленные для инференса копии не отзываются.
   int64_t parameter_count();
 
   // Сколько байт занимают веса в памяти прямо сейчас: float-параметры отдельно,
@@ -1234,6 +1351,7 @@ class Model {
     int64_t float_bytes = 0;
     int64_t quantized_bytes = 0;
   };
+  // Считает WeightBytes по текущим слотам; копии для инференса не входят.
   WeightBytes weight_bytes();
 
   // Сколько байт занимают копии ТАБЛИЦЫ ЭМБЕДДИНГОВ, подготовленные для
@@ -1246,6 +1364,8 @@ class Model {
   // Только те, до которых доходит градиент. Оптимизатор берёт их: заводить
   // моменты Адама на замороженный вес — чистая трата памяти.
   std::vector<NamedParameter> trainable_parameters();
+  // Число параметров, до которых доходит градиент (замороженные и
+  // квантованные слоты не считаются). Обход с kKeep, копии не отзываются.
   int64_t trainable_parameter_count();
 
   // Переводит модель в режим дообучения адаптерами: базовые веса
@@ -1278,7 +1398,11 @@ class Model {
   // раз: gemm_half_b транспонирования не умеет, а при однократной подготовке
   // проще переложить, чем учить.
   void pack_half();
+  // Квантует веса всех линейных слоёв (и выходную проекцию при связанных
+  // эмбеддингах) в восемь разрядов и возвращает размер копий в байтах.
+  // pack_int4 — то же в четыре разряда.
   int64_t pack_int8();
+  // То же в четыре разряда (разбор — у pack_int8 и core/int4.h).
   int64_t pack_int4();
 
   // Подготовка к инференсу в обычной разрядности.
