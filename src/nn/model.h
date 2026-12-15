@@ -15,6 +15,7 @@
 #define LLM_NN_MODEL_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,12 @@
 #include "nn/mrope.h"
 
 namespace llm {
+namespace ops {
+struct AttentionReach;
+}  // namespace ops
 namespace nn {
+
+using AttentionReachPtr = std::shared_ptr<const ops::AttentionReach>;
 
 // Как хранятся большие матрицы весов линейных слоёв.
 //
@@ -320,6 +326,13 @@ constexpr int64_t kInt4OnlyMaxRows = 32;
 // слоя номер i они ПРИБАВЛЯЮТСЯ к скрытому состоянию на тех же позициях. Слоёв
 // не больше, чем у модели; пусто — как у Qwen2-VL и Qwen2.5-VL.
 struct ImageFeatures {
+  // Gemma 3: токены одного изображения видят друг друга целиком, а не только
+  // назад (двунаправленные блоки поверх причинной маски). Блок — максимальная
+  // цепочка подряд идущих позиций positions внутри одной строки батча; два
+  // изображения без разделителя дают ОДИН блок, как у
+  // get_block_sequence_ids_for_mask. Только для входа с нуля (смещение позиции
+  // нуль, кэш пуст): блок целиком обязан попасть в один вызов.
+  bool bidirectional_blocks = false;
   std::vector<int32_t> positions;
   autograd::Var features;
   std::vector<autograd::Var> deepstack;
@@ -528,7 +541,8 @@ class Attention {
                         ForwardStats* stats = nullptr,
                         const MropePositions* mrope = nullptr,
                         const SharedKv* reuse = nullptr,
-                        SharedKv* store = nullptr) const;
+                        SharedKv* store = nullptr,
+                        const AttentionReachPtr& reach = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -965,7 +979,8 @@ class Block {
                         ForwardStats* stats = nullptr,
                         RouterTrace* trace = nullptr,
                         const MropePositions* mrope = nullptr,
-                        IndexTrace* index_trace = nullptr) const;
+                        IndexTrace* index_trace = nullptr,
+                        const AttentionReachPtr& reach = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out,
                Prepared prepared = Prepared::kRelease);
 
@@ -989,7 +1004,8 @@ class Block {
   // Смешивание позиций: обычное внимание или линейное, по виду слоя.
   autograd::Var mix(const autograd::Var& input, int64_t position_offset,
                     KvCache* cache, int64_t layer, ForwardStats* stats,
-                    const MropePositions* mrope, IndexTrace* index_trace) const;
+                    const MropePositions* mrope, IndexTrace* index_trace,
+                    const AttentionReachPtr& reach) const;
 
   // FFN слоя: плотный или разреженный.
   autograd::Var feed_forward(const autograd::Var& input, ForwardStats* stats,

@@ -110,6 +110,7 @@ add_library(llm_core
   src/nn/model.cpp
   src/nn/mrope.cpp
   src/nn/vision.cpp
+  src/nn/siglip.cpp
   src/tokenizer/bpe.cpp
   src/tokenizer/char_bpe.cpp
   src/data/dataset.cpp
@@ -231,6 +232,7 @@ add_executable(llm_tests
   tests/test_dca.cpp
   tests/test_mrope.cpp
   tests/test_vision.cpp
+  tests/test_siglip.cpp
   tests/test_dsa.cpp
   tests/test_dsa_train.cpp
   tests/test_qwen3_next.cpp

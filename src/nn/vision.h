@@ -176,6 +176,9 @@ struct VisionParameter {
   autograd::Var* value = nullptr;
   bool transpose = false;
   bool flatten = false;
+  // Ранг тензора файла, который сводится в матрицу (flatten): у Conv3d Qwen —
+  // пять осей, у Conv2d SigLIP — четыре.
+  int source_rank = 5;
 };
 
 class VisionEncoder {

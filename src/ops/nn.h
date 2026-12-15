@@ -14,6 +14,7 @@
 #define LLM_OPS_NN_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "core/tensor.h"
 
@@ -239,6 +240,21 @@ float root_mean_square(const Tensor& input);
 Tensor causal_mask(const Tensor& scores, int64_t query_offset,
                    int64_t window = 0);
 
+// Двунаправленные блоки поверх причинной маски (Gemma 3: токены ОДНОГО
+// изображения видят друг друга целиком, modeling_gemma3.py,
+// get_block_sequence_ids_for_mask и masking_utils.blockwise_overlay). Для
+// запроса q внутри блока, кончающегося ключом e, видимы все ключи до e
+// включительно, а не только до q. Видимое множество остаётся ОТРЕЗКОМ
+// [первый по окну, max(q, e)], поэтому слитое ядро меняется только верхней
+// границей строки. last[b * queries + q] — последний видимый ключ запроса q
+// элемента батча b (в абсолютных номерах ключей, не меньше q + query_offset);
+// ось матриц оценок — (батч, головы), голова матрицы m — m % (matrices /
+// batches).
+struct AttentionReach {
+  std::vector<int32_t> last;
+  int64_t batches = 1;
+};
+
 // Слитая цепочка внимания: softmax(маска(scores * scale)).
 //
 // Собрана в одну операцию не ради красоты. Порознь это шесть проходов по
@@ -279,7 +295,8 @@ Tensor causal_mask(const Tensor& scores, int64_t query_offset,
 // порядок осей значит выдать каждой голове чужой сток: модель останется
 // работоспособной и будет считать не то.
 Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
-                      int64_t window = 0, const Tensor& sinks = Tensor());
+                      int64_t window = 0, const Tensor& sinks = Tensor(),
+                      const AttentionReach* reach = nullptr);
 
 // Обратный проход слитой цепочки. Маска в нём не участвует: на закрытых
 // позициях выход нулевой, а производная softmax пропорциональна выходу,
@@ -304,7 +321,8 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                float scale, int64_t query_offset,
                                int64_t sink_heads = 0,
-                               Tensor* sink_grad = nullptr);
+                               Tensor* sink_grad = nullptr,
+                               const AttentionReach* reach = nullptr);
 Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset,
                             int64_t window = 0);
 

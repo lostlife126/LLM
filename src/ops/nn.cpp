@@ -376,8 +376,46 @@ int64_t first_visible(int64_t position, int64_t window) {
 
 }  // namespace
 
+namespace {
+
+void check_reach(const AttentionReach* reach, int64_t matrices,
+                 int64_t queries) {
+  if (reach == nullptr) {
+    return;
+  }
+  LLM_CHECK_MSG(reach->batches >= 1 && matrices % reach->batches == 0,
+                "число матриц оценок " << matrices
+                                       << " не делится на число элементов "
+                                          "батча "
+                                       << reach->batches);
+  LLM_CHECK_MSG(
+      static_cast<int64_t>(reach->last.size()) == reach->batches * queries,
+      "длина таблицы видимости " << reach->last.size() << ", ждали "
+                                 << reach->batches << " x " << queries);
+}
+
+// Число видимых ключей запроса: диагональ плюс, если задано, продолжение до
+// конца блока. Не меньше диагонали: блок только добавляет ключи.
+int64_t reach_available(const AttentionReach* reach, int64_t matrix,
+                        int64_t matrices, int64_t queries, int64_t query,
+                        int64_t query_offset) {
+  int64_t last = query + query_offset;
+  if (reach != nullptr) {
+    const int64_t batch = matrix / (matrices / reach->batches);
+    const int64_t extra =
+        reach->last[static_cast<std::size_t>(batch * queries + query)];
+    if (extra > last) {
+      last = extra;
+    }
+  }
+  return last + 1;
+}
+
+}  // namespace
+
 Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
-                      int64_t window, const Tensor& sinks) {
+                      int64_t window, const Tensor& sinks,
+                      const AttentionReach* reach) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
@@ -401,6 +439,7 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
     return out;
   }
   const int64_t matrices = scores.numel() / (queries * keys);
+  check_reach(reach, matrices, queries);
 
   Tensor holder;
   const float* x = dense_data(scores, &holder);
@@ -420,7 +459,8 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
       const int64_t row = matrix * queries + query;
       // Сколько ключей видит этот запрос: себя и всё прошлое, но не больше, чем
       // есть ключей.
-      const int64_t available = query + query_offset + 1;
+      const int64_t available = reach_available(reach, matrix, matrices,
+                                                queries, query, query_offset);
       const int64_t limit =
           available < keys ? (available > 0 ? available : 0) : keys;
       // Граница обрезается по limit, и это не перестраховка. Окно может
@@ -498,7 +538,8 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
 
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                float scale, int64_t query_offset,
-                               int64_t sink_heads, Tensor* sink_grad) {
+                               int64_t sink_heads, Tensor* sink_grad,
+                               const AttentionReach* reach) {
   const int64_t keys = output.dim(-1);
   const int64_t queries = output.dim(-2);
 
@@ -511,6 +552,7 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
     return out;
   }
   const int64_t matrices = output.numel() / (queries * keys);
+  check_reach(reach, matrices, queries);
 
   // Частичные суммы по матрицам, по одной на матрицу. Нужны потому, что
   // градиент стока — это редукция ПО матрицам и запросам, а делится работа по
@@ -535,7 +577,8 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
     double sink_total = 0.0;
     for (int64_t query = 0; query < queries; ++query) {
       const int64_t row = matrix * queries + query;
-      const int64_t available = query + query_offset + 1;
+      const int64_t available = reach_available(reach, matrix, matrices,
+                                                queries, query, query_offset);
       const int64_t limit =
           available < keys ? (available > 0 ? available : 0) : keys;
       const float* g_row = g + row * keys;

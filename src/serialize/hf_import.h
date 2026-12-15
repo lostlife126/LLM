@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "nn/model.h"
+#include "nn/siglip.h"
 #include "serialize/hf_config.h"
 #include "serialize/safetensors.h"
 
@@ -82,6 +83,16 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 // число прочитанных тензоров.
 int64_t import_vision_weights(const SafeTensors& file,
                               nn::VisionEncoder* tower);
+
+// Веса башни SigLIP и проектора Gemma 3 из файла HF. Башня лежит под
+// vision_tower.vision_model. (прежняя выкладка) либо vision_tower. /
+// model.vision_tower. (нынешняя), проектор — под multi_modal_projector. или
+// model.multi_modal_projector.; ядро Conv2d (E, C, P, P) сводится в (E, C*P*P)
+// и транспонируется, а mm_input_projection_weight уже лежит как (башня, текст)
+// и НЕ транспонируется. Головы пулинга (head.*) не читаются: Gemma 3 берёт
+// last_hidden_state. Возвращает число прочитанных тензоров.
+int64_t import_siglip_weights(const SafeTensors& file,
+                              nn::SiglipEncoder* tower);
 
 // Обратное преобразование: наша модель — в набор тензоров в раскладке
 // HuggingFace. Нужно ровно затем, чтобы проверить прямое.

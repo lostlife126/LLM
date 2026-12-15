@@ -461,10 +461,11 @@ Var softcap(const Var& input, float scale, float cap) {
 }
 
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window, const Var& sinks) {
+                   int64_t window, const Var& sinks,
+                   const std::shared_ptr<const ops::AttentionReach>& reach) {
   const Tensor& sink_values = sinks.value();
   Tensor value = ops::masked_softmax(scores.value(), scale, query_offset,
-                                     window, sink_values);
+                                     window, sink_values, reach.get());
   const bool track_scores = tracking(scores);
   const bool track_sinks = tracking(sinks);
   if (!track_scores && !track_sinks) {
@@ -488,11 +489,11 @@ Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
   const int64_t sink_heads = sink_values.defined() ? sink_values.numel() : 0;
   return Var::from_op(std::move(value), "masked_softmax", std::move(parents),
                       [scores_node, sinks_node, saved_output, scale,
-                       query_offset, sink_heads](const Tensor& grad) {
+                       query_offset, sink_heads, reach](const Tensor& grad) {
                         Tensor sink_grad;
                         Tensor grad_scores = ops::masked_softmax_backward(
                             grad, saved_output, scale, query_offset, sink_heads,
-                            sinks_node ? &sink_grad : nullptr);
+                            sinks_node ? &sink_grad : nullptr, reach.get());
                         if (scores_node) {
                           scores_node->accumulate(std::move(grad_scores));
                         }

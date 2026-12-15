@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "nn/config.h"
+#include "nn/siglip.h"
 #include "nn/vision.h"
 #include "serialize/quant_formats.h"
 
@@ -74,6 +75,11 @@ struct HfConfig {
   nn::VisionConfig vision;
   // Служебные токены изображений из config.json; -1, если поля нет. Заглушки
   // image_token_id в тексте заменяются векторами башни.
+  // Башня SigLIP и проектор Gemma 3 (model_type gemma3 с vision_config); у
+  // остальных семейств ложно. Токены заглушки, начала и конца изображения —
+  // image_token_id, vision_start_token_id (boi) и vision_end_token_id (eoi).
+  bool has_siglip = false;
+  nn::SiglipConfig siglip;
   int64_t image_token_id = -1;
   int64_t video_token_id = -1;
   int64_t vision_start_token_id = -1;

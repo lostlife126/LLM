@@ -1239,8 +1239,45 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
   const bool vl = outer_name == "qwen2_vl" || outer_name == "qwen2_5_vl" ||
                   outer_name == "qwen3_vl";
+  // Многомодальная Gemma 3: текст — в text_config (Gemma3TextConfig), рядом
+  // SigLIP и проектор. Умолчания полей текста — класса, а не нули: в
+  // config.json настоящих выпусков перечислено лишь то, что отличается от них.
+  const bool g3 = outer_name == "gemma3";
+  // Gemma3TextConfig (configuration_gemma3.py, прочитан): умолчания полей.
+  const JsonDocument g3_defaults = JsonDocument::parse(
+      "{\"vocab_size\":262208,\"hidden_size\":2304,\"intermediate_size\":9216,"
+      "\"num_hidden_layers\":26,\"num_attention_heads\":8,"
+      "\"num_key_value_heads\":4,\"head_dim\":256,"
+      "\"hidden_activation\":\"gelu_pytorch_tanh\","
+      "\"max_position_embeddings\":131072,\"rms_norm_eps\":1e-6,"
+      "\"query_pre_attn_scalar\":256,\"sliding_window\":4096,"
+      "\"tie_word_embeddings\":true,\"attention_bias\":false,"
+      "\"bos_token_id\":2,\"eos_token_id\":1,\"pad_token_id\":0}");
   JsonValue root = file_root;
   bool nested_text = false;
+  if (g3) {
+    root = file_root.find("text_config");
+    LLM_CHECK_MSG(
+        given(root) && root.is_object(),
+        origin << ": это описание многомодальной Gemma 3, а в нём нет "
+                  "text_config; у текстового выпуска (1B) "
+                  "model_type=\"gemma3_text\"");
+    nested_text = true;
+    for (std::size_t i = 0; i < file_root.size(); ++i) {
+      const std::string name = file_root.key_at(i);
+      const bool known =
+          name == "model_type" || name == "architectures" ||
+          name == "text_config" || name == "vision_config" ||
+          name == "mm_tokens_per_image" || name == "boi_token_index" ||
+          name == "eoi_token_index" || name == "image_token_index" ||
+          name == "boi_token_id" || name == "eoi_token_id" ||
+          name == "image_token_id" || name == "initializer_range" ||
+          name == "tie_word_embeddings" || name == "quantization_config" ||
+          is_harmless(name);
+      LLM_CHECK_MSG(known, origin << ": рядом с text_config поле \"" << name
+                                  << "\", которого мы не разбираем");
+    }
+  }
   if (vl && given(file_root.find("text_config"))) {
     root = file_root.find("text_config");
     LLM_CHECK_MSG(root.is_object(), origin << ": text_config не объект");
@@ -1262,7 +1299,75 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   }
 
   HfConfig result;
-  result.vision_wrapper = vl;
+  result.vision_wrapper = vl || g3;
+  if (g3) {
+    // Служебные токены лежат под прежними (…_index) или новыми (…_id) именами.
+    const auto token = [&](const char* index_name, const char* id_name,
+                           int64_t fallback) {
+      const JsonValue a = file_root.find(index_name);
+      const JsonValue b = file_root.find(id_name);
+      return given(a) ? a.integer() : (given(b) ? b.integer() : fallback);
+    };
+    result.image_token_id =
+        token("image_token_index", "image_token_id", 262144);
+    result.vision_start_token_id =
+        token("boi_token_index", "boi_token_id", 255999);
+    result.vision_end_token_id =
+        token("eoi_token_index", "eoi_token_id", 256000);
+    const JsonValue vision = file_root.find("vision_config");
+    nn::SiglipConfig& s = result.siglip;
+    // SiglipVisionConfig (configuration_siglip.py, прочитан): умолчания класса.
+    if (given(vision)) {
+      LLM_CHECK_MSG(vision.is_object(), origin << ": vision_config не объект");
+      for (std::size_t i = 0; i < vision.size(); ++i) {
+        const std::string name = vision.key_at(i);
+        const JsonValue value = vision.value_at(i);
+        if (name == "hidden_size")
+          s.hidden_size = value.integer();
+        else if (name == "intermediate_size")
+          s.intermediate_size = value.integer();
+        else if (name == "num_hidden_layers")
+          s.num_layers = value.integer();
+        else if (name == "num_attention_heads")
+          s.num_heads = value.integer();
+        else if (name == "num_channels")
+          s.channels = value.integer();
+        else if (name == "image_size")
+          s.image_size = value.integer();
+        else if (name == "patch_size")
+          s.patch_size = value.integer();
+        else if (name == "layer_norm_eps")
+          s.layer_norm_eps = value.number();
+        else if (name == "hidden_act") {
+          const std::string act = value.text();
+          if (act == "gelu_pytorch_tanh" || act == "gelu_new")
+            s.activation = nn::VisionActivation::kGeluTanh;
+          else if (act == "gelu")
+            s.activation = nn::VisionActivation::kGelu;
+          else if (act == "quick_gelu")
+            s.activation = nn::VisionActivation::kQuickGelu;
+          else if (act == "silu")
+            s.activation = nn::VisionActivation::kSilu;
+          else
+            LLM_CHECK_MSG(false, origin << ": vision_config.hidden_act \""
+                                        << act << "\" мы не считаем");
+        } else {
+          // model_type, vision_use_head (голова пулинга Gemma 3 не нужна),
+          // attention_dropout и прочее, что на вычисление не влияет.
+          result.ignored.push_back("vision_config." + name);
+        }
+      }
+    }
+    const JsonValue tokens = file_root.find("mm_tokens_per_image");
+    if (given(tokens)) {
+      s.mm_tokens_per_image = tokens.integer();
+    }
+    s.text_hidden = root.find("hidden_size").defined()
+                        ? root.find("hidden_size").integer()
+                        : g3_defaults.root().find("hidden_size").integer();
+    s.validate();
+    result.has_siglip = given(vision);
+  }
   if (vl) {
     const char* const token_fields[4] = {"image_token_id", "video_token_id",
                                          "vision_start_token_id",
@@ -1381,24 +1486,40 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
   // прошло бы молча. Имя попадает сюда и тогда, когда поля в файле нет: это
   // отметка «этому семейству такое поле известно».
   std::vector<std::string> consumed;
-  const auto take = [&root, &consumed](const char* name) -> JsonValue {
+  // У многомодальной Gemma 3 отсутствующее поле текста берётся из умолчаний
+  // Gemma3TextConfig.
+  const auto take = [&root, &consumed, g3,
+                     &g3_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
-    return root.find(name);
+    const JsonValue found = root.find(name);
+    if (g3 && !found.defined()) {
+      return g3_defaults.root().find(name);
+    }
+    return found;
   };
   // Для обязательных полей — field, а не find: отсутствие обязано называть
   // имя. «Обращение к неопределённому значению» вместо «нет поля
   // hidden_size» отличается ровно тем, что по второму видно, что делать.
-  const auto require = [&root, &consumed](const char* name) -> JsonValue {
+  const auto require = [&root, &consumed, g3,
+                        &g3_defaults](const char* name) -> JsonValue {
     consumed.push_back(name);
+    if (g3 && !root.find(name).defined()) {
+      return g3_defaults.root().field(name);
+    }
     return root.field(name);
   };
 
   // --- семейство ---
 
   const JsonValue type_field = take("model_type");
+  // У text_config Gemma 3 model_type может отсутствовать: тип по умолчанию у
+  // подконфига — gemma3_text.
   const std::string model_type =
       vl ? outer_name
-         : (type_field.defined() ? type_field.text() : std::string());
+         : (g3 ? (root.find("model_type").defined()
+                      ? root.find("model_type").text()
+                      : std::string("gemma3_text"))
+               : (type_field.defined() ? type_field.text() : std::string()));
 
   LLM_CHECK_MSG(
       model_type != "qwen3_5",

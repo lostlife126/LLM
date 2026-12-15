@@ -538,7 +538,7 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 Var Attention::forward(const Var& input, int64_t position_offset,
                        KvCache* cache, int64_t layer, ForwardStats* stats,
                        const MropePositions* mrope, const SharedKv* reuse,
-                       SharedKv* store) const {
+                       SharedKv* store, const AttentionReachPtr& reach) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
@@ -819,7 +819,7 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // бы выдерживать руками.
   const Var weights =
       autograd::masked_softmax(scores, softmax_scale, position_offset,
-                               config_.layer_window(layer), sinks_);
+                               config_.layer_window(layer), sinks_, reach);
   if (stats != nullptr) {
     stats->attention_entropy.push_back(
         ops::attention_entropy(weights.value(), position_offset));
@@ -2789,7 +2789,7 @@ Var Block::feed_forward(const Var& input, ForwardStats* stats,
 
 Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
                int64_t layer, ForwardStats* stats, const MropePositions* mrope,
-               IndexTrace* index_trace) const {
+               IndexTrace* index_trace, const AttentionReachPtr& reach) const {
   if (kind_ == LayerKind::kLinearAttention) {
     // Смещение позиции линейному слою не нужно: позицию несёт порядок обхода
     // рекуррентности, а не поворот.
@@ -2818,21 +2818,23 @@ Var Block::mix(const Var& input, int64_t position_offset, KvCache* cache,
     return latent_attention_.forward(input, position_offset, cache, layer,
                                      stats, index_trace);
   }
-  return attention_.forward(input, position_offset, cache, layer, stats, mrope);
+  return attention_.forward(input, position_offset, cache, layer, stats, mrope,
+                            nullptr, nullptr, reach);
 }
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats, RouterTrace* trace,
-                   const MropePositions* mrope, IndexTrace* index_trace) const {
+                   const MropePositions* mrope, IndexTrace* index_trace,
+                   const AttentionReachPtr& reach) const {
   LLM_CHECK_MSG(!config_.gemma3n(),
                 "слой Gemma 3n работает с потоками AltUp: forward_streams");
   Var output;
   if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
-    const Var attended = dropout(
-        mix(input, position_offset, cache, layer, stats, mrope, index_trace),
-        config_.dropout);
+    const Var attended = dropout(mix(input, position_offset, cache, layer,
+                                     stats, mrope, index_trace, reach),
+                                 config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
     const Var transformed =
@@ -2850,7 +2852,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // зануляется та поправка, которая идёт в остаток, то есть уже
     // нормированная.
     Var attended = mix(attention_norm_.forward(input), position_offset, cache,
-                       layer, stats, mrope, index_trace);
+                       layer, stats, mrope, index_trace, reach);
     if (config_.sandwich_norm) {
       attended = attention_post_norm_.forward(attended);
     }
@@ -3164,6 +3166,7 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
   // сами, чтобы слой эмбеддингов не знал про батчи.
   Var hidden = embed(ids, batch, seq);
+  AttentionReachPtr reach;
   if (images != nullptr) {
     const int64_t rows = batch * seq;
     const int64_t m = static_cast<int64_t>(images->positions.size());
@@ -3182,6 +3185,41 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
       LLM_CHECK_MSG(!replaced[static_cast<std::size_t>(at)],
                     "позиция изображения " << at << " повторена");
       replaced[static_cast<std::size_t>(at)] = 1;
+    }
+    if (images->bidirectional_blocks) {
+      LLM_CHECK_MSG(
+          position_offset == 0 && (cache == nullptr || cache->length() == 0),
+          "двунаправленные блоки изображения считаются только на "
+          "входе с нуля (смещение 0, кэш пуст): блок обязан целиком "
+          "лежать в одном вызове");
+      std::shared_ptr<ops::AttentionReach> made =
+          std::make_shared<ops::AttentionReach>();
+      made->batches = batch;
+      made->last.assign(static_cast<std::size_t>(rows), 0);
+      for (int64_t b = 0; b < batch; ++b) {
+        int64_t s = 0;
+        while (s < seq) {
+          const int64_t row = b * seq + s;
+          if (!replaced[static_cast<std::size_t>(row)]) {
+            made->last[static_cast<std::size_t>(row)] = static_cast<int32_t>(s);
+            ++s;
+            continue;
+          }
+          // Цепочка подряд идущих позиций изображения: все её токены видят
+          // ключи до конца цепочки.
+          int64_t end = s;
+          while (end + 1 < seq &&
+                 replaced[static_cast<std::size_t>(b * seq + end + 1)]) {
+            ++end;
+          }
+          for (int64_t k = s; k <= end; ++k) {
+            made->last[static_cast<std::size_t>(b * seq + k)] =
+                static_cast<int32_t>(end);
+          }
+          s = end + 1;
+        }
+      }
+      reach = made;
     }
     std::vector<int32_t> kept;
     for (int64_t i = 0; i < rows; ++i) {
@@ -3227,7 +3265,7 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     static_cast<int64_t>(layer), stats, trace,
-                                    mrope, index_trace);
+                                    mrope, index_trace, reach);
     // DeepStack: после первых слоёв к строкам изображения прибавляются
     // признаки промежуточных слоёв башни.
     if (images != nullptr && layer < images->deepstack.size()) {

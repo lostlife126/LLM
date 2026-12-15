@@ -812,6 +812,9 @@ bool is_vision_tensor(const std::string& name) {
   // и эмбеддеры мультимодальных токенов рядом с языковой моделью.
   return starts_with(name, "visual.") || starts_with(name, "model.visual.") ||
          starts_with(name, "model.vision_tower.") ||
+         starts_with(name, "vision_tower.") ||
+         starts_with(name, "multi_modal_projector.") ||
+         starts_with(name, "model.multi_modal_projector.") ||
          starts_with(name, "model.audio_tower.") ||
          starts_with(name, "model.embed_vision.") ||
          starts_with(name, "model.embed_audio.");
@@ -846,6 +849,16 @@ HfImportReport import_hf_weights(const SafeTensors& file,
           if (starts_with(name, "model.language_model.")) {
             return "model." +
                    name.substr(std::string("model.language_model.").size());
+          }
+          // Прежняя выкладка многомодальной Gemma 3: текст — вложенный
+          // Gemma3ForCausalLM под language_model. (model.X и lm_head.X внутри).
+          if (starts_with(name, "language_model.model.")) {
+            return "model." +
+                   name.substr(std::string("language_model.model.").size());
+          }
+          if (starts_with(name, "language_model.lm_head.")) {
+            return "lm_head." +
+                   name.substr(std::string("language_model.lm_head.").size());
           }
           return name;
         });
@@ -2280,6 +2293,81 @@ void write_safetensors(const std::string& path,
   LLM_CHECK_MSG(file.good(), "запись " << path << " не удалась");
 }
 
+namespace {
+
+// Читает один параметр башни: сводит ядро свёртки в матрицу и транспонирует
+// матрицы (выход, вход) в нашу раскладку. Форма проверяется точно.
+void load_vision_parameter(const SafeTensors& file, const std::string& name,
+                           const nn::VisionParameter& p) {
+  LLM_CHECK_MSG(file.has(name), "в файле нет тензора " << name);
+  Tensor value = file.read(name);
+  if (p.flatten) {
+    // (E, C, [T,] P, P) -> (E, C * [T *] P * P): порядок осей патча тот же,
+    // что выдаёт patchify_image / siglip_patchify.
+    LLM_CHECK_MSG(value.rank() == p.source_rank, name << ": ждали ранг "
+                                                      << p.source_rank << ", а "
+                                                      << value.rank());
+    value = value.contiguous().reshape(
+        Shape({value.dim(0), value.numel() / value.dim(0)}));
+  }
+  if (p.transpose) {
+    LLM_CHECK_MSG(value.rank() == 2, name << ": ждали матрицу");
+    value = transpose_matrix(value);
+  }
+  Tensor& target = p.value->value();
+  LLM_CHECK_MSG(value.shape() == target.shape(),
+                name << ": форма " << value.shape() << ", а башне нужна "
+                     << target.shape());
+  const Tensor dense = value.contiguous();
+  std::copy(dense.data(), dense.data() + dense.numel(), target.data());
+}
+
+}  // namespace
+
+int64_t import_siglip_weights(const SafeTensors& file,
+                              nn::SiglipEncoder* tower) {
+  LLM_CHECK(tower != nullptr);
+  // Приставка башни: прежняя выкладка держит SiglipVisionModel с вложенным
+  // vision_model, нынешняя — без него; поверх — model. у нынешней обёртки
+  // Gemma3Model. Выбирается по тензору-метке, а не «что найдётся».
+  const char* const tower_options[4] = {"vision_tower.vision_model.",
+                                        "model.vision_tower.vision_model.",
+                                        "model.vision_tower.", "vision_tower."};
+  std::string prefix;
+  for (int i = 0; i < 4 && prefix.empty(); ++i) {
+    if (file.has(std::string(tower_options[i]) +
+                 "embeddings.patch_embedding.weight")) {
+      prefix = tower_options[i];
+    }
+  }
+  LLM_CHECK_MSG(!prefix.empty(),
+                "в файле нет весов башни SigLIP (vision_tower.*)");
+  const char* const projector_options[2] = {"multi_modal_projector.",
+                                            "model.multi_modal_projector."};
+  std::string projector;
+  for (int i = 0; i < 2 && projector.empty(); ++i) {
+    if (file.has(std::string(projector_options[i]) +
+                 "mm_input_projection_weight")) {
+      projector = projector_options[i];
+    }
+  }
+  LLM_CHECK_MSG(!projector.empty(),
+                "в файле нет проектора (multi_modal_projector.*)");
+  int64_t used = 0;
+  std::vector<nn::VisionParameter> parameters = tower->tower_parameters();
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    parameters[i].source_rank = 4;
+    load_vision_parameter(file, prefix + parameters[i].name, parameters[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> heads = tower->projector_parameters();
+  for (std::size_t i = 0; i < heads.size(); ++i) {
+    load_vision_parameter(file, projector + heads[i].name, heads[i]);
+    ++used;
+  }
+  return used;
+}
+
 int64_t import_vision_weights(const SafeTensors& file,
                               nn::VisionEncoder* tower) {
   LLM_CHECK(tower != nullptr);
@@ -2298,28 +2386,7 @@ int64_t import_vision_weights(const SafeTensors& file,
   int64_t used = 0;
   const std::vector<nn::VisionParameter> parameters = tower->parameters();
   for (std::size_t i = 0; i < parameters.size(); ++i) {
-    const nn::VisionParameter& p = parameters[i];
-    const std::string name = prefix + p.name;
-    LLM_CHECK_MSG(file.has(name), "в файле нет тензора " << name);
-    Tensor value = file.read(name);
-    if (p.flatten) {
-      // (E, C, T, P, P) -> (E, C * T * P * P): порядок осей патча тот же, что
-      // выдаёт patchify_image.
-      LLM_CHECK_MSG(value.rank() == 5,
-                    name << ": ждали ранг 5, а " << value.rank());
-      value = value.contiguous().reshape(
-          Shape({value.dim(0), value.numel() / value.dim(0)}));
-    }
-    if (p.transpose) {
-      LLM_CHECK_MSG(value.rank() == 2, name << ": ждали матрицу");
-      value = transpose_matrix(value);
-    }
-    Tensor& target = p.value->value();
-    LLM_CHECK_MSG(value.shape() == target.shape(),
-                  name << ": форма " << value.shape() << ", а башне нужна "
-                       << target.shape());
-    const Tensor dense = value.contiguous();
-    std::copy(dense.data(), dense.data() + dense.numel(), target.data());
+    load_vision_parameter(file, prefix + parameters[i].name, parameters[i]);
     ++used;
   }
   return used;

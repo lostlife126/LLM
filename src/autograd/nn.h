@@ -9,12 +9,16 @@
 #define LLM_AUTOGRAD_NN_H_
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "autograd/node.h"
 #include "core/span.h"
 
 namespace llm {
+namespace ops {
+struct AttentionReach;
+}  // namespace ops
 namespace autograd {
 
 // Нормировка по последней оси с обучаемым масштабом.
@@ -91,8 +95,14 @@ Var causal_mask(const Var& scores, int64_t query_offset, int64_t window = 0);
 // раздельной побитово — см. ops/nn.h.
 // sinks — стоки внимания, один обучаемый скаляр на голову; пустой Var
 // означает, что их нет. Разбор — в ops/nn.h.
-Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window = 0, const Var& sinks = Var());
+//
+// reach — двунаправленные блоки (ops::AttentionReach): запросы внутри блока
+// видят ключи до его конца. Общий владелец, потому что обратному проходу
+// таблица нужна и после возврата из прямого.
+Var masked_softmax(
+    const Var& scores, float scale, int64_t query_offset, int64_t window = 0,
+    const Var& sinks = Var(),
+    const std::shared_ptr<const ops::AttentionReach>& reach = nullptr);
 
 // Выбор строк таблицы по индексам токенов. Результат: (ids.size(), dim).
 Var embedding(const Var& weight, const std::vector<int32_t>& ids);
