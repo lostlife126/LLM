@@ -43,22 +43,47 @@
 namespace llm {
 namespace nn {
 
+// Описание звуковой башни. Имена полей — те же, что у Gemma3nAudioConfig в
+// transformers (conf_* — конформер, sscp_* — «sub-sample convolution
+// projection», две свёртки в начале), значения по умолчанию — класса. Все они
+// читаются из config.json как есть; единственное, чего в файле нет, —
+// text_hidden: ширину языковой модели вызывающий берёт у текстовой части.
 struct Gemma3nAudioConfig {
+  // Словарь жёстких токенов модальности: vocab_size строк таблицы, номер
+  // токена в тексте — vocab_offset + номер строки. Заглушки и специальные
+  // токены звука лежат в конце словаря текста (262272 и выше).
   int64_t vocab_size = 128;
   int64_t vocab_offset = 262144 + 128;
+  // Число мел-полос на кадр (ширина входа первой свёртки по частоте).
   int64_t input_feat_size = 128;
+  // Ширина потока конформера и размер выхода башни до проектора.
   int64_t hidden_size = 1536;
   float rms_norm_eps = 1e-6f;
+  // Значения перед нормировками и после проекций ограничиваются по модулю этим
+  // числом. У выпущенных моделей оно 1e10, то есть практически ничего не
+  // делает, но это часть вычисления, и при малом значении (в тестах) результат
+  // меняется.
   float gradient_clipping = 1e10f;
+  // Внимание локальное: запрос видит ключи в окне [t - (left - 1), t + right];
+  // chunk_size — размер блока запросов у них (нам не нужен, но он входит в
+  // размер контекста и потому проверяется при сверке с блочным эталоном).
   int64_t conf_attention_chunk_size = 12;
   int64_t conf_attention_context_left = 13;
   int64_t conf_attention_context_right = 0;
+  // Мягкий предел оценок внимания: cap * tanh(x / cap).
   float conf_attention_logit_cap = 50.0f;
   int64_t conf_num_attention_heads = 8;
   int64_t conf_num_hidden_layers = 12;
+  // Ядро depthwise-свёртки лёгкого блока (причинное: смотрит только назад).
   int64_t conf_conv_kernel_size = 5;
+  // Из выхода берётся каждый reduction-й кадр. Арифметика настоящей модели:
+  // 100 мел-кадров в секунду, две свёртки шага 2 по времени дают 25, ещё
+  // деление на 4 — 6.25 кадра в секунду, то есть 30 секунд звука — 188
+  // мягких токенов (audio_soft_tokens_per_image).
   int64_t conf_reduction_factor = 4;
+  // Вес остатка у полублоков FFN: x + 0.5 * FFN(x), как у Macaron-конформера.
   float conf_residual_weight = 0.5f;
+  // Каналы двух начальных свёрток и их eps нормировки.
   int64_t sscp_channels[2] = {128, 32};
   float sscp_group_norm_eps = 1e-3f;
   int64_t sscp_kernel[2][2] = {{3, 3}, {3, 3}};  // (время, частота)
@@ -74,7 +99,18 @@ struct Gemma3nAudioConfig {
   void validate() const;
 };
 
-// Что считают три части: свёртки с проекцией, конформер, проектор.
+// Звуковая башня Gemma 3n целиком: от мел-кадров до строк в ширине языковой
+// модели. Три части, и все они здесь:
+//   1. encode: свёртки с накопительной нормировкой -> линейная проекция ->
+//      блоки конформера -> прореживание;
+//   2. embed_soft: проектор мягких признаков (то, что идёт на места заглушек
+//      звука в тексте);
+//   3. embed_hard: проектор жёстких токенов (строка таблицы словаря звука —
+//      так в тексте записаны специальные токены вроде eoa).
+// Батча нет: звук обрабатывается по одному. Все веса — обучаемые листья
+// автограда, поэтому через башню идёт градиент (проверено тестом), хотя
+// обучать её никто не обещал. Раскладка весов — «вход, выход» (как у всех наших
+// Linear), имена для файла отдают tower_parameters и embedder_parameters.
 class Gemma3nAudioEncoder {
  public:
   Gemma3nAudioEncoder(const Gemma3nAudioConfig& config, uint64_t seed);
@@ -99,9 +135,15 @@ class Gemma3nAudioEncoder {
   std::vector<VisionParameter> embedder_parameters();
 
  private:
+  // Полублок FFN конформера: RMSNorm, расширение в 4 раза, SiLU, сужение,
+  // RMSNorm, остаток с весом conf_residual_weight.
   struct FeedForward {
     autograd::Var pre_norm, w1, w2, post_norm;
   };
+  // Один блок конформера в порядке прохода: FFN, внимание (q/k/v, масштаб по
+  // измерениям, проекция относительной позиции, выход и две нормировки),
+  // лёгкая свёртка (две RMSNorm, GLU-вход, depthwise-ядро, выход) и второй
+  // FFN, затем RMSNorm блока.
   struct Block {
     FeedForward start, end;
     autograd::Var attn_pre_norm, q, k, v, per_dim_scale, pos_proj, post,

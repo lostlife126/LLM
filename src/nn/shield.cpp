@@ -8,6 +8,10 @@
 namespace llm {
 namespace nn {
 
+// Берём последнюю позицию, потому что это то место, где модель по их запросу
+// отвечает «Yes» или «No»: причинная модель на последнем токене видит весь
+// запрос и картинку. Экспонента — наша быстрая без libm (ops::exp_array), как
+// везде в проекте: результат не должен зависеть от libm на машине.
 YesNo shieldgemma2_head(const Tensor& logits, int64_t yes_token,
                         int64_t no_token) {
   LLM_CHECK_MSG(

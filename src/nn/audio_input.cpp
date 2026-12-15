@@ -1,3 +1,9 @@
+// Мел-спектрограмма Gemma 3n (описание порядка шагов — в nn/audio_input.h).
+//
+// В файле три части: длины окна, шага и БПФ (производные от миллисекунд и
+// частоты дискретизации, и округляются они именно так, как у них — int(round)),
+// матрица мел-фильтров и сам расчёт кадров. БПФ написан здесь, потому что
+// стандартной библиотеки C++14 для него нет; он в double и для степени двойки.
 #include "nn/audio_input.h"
 
 #include <algorithm>
@@ -25,6 +31,14 @@ int64_t Gemma3nAudioFeatureConfig::fft_length() const {
   return fft_overdrive ? n * 2 : n;
 }
 
+// Матрица мел-фильтров (create_fb_matrix у них, norm=None). Шкала HTK:
+// mel = 2595 * log10(1 + f / 700). Границы n_mels + 2 точек равномерны по
+// мелам между min_frequency и max_frequency, фильтр m — треугольник через
+// точки m, m + 1, m + 2: растёт от нуля на левой до единицы в середине и
+// падает до нуля на правой. Частота бина считается в float32, как у них
+// (np.arange(..., dtype=float32) * (sr / fft)): разница с double мала, но
+// она могла бы сдвинуть бин через границу фильтра. Нормировки по площади
+// (slaney) нет.
 std::vector<double> gemma3n_mel_filters(const Gemma3nAudioFeatureConfig& c) {
   const int64_t n_freqs = c.fft_length() / 2 + 1;
   const int64_t n_mels = c.feature_size;
@@ -59,7 +73,11 @@ std::vector<double> gemma3n_mel_filters(const Gemma3nAudioFeatureConfig& c) {
 
 namespace {
 
-// Рекурсивный по битам БПФ для длины — степени двойки.
+// БПФ по основанию 2 на месте: сначала перестановка по битам, потом проходы
+// длины 2, 4, ..., n с «бабочками». Длина обязана быть степенью двойки (у нас
+// это 1024 при окне 512 и fft_overdrive). Поворотные множители считаются
+// заново через cos/sin на каждый проход — медленнее таблицы, зато без
+// накопления ошибки; кадров мало (сотни), и это не узкое место.
 void fft(std::vector<std::complex<double>>* a) {
   const std::size_t n = a->size();
   for (std::size_t i = 1, j = 0; i < n; ++i) {
@@ -85,6 +103,10 @@ void fft(std::vector<std::complex<double>>* a) {
 
 }  // namespace
 
+// Полный расчёт. Порядок и типы выбраны так, чтобы повторять их NumPy-код:
+// предыскажение и окно — во float (у них звук float32), БПФ, модуль и
+// фильтры — в double (numpy.fft считает в double), логарифм — double, итог
+// кладётся во float32.
 Gemma3nMel gemma3n_audio_features(const std::vector<float>& waveform,
                                   const Gemma3nAudioFeatureConfig& c) {
   LLM_CHECK_MSG(!waveform.empty(), "пустой звук");

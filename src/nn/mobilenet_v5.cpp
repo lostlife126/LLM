@@ -1,3 +1,16 @@
+// Зрительная башня Gemma 3n: MobileNetV5 (см. nn/mobilenet_v5.h за описанием
+// устройства и источниками).
+//
+// Порядок в файле: помощники свёрток («same»-дополнение, выборка окрестностей,
+// плотная и depthwise-свёртка, RMSNorm по каналам), разбор строк блоков и
+// сборка конфигурации mobilenetv5_300m_enc, конструктор (заводит веса по
+// плану каналов), run_block (один блок любого из трёх видов), encode (стебель,
+// стеки, MSFA), проектор и перечень параметров под именами timm.
+//
+// Представление изображения везде одно: «строки» (h * w, c) — позиция строкой,
+// канал столбцом, позиции идут строка за строкой. Так свёртки сводятся к
+// матричным умножениям, а нормировка по каналам — к обычной RMSNorm по
+// последней оси; размеры (h, w) носятся рядом отдельными числами.
 #include "nn/mobilenet_v5.h"
 
 #include <algorithm>
@@ -29,6 +42,15 @@ Var make_filled(int64_t n, float value, const char* name) {
 
 int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
+// Дополнение «same» по TensorFlow, которое timm включает строкой padding=
+// 'same' (layers/padding.py: get_same_padding, pad_same). Выход всегда
+// ceil(n / s) — независимо от ядра; полное дополнение на оси —
+// max((выход - 1) * s + k - n, 0), и слева идёт его половина с округлением
+// вниз, справа остальное. Отличие от «одинаково с обеих сторон» видно ровно
+// там, где полное дополнение нечётно: при шаге 2, ядре 3 и чётном входе оно
+// равно 1, и вся единица уходит вправо. Из-за этого нельзя заменить эту
+// функцию дополнением (k - 1) / 2 с обеих сторон.
+
 // «same» TensorFlow: выход ceil(n / s), дополнение до k (n % s не важно):
 // total = max((ceil(n / s) - 1) * s + k - n, 0), слева total / 2.
 struct SamePad {
@@ -41,7 +63,10 @@ SamePad same_pad(int64_t n, int64_t k, int64_t s) {
   return {out, total / 2};
 }
 
-// Номера строк входа для отвода (ky, kx); за краем — строка из нулей h * w.
+// Номера строк входа для одного отвода ядра (ky, kx), по одной на позицию
+// выхода. Всё, что вылезает за край, указывает на добавочную строку из нулей
+// с номером h * w (её дописывает with_zero_row): так «нулевое дополнение»
+// превращается в обычную выборку строк, и отдельной маски не нужно.
 std::vector<int32_t> tap_indices(int64_t h, int64_t w, int64_t ky, int64_t kx,
                                  int64_t stride, const SamePad& py,
                                  const SamePad& px) {
@@ -113,6 +138,9 @@ Var conv_depthwise(const Var& x, int64_t h, int64_t w, const Var& weight,
   return sum;
 }
 
+// RmsNorm2d из timm: нормировка по каналам в каждой позиции (в нашем
+// представлении — по последней оси) и умножение на вес. Вес здесь — обычный
+// множитель, а не (1 + вес), как у текстовых слоёв Gemma; eps 1e-6.
 Var rms2d(const Var& x, const Var& weight, float eps) {
   return autograd::rms_norm(x, weight, eps, false);
 }
@@ -382,6 +410,8 @@ Var MobileNetV5Encoder::run_block(const Block& b, const Var& x, int64_t* h,
                                   int64_t* w) const {
   const MobileNetV5Block& s = b.spec;
   const float eps = config_.norm_eps;
+  // Остаток есть, только если форма сохраняется: те же каналы и шаг 1. Блоки
+  // со сменой каналов или шагом 2 идут без остатка (has_skip у timm).
   const bool skip = b.in_channels == s.out_channels && s.stride == 1;
   int64_t oh = *h, ow = *w;
   Var y = x;
@@ -421,7 +451,14 @@ Var MobileNetV5Encoder::run_block(const Block& b, const Var& x, int64_t* h,
     }
     if (b.gamma.value().defined()) y = autograd::mul(y, b.gamma);
   } else {
-    // MobileAttention + MultiQueryAttention2d.
+    // MobileAttention + MultiQueryAttention2d. Внимание «с одной головой
+    // ключей»
+    // (multi-query): запросов heads штук, а ключ и значение общие на все
+    // головы, как у MQA в языковых моделях. Позиции — все позиции карты
+    // признаков (n = h * w); ключи и значения при kv_stride 2 берутся с карты,
+    // сжатой depthwise-свёрткой шага 2, чтобы матрица оценок не росла квадратом
+    // от всей карты. Позиционного кодирования у блока нет: позицию несут
+    // свёртки.
     const Var normed = rms2d(x, b.attn_norm, eps);
     const int64_t n = (*h) * (*w);
     Var q = autograd::reshape(autograd::matmul(normed, b.query),
@@ -495,8 +532,12 @@ Var MobileNetV5Encoder::encode(const Tensor& pixels) const {
   }
   LLM_CHECK(taps.size() == 2);
 
-  // MSFA. Меньшее по разрешению растягивается до большего ближайшим соседом:
-  // src = floor(dst * in / out).
+  // MSFA (MobileNetV5MultiScaleFusionAdapter): сливает признаки двух
+  // масштабов. Меньшее по разрешению растягивается до большего ближайшим
+  // соседом, src = floor(dst * in / out) (F.interpolate mode='nearest'); оба
+  // склеиваются по каналам; дальше один блок «расширить в 2 раза и сжать до
+  // 2048 каналов» и, если разрешение выше нужного, усреднение окнами до
+  // msfa_resolution.
   const int64_t high_h = taps[0].h, high_w = taps[0].w;
   std::vector<Var> parts;
   for (const Tap& t : taps) {

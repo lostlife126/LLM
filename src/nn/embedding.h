@@ -27,8 +27,14 @@
 namespace llm {
 namespace nn {
 
+// Режимы пулинга sentence-transformers: среднее по токенам, среднее с делением
+// на корень из длины (вместо длины), первый токен (CLS), максимум по каждому
+// каналу. Каждому соответствует поле pooling_mode_* в 1_Pooling/config.json.
 enum class PoolingMode { kMean, kMeanSqrtLen, kCls, kMax };
 
+// Один шаг конвейера после энкодера: пулинг, плотный слой или нормировка.
+// Полезные поля зависят от вида: у пулинга — pooling, у плотного слоя — weight,
+// bias и активация, у нормировки — ничего (L2 по вектору).
 struct EmbeddingStep {
   enum Kind { kPooling, kDense, kNormalize };
   Kind kind = kPooling;
@@ -39,6 +45,11 @@ struct EmbeddingStep {
   bool tanh_activation = false;
 };
 
+// Конвейер «последовательность токенов -> один вектор» для моделей
+// эмбеддингов (EmbeddingGemma). Энкодер — наша Model с двунаправленным
+// вниманием, всё остальное — список шагов в порядке modules.json. Класс
+// ничего не обучает и не хранит энкодер: его передают при вызове, так что
+// один конвейер подходит к любой модели с той же шириной.
 class EmbeddingPipeline {
  public:
   // Каталог в формате sentence-transformers: modules.json и каталоги модулей.

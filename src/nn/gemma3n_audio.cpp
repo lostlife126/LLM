@@ -1,3 +1,16 @@
+// Звуковая башня Gemma 3n (см. nn/gemma3n_audio.h за общим описанием).
+//
+// Файл устроен так: сначала мелкие помощники (инициализация, RMSNorm,
+// ограничение значений, накопительная сумма), потом свёртки (conv_rows) и
+// накопительная групповая нормировка, потом Gemma3nAudioEncoder: конструктор
+// (заводит все веса в порядке прохода), attention (локальное внимание), encode
+// (весь проход), проекторы и перечень параметров для чтения файла.
+//
+// Единый принцип: всё, что у них сделано ради XLA и TPU (блоки по 12 запросов,
+// относительный сдвиг через дополнение и перестановку, батч), у нас записано
+// проще, но даёт те же числа; доказательством служит тест
+// Gemma3nAudio.EncoderMatchesBlockwiseReferenceWithMaskAndClipping, где
+// эталон написан по их коду буквально.
 #include "nn/gemma3n_audio.h"
 
 #include <algorithm>
@@ -44,7 +57,9 @@ Var clip(const Var& x, float c) {
 }
 
 // Нижнетреугольная матрица из единиц (n, n): накопительная сумма по времени
-// записана как умножение на неё.
+// записана как умножение на неё. Накопительной суммы по оси в автограде нет,
+// а матричное умножение в нём есть и дифференцируется; длины здесь —
+// десятки-сотни шагов, так что матрица n x n ничего не стоит.
 Var lower_ones(int64_t n) {
   Tensor t = Tensor::zeros(Shape({n, n}));
   for (int64_t i = 0; i < n; ++i)
@@ -194,7 +209,10 @@ Var Gemma3nAudioEncoder::attention(const Block& b, const Var& x,
   const int64_t right = config_.conf_attention_context_right;
   const int64_t slots = left + right + 1;
 
-  // q * (hd^-0.5 / softplus(0)) * softplus(per_dim_scale).
+  // Запросы масштабируются поэлементно: q * (hd^-0.5 / softplus(0)) *
+  // softplus(per_dim_scale), где per_dim_scale — обучаемый вектор по
+  // измерениям головы. Деление на softplus(0) = ln 2 нужно, чтобы нулевой
+  // per_dim_scale давал обычный множитель hd^-0.5 (так сделаны у них).
   const float q_scale = static_cast<float>(
       std::pow(static_cast<double>(hd), -0.5) / std::log(2.0));
   Var q = autograd::reshape(autograd::matmul(x, b.q), Shape({t, heads, hd}));
@@ -238,8 +256,12 @@ Var Gemma3nAudioEncoder::attention(const Block& b, const Var& x,
           autograd::transpose(key_windows, -2, -1)),
       Shape({heads, t, slots}));
 
-  // Позиционная часть: синусоидальный сигнал относительного расстояния d через
-  // pos_proj, по головам.
+  // Позиционная часть: синусоидальный сигнал относительного расстояния d
+  // (первые hidden/2 каналов — синусы, вторые — косинусы, частоты от 1 до
+  // 1e-4 по геометрической прогрессии) проходит через pos_proj и делится на
+  // головы; оценка позиции запроса t и ключа j — скалярное произведение
+  // запроса на проекцию сигнала расстояния t - j. Сигнал не зависит от
+  // входа, поэтому считается один раз на слой для всех slots расстояний.
   const int64_t timescales = hidden / 2;
   const double increment =
       std::log(1.0e4 / 1.0) /
@@ -309,8 +331,11 @@ Var Gemma3nAudioEncoder::encode(const Tensor& mel,
       autograd::reshape(x, Shape({t, f * config_.sscp_channels[1]})),
       input_proj_);
 
-  // Маска кадров после свёрток: исходный кадр с номером t_sub * (произведение
-  // шагов по времени), не дальше последнего.
+  // Маска кадров после свёрток. Каждый кадр после двух свёрток шага 2
+  // «отвечает» за четыре исходных; заполнителем он считается, если заполнителем
+  // был кадр с номером t_sub * 4 (так у них, `gather` по таким индексам). Номер
+  // обрезается до последнего кадра: у хвоста свёртки с дополнением снизу
+  // дают на один-два кадра больше, чем влезает.
   int64_t stride_product = 1;
   for (int i = 0; i < 2; ++i) stride_product *= config_.sscp_stride[i][0];
   std::vector<char> mask(static_cast<std::size_t>(t));
@@ -327,10 +352,14 @@ Var Gemma3nAudioEncoder::encode(const Tensor& mel,
     return autograd::add(in,
                          autograd::mul_scalar(y, config_.conf_residual_weight));
   };
+  // Блок конформера: FFN -> внимание -> лёгкая свёртка -> FFN -> RMSNorm.
+  // Первый и последний FFN — «макаронная» схема: каждый вносит в остаток по
+  // половине (conf_residual_weight), а не целиком.
   for (const Block& b : blocks_) {
     Var h = feed_forward(b.start, x);
 
-    // Внимание.
+    // Внимание: пре-норма, локальное внимание, проекция, пост-норма и сумма с
+    // остатком (норма стоит на выходе подслоя, как у Gemma, а не на остатке).
     {
       const Var normed = rms(clip(h, clipping), b.attn_pre_norm, 1e-6f);
       Var out = attention(b, normed, mask);
@@ -339,7 +368,13 @@ Var Gemma3nAudioEncoder::encode(const Tensor& mel,
       h = autograd::add(h, out);
     }
 
-    // Лёгкая свёртка; заполнители обнуляются на входе.
+    // Лёгкая свёртка: пре-норма, линейное расширение вдвое, GLU (первая
+    // половина умножается на сигмоиду второй), depthwise-свёртка по времени,
+    // ограничение, норма, SiLU, линейный выход и остаток. Кадры-заполнители
+    // обнуляются на входе: иначе причинная свёртка протаскивала бы мусор
+    // заполнителя в следующие настоящие кадры (это видно, только если
+    // заполнитель не в хвосте, — тест ставит дырку посередине). Остаток берётся
+    // от обнулённого входа: у заполнителей он и так обнуляется на выходе.
     {
       Tensor valid = Tensor::zeros(Shape({t, 1}));
       for (int64_t i = 0; i < t; ++i)
