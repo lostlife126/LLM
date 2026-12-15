@@ -2527,6 +2527,11 @@ void load_vision_parameter(const SafeTensors& file, const std::string& name,
     value = transpose_matrix(value);
   }
   Tensor& target = p.value->value();
+  if (value.numel() == 1 && target.numel() == 1) {
+    // Скаляры (границы Gemma4ClippableLinear) в файле — нуль осей, у нас
+    // тензор из одного числа.
+    value = value.contiguous().reshape(target.shape());
+  }
   LLM_CHECK_MSG(value.shape() == target.shape(),
                 name << ": форма " << value.shape() << ", а башне нужна "
                      << target.shape());
@@ -2871,6 +2876,26 @@ int64_t import_gemma3n_audio_weights(const SafeTensors& file,
       encoder->embedder_parameters();
   for (std::size_t i = 0; i < embedder.size(); ++i) {
     load_vision_parameter(file, "model.embed_audio." + embedder[i].name,
+                          embedder[i]);
+    ++used;
+  }
+  return used;
+}
+
+int64_t import_gemma4_vision_weights(const SafeTensors& file,
+                                     nn::Gemma4VisionEncoder* encoder) {
+  LLM_CHECK(encoder != nullptr);
+  int64_t used = 0;
+  const std::vector<nn::VisionParameter> tower = encoder->tower_parameters();
+  for (std::size_t i = 0; i < tower.size(); ++i) {
+    load_vision_parameter(file, "model.vision_tower." + tower[i].name,
+                          tower[i]);
+    ++used;
+  }
+  const std::vector<nn::VisionParameter> embedder =
+      encoder->embedder_parameters();
+  for (std::size_t i = 0; i < embedder.size(); ++i) {
+    load_vision_parameter(file, "model.embed_vision." + embedder[i].name,
                           embedder[i]);
     ++used;
   }

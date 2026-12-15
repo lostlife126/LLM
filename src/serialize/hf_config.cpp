@@ -1602,6 +1602,93 @@ HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
   return result;
 }
 
+// --- Gemma 4 ---
+//
+// Описание зрительной башни: vision_config с полями Gemma4VisionConfig
+// (configuration_gemma4.py, прочитан); пропущенные поля берут умолчания класса.
+// Неизвестное поле — отказ: оно могло бы менять вычисление.
+void parse_gemma4_vision(const JsonValue& vision, const std::string& origin,
+                         HfConfig* result) {
+  LLM_CHECK_MSG(vision.is_object(), origin << ": vision_config не объект");
+  nn::Gemma4VisionConfig& c = result->gemma4_vision;
+  c = nn::Gemma4VisionConfig();
+  const auto integer = [&](const char* name, int64_t* target) {
+    const JsonValue value = vision.find(name);
+    if (given(value)) *target = value.integer();
+  };
+  const auto flag = [&](const char* name, bool* target) {
+    const JsonValue value = vision.find(name);
+    if (given(value)) *target = truthy(value);
+  };
+  integer("hidden_size", &c.hidden_size);
+  integer("intermediate_size", &c.intermediate_size);
+  integer("num_hidden_layers", &c.num_hidden_layers);
+  integer("num_attention_heads", &c.num_attention_heads);
+  integer("num_key_value_heads", &c.num_key_value_heads);
+  integer("head_dim", &c.head_dim);
+  integer("pooling_kernel_size", &c.pooling_kernel_size);
+  integer("patch_size", &c.patch_size);
+  integer("position_embedding_size", &c.position_embedding_size);
+  flag("use_clipped_linears", &c.use_clipped_linears);
+  flag("standardize", &c.standardize);
+  const JsonValue eps = vision.find("rms_norm_eps");
+  if (given(eps)) c.rms_norm_eps = static_cast<float>(eps.number());
+  const JsonValue activation = vision.find("hidden_activation");
+  LLM_CHECK_MSG(!given(activation) || activation.text() == "gelu_pytorch_tanh",
+                origin << ": vision_config.hidden_activation=\""
+                       << activation.text()
+                       << "\", а у нас GELU через тангенс");
+  const JsonValue rope = vision.find("rope_parameters");
+  if (given(rope)) {
+    LLM_CHECK_MSG(rope.is_object(), origin << ": rope_parameters башни");
+    for (std::size_t i = 0; i < rope.size(); ++i) {
+      const std::string key = rope.key_at(i);
+      LLM_CHECK_MSG(key == "rope_type" || key == "rope_theta",
+                    origin << ": в rope_parameters башни поле \"" << key
+                           << "\", которого мы не разбираем");
+    }
+    const JsonValue kind = rope.find("rope_type");
+    LLM_CHECK_MSG(!given(kind) || kind.text() == "axial",
+                  origin << ": rope_type башни \"" << kind.text()
+                         << "\": читается только axial");
+    const JsonValue theta = rope.find("rope_theta");
+    if (given(theta)) c.rope_theta = static_cast<float>(theta.number());
+  }
+  LLM_CHECK_MSG(!truthy(vision.find("attention_bias")),
+                origin << ": vision_config.attention_bias=true: свободных "
+                          "членов у проекций башни у нас нет");
+  const JsonValue dropout = vision.find("attention_dropout");
+  LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
+                origin << ": vision_config.attention_dropout — приём обучения");
+  static const char* const handled[] = {"model_type",
+                                        "hidden_size",
+                                        "intermediate_size",
+                                        "num_hidden_layers",
+                                        "num_attention_heads",
+                                        "num_key_value_heads",
+                                        "head_dim",
+                                        "pooling_kernel_size",
+                                        "patch_size",
+                                        "position_embedding_size",
+                                        "use_clipped_linears",
+                                        "standardize",
+                                        "rms_norm_eps",
+                                        "hidden_activation",
+                                        "rope_parameters",
+                                        "attention_bias",
+                                        "attention_dropout",
+                                        "max_position_embeddings",
+                                        "initializer_range"};
+  for (std::size_t i = 0; i < vision.size(); ++i) {
+    const std::string name = vision.key_at(i);
+    bool known = is_harmless(name);
+    for (const char* h : handled) known = known || name == h;
+    LLM_CHECK_MSG(known, origin << ": в vision_config поле \"" << name
+                                << "\", смысл которого нам неизвестен");
+  }
+  result->has_gemma4_vision = true;
+}
+
 // --- Gemma 4 (текст, плотные варианты) ---
 //
 // Источник — configuration_gemma4.py и modeling_gemma4.py (прочитаны);
@@ -1609,7 +1696,7 @@ HfConfig parse_gemma3n(const JsonValue& file_root, const std::string& origin,
 // класса. Многомодальный файл (model_type "gemma4": text_config рядом с
 // vision_config и audio_config) читается по текстовой части, веса башен
 // остаются невостребованными. Разреженный вариант (enable_moe_block) читается;
-// двунаправленное внимание (use_bidirectional_attention) пока отвергается явно.
+// use_bidirectional_attention = "all" пока отвергается явно.
 HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
                       int64_t max_seq_len) {
   HfConfig result;
@@ -1645,6 +1732,18 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
       result.architecture = architectures.at(0).text();
     }
     outer_tied = file_root.find("tie_word_embeddings");
+    const auto token = [&](const char* name) {
+      const JsonValue value = file_root.find(name);
+      return given(value) ? value.integer() : static_cast<int64_t>(-1);
+    };
+    result.image_token_id = token("image_token_id");
+    result.video_token_id = token("video_token_id");
+    result.vision_start_token_id = token("boi_token_id");
+    result.vision_end_token_id = token("eoi_token_id");
+    const JsonValue vision = file_root.find("vision_config");
+    if (given(vision)) {
+      parse_gemma4_vision(vision, origin, &result);
+    }
   }
 
   std::vector<std::string> consumed;
@@ -1684,12 +1783,14 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
                 origin << ": attention_dropout — приём обучения, а не вывода");
   const bool moe = truthy(take("enable_moe_block"));
+  // "vision": блоки изображения двунаправленны на слоях с окном; "all" (весь
+  // текст двунаправленный, окно пересчитывается) пока не читается.
   const JsonValue bidirectional = take("use_bidirectional_attention");
-  LLM_CHECK_MSG(!given(bidirectional),
+  LLM_CHECK_MSG(!given(bidirectional) || bidirectional.text() == "vision",
                 origin << ": use_bidirectional_attention=\""
                        << bidirectional.text()
-                       << "\": двунаправленное внимание Gemma 4 пока не "
-                          "читается");
+                       << "\": читается только null и \"vision\"");
+  model.vision_blocks_windowed = given(bidirectional);
   const JsonValue experts = take("num_experts");
   const JsonValue top_k = take("top_k_experts");
   const JsonValue expert_width = take("moe_intermediate_size");
@@ -1710,7 +1811,14 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   }
   take("initializer_range");
   take("use_cache");
-  take("pad_token_id");
+  // pad_token_id задаёт строку таблицы по слоям на месте токенов башен; у нас
+  // она одна — нулевая (умолчание класса), и иной id описывал бы другую
+  // модель.
+  const JsonValue pad = take("pad_token_id");
+  LLM_CHECK_MSG(!given(pad) || pad.integer() == 0,
+                origin << ": pad_token_id=" << pad.integer()
+                       << ": строка таблицы по слоям на месте токенов башен у "
+                          "нас всегда нулевая");
   const JsonValue bos = take("bos_token_id");
   if (bos.defined() && bos.is_number()) {
     result.bos_token_id = bos.integer();
@@ -1873,6 +1981,10 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
                             "модель загрузится и будет выдавать связный мусор");
   }
   model.validate();
+  if (result.has_gemma4_vision) {
+    result.gemma4_vision.text_hidden = model.d_model;
+    result.gemma4_vision.validate();
+  }
   return result;
 }
 

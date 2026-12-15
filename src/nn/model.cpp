@@ -3683,6 +3683,13 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
       }
       reach = made;
     }
+    LLM_CHECK_MSG(
+        !(images->bidirectional_blocks &&
+          (config_.ple_residual || config_.layer_scalar) &&
+          !config_.vision_blocks_windowed),
+        "у Gemma 4 блоки изображения двунаправленны только при "
+        "use_bidirectional_attention = \"vision\" (на слоях с окном): "
+        "включённые иначе они описали бы другую модель");
     if (images->bidirectional_blocks) {
       LLM_CHECK_MSG(
           position_offset == 0 && (cache == nullptr || cache->length() == 0),
@@ -3764,7 +3771,17 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
   Var per_layer;
   Var per_layer_slice;
   if (config_.ple_residual) {
-    per_layer = per_layer_inputs(ids, hidden, batch, seq);
+    // Строка таблицы по слоям на месте подставленного признака — строка
+    // токена заполнителя pad (id 0, умолчание класса): Gemma4Model.forward
+    // заменяет id мультимодальных токенов на pad_token_id до таблицы. Проекция
+    // эмбеддинга, напротив, берёт уже подставленные строки.
+    std::vector<int32_t> table_ids = ids;
+    if (images != nullptr) {
+      for (std::size_t i = 0; i < images->positions.size(); ++i) {
+        table_ids[static_cast<std::size_t>(images->positions[i])] = 0;
+      }
+    }
+    per_layer = per_layer_inputs(table_ids, hidden, batch, seq);
   }
   SharedKvSlots shared_kv;
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
@@ -3778,7 +3795,10 @@ Var Model::hidden_states(const std::vector<int32_t>& ids, int64_t batch,
     hidden = blocks_[layer].forward(
         hidden, position_offset, cache, static_cast<int64_t>(layer), stats,
         trace, mrope, index_trace,
-        config_.bidirectional_attention && windowed_layer ? local_reach : reach,
+        config_.bidirectional_attention && windowed_layer
+            ? local_reach
+            : (config_.vision_blocks_windowed && !windowed_layer ? nullptr
+                                                                 : reach),
         memory, config_.ple_residual ? &per_layer_slice : nullptr, &shared_kv);
     // DeepStack: после первых слоёв к строкам изображения прибавляются
     // признаки промежуточных слоёв башни.

@@ -20,6 +20,7 @@
 
 #include "nn/config.h"
 #include "nn/deepseek_vl.h"
+#include "nn/gemma4_vision.h"
 #include "nn/siglip.h"
 #include "nn/vision.h"
 #include "serialize/quant_formats.h"
@@ -103,6 +104,11 @@ struct HfConfig {
   int64_t no_token_index = 3771;
   bool has_deepseek_vl = false;
   nn::DeepseekVlConfig deepseek_vl;
+  // Зрительная башня Gemma 4 (model_type gemma4 с vision_config); text_hidden
+  // берётся у текстовой части. image_token_id — заглушка, vision_start/end —
+  // boi_token_id и eoi_token_id.
+  bool has_gemma4_vision = false;
+  nn::Gemma4VisionConfig gemma4_vision;
   int64_t image_token_id = -1;
   int64_t video_token_id = -1;
   int64_t vision_start_token_id = -1;

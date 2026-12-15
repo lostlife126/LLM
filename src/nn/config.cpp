@@ -753,6 +753,9 @@ void ModelConfig::validate_gemma3n() const {
                   "MTP, экспертами, линейными слоями, вентилем, стоками, "
                   "свободными членами, AltUp, двунаправленным вниманием и "
                   "перекрёстным вниманием");
+    LLM_CHECK_MSG(!vision_blocks_windowed || sliding_window > 0,
+                  "блоки изображения только на слоях с окном осмысленны лишь "
+                  "при скользящем окне");
     LLM_CHECK_MSG(kv_shared_layers >= 0 && kv_shared_layers < n_layers,
                   "слоёв с общим KV " << kv_shared_layers << " при " << n_layers
                                       << " слоях");
@@ -763,7 +766,8 @@ void ModelConfig::validate_gemma3n() const {
                               << " слоях");
     return;
   }
-  LLM_CHECK_MSG(!moe_gemma4, "moe_gemma4 задан вне слоя Gemma 4");
+  LLM_CHECK_MSG(!moe_gemma4 && !vision_blocks_windowed,
+                "поля Gemma 4 заданы вне слоя Gemma 4");
   if (altup_inputs == 0) {
     // Без AltUp ни одно из полей Gemma 3n не имеет смысла, и ненулевое было
     // бы полем, которое молча ничего не значит.
@@ -1119,6 +1123,9 @@ std::string ModelConfig::to_string() const {
   if (moe_gemma4) {
     oss << " moe_gemma4";
   }
+  if (vision_blocks_windowed) {
+    oss << " vision_blocks_windowed";
+  }
   if (rope_global_fraction > 0.0f) {
     oss << " rope_global=" << rope_global_fraction;
   }
@@ -1362,6 +1369,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.global_kv_heads == rhs.global_kv_heads &&
          lhs.attention_k_eq_v == rhs.attention_k_eq_v &&
          lhs.moe_gemma4 == rhs.moe_gemma4 &&
+         lhs.vision_blocks_windowed == rhs.vision_blocks_windowed &&
          lhs.rope_global_fraction == rhs.rope_global_fraction &&
          lhs.linear_kind == rhs.linear_kind && lhs.lru_width == rhs.lru_width &&
          lhs.altup_inputs == rhs.altup_inputs &&

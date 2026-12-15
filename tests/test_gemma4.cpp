@@ -659,7 +659,7 @@ LLM_TEST(Gemma4, ConfigIsReadWithClassDefaultsAndRefusals) {
   };
   refuses({{"enable_moe_block", "true"}});
   refuses({{"use_bidirectional_attention", "\"all\""}});
-  refuses({{"use_bidirectional_attention", "\"vision\""}});
+  refuses({{"pad_token_id", "3"}});
   refuses({{"per_layer_config", "{}"}});
   refuses({{"attention_bias", "true"}});
   refuses({{"attention_dropout", "0.1"}});
@@ -1088,6 +1088,33 @@ LLM_TEST(Gemma4, ConfigIsValidatedComparedAndSerialized) {
   other = config;
   other.rope_global_fraction = 0.5f;
   LLM_CHECK(!(other == config));
+  // Блоки изображения только на слоях с окном: поле сравнивается и живёт в
+  // чекпоинте.
+  {
+    ModelConfig vision = config;
+    vision.vision_blocks_windowed = true;
+    LLM_CHECK(!(vision == config));
+    llm::nn::Model v_model(vision, 84);
+    const std::string v_path = "/tmp/llm_gemma4_vision_flag.llmw";
+    llm::serialize::save_checkpoint(v_path, &v_model, 1);
+    LLM_CHECK(llm::serialize::read_config(v_path) == vision);
+    std::remove(v_path.c_str());
+    // Без окна у остальных слоёв поле бессмысленно; остальные признаки
+    // глобальных слоёв при этом нулевые, чтобы сработала именно эта проверка.
+    ModelConfig no_window = vision;
+    no_window.sliding_window = 0;
+    no_window.sliding_window_period = 0;
+    no_window.global_head_dim = 0;
+    no_window.global_kv_heads = 0;
+    no_window.attention_k_eq_v = false;
+    no_window.rope_global_fraction = 0.0f;
+    no_window.rope_local_theta = 0.0f;
+    no_window.kv_shared_layers = 0;
+    no_window.ffn_hidden_layers.clear();
+    LLM_EXPECT_THROWS(no_window.validate());
+    no_window.vision_blocks_windowed = false;
+    no_window.validate();  // та же конфигурация без поля допустима
+  }
   LLM_CHECK(config ==
             llm::serialize::parse_hf_config(text_config(), "g4", 64).model);
 
@@ -1433,4 +1460,155 @@ LLM_TEST(Gemma4Moe, TraceFreezeAndPackingSeeBothBranches) {
   lora.rank = 2;
   LLM_EXPECT_THROWS(model.enable_lora(lora));
   LLM_CHECK_EQ(model.trainable_parameter_count(), static_cast<int64_t>(0));
+}
+
+// ---------------------------------------------------------------------------
+// Подстановка признаков башни и блоки изображения.
+
+namespace {
+
+// Веса покрупнее начальных: иначе логиты почти нулевые.
+void randomize(llm::nn::Model* model, std::uint64_t seed) {
+  std::vector<llm::nn::NamedParameter> params = model->parameters();
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    Tensor& value = params[i].value->value();
+    const bool is_scale =
+        params[i].name.find("norm") != std::string::npos ||
+        params[i].name.find("layer_scalar") != std::string::npos;
+    const Tensor fresh = random_tensor(
+        value.shape(), ++seed, is_scale ? 0.6f : -0.4f, is_scale ? 1.4f : 0.4f);
+    for (int64_t k = 0; k < value.numel(); ++k)
+      value.data()[k] = fresh.data()[k];
+  }
+}
+
+}  // namespace
+
+LLM_TEST(Gemma4Images, PlaceholderRowTakesThePadRowOfThePerLayerTable) {
+  const ModelConfig config =
+      llm::serialize::parse_hf_config(text_config(), "g4", 64).model;
+  llm::nn::Model model(config, 77);
+  randomize(&model, 600);
+  const llm::autograd::NoGradGuard no_grad;
+  // Заглушка — токен 14, а не 0. Если признак на её месте равен эмбеддингу
+  // токена 0, выход обязан совпасть с выходом на токене 0 ПОБИТОВО: проекция
+  // входа по слою берёт подставленные строки, а строка таблицы по слоям на
+  // месте заглушки — строка pad (нулевая), а не строка токена 14.
+  const std::vector<int32_t> with_token = {3, 0, 5, 0, 7, 2};
+  std::vector<int32_t> with_placeholder = with_token;
+  with_placeholder[1] = 14;
+  with_placeholder[3] = 14;
+  const Tensor rows = model.embed(with_token, 1, 6).value().contiguous();
+  Tensor two = Tensor::zeros(llm::Shape({2, kD}));
+  for (int64_t c = 0; c < kD; ++c) {
+    two.data()[c] = rows.data()[1 * kD + c];
+    two.data()[kD + c] = rows.data()[3 * kD + c];
+  }
+  llm::nn::ImageFeatures same;
+  same.positions = {1, 3};
+  same.features = Var::constant(two);
+  const Tensor want = model.forward(with_token, 1, 6).value().contiguous();
+  const Tensor got = model.forward_with_images(with_placeholder, 1, 6, same)
+                         .value()
+                         .contiguous();
+  for (int64_t i = 0; i < want.numel(); ++i)
+    LLM_CHECK_MSG(want.data()[i] == got.data()[i], "логит " << i);
+  // Страж: без подмены строки таблицы (токен 14 как есть) выход другой.
+  const Tensor raw = model.forward(with_placeholder, 1, 6).value().contiguous();
+  double gap = 0.0;
+  for (int64_t i = 0; i < want.numel(); ++i)
+    gap = std::max(
+        gap, static_cast<double>(std::fabs(want.data()[i] - raw.data()[i])));
+  LLM_CHECK_MSG(gap > 1e-3, "строка таблицы заглушки не видна: " << gap);
+
+  // Другие признаки меняют выход после подмены, но не раньше.
+  llm::nn::ImageFeatures other = same;
+  other.features =
+      Var::constant(random_tensor(llm::Shape({2, kD}), 91, -1.0f, 1.0f));
+  const Tensor changed =
+      model.forward_with_images(with_placeholder, 1, 6, other)
+          .value()
+          .contiguous();
+  float before = 0.0f, after = 0.0f;
+  for (int64_t k = 0; k < kVocab; ++k) {
+    before = std::max(before, std::fabs(changed.data()[k] - want.data()[k]));
+    after = std::max(after, std::fabs(changed.data()[5 * kVocab + k] -
+                                      want.data()[5 * kVocab + k]));
+  }
+  LLM_CHECK_EQ(before, 0.0f);
+  LLM_CHECK_GT(after, 1e-4f);
+
+  // Блоки изображения без use_bidirectional_attention = "vision" не включаются.
+  llm::nn::ImageFeatures blocks = same;
+  blocks.bidirectional_blocks = true;
+  LLM_EXPECT_THROWS(model.forward_with_images(with_placeholder, 1, 6, blocks));
+}
+
+LLM_TEST(Gemma4Images, VisionBlocksAreBidirectionalOnWindowedLayersOnly) {
+  const ModelConfig mixed =
+      llm::serialize::parse_hf_config(
+          text_config({{"use_bidirectional_attention", "\"vision\""}}), "g4",
+          64)
+          .model;
+  LLM_CHECK(mixed.vision_blocks_windowed);
+  llm::nn::Model model(mixed, 77);
+  randomize(&model, 700);
+  const llm::autograd::NoGradGuard no_grad;
+  const std::vector<int32_t> ids = {3, 14, 14, 14, 5, 2};
+  const Tensor features = random_tensor(llm::Shape({3, kD}), 92, -1.0f, 1.0f);
+  llm::nn::ImageFeatures plain;
+  plain.positions = {1, 2, 3};
+  plain.features = Var::constant(features);
+  llm::nn::ImageFeatures blocks = plain;
+  blocks.bidirectional_blocks = true;
+  const Tensor causal =
+      model.forward_with_images(ids, 1, 6, plain).value().contiguous();
+  const Tensor block =
+      model.forward_with_images(ids, 1, 6, blocks).value().contiguous();
+  // Позиция 0 стоит до блока — не меняется; внутри блока и после — меняется
+  // (слои с окном видят блок целиком).
+  float first = 0.0f, inside = 0.0f;
+  for (int64_t k = 0; k < kVocab; ++k) {
+    first = std::max(first, std::fabs(causal.data()[k] - block.data()[k]));
+    inside = std::max(inside, std::fabs(causal.data()[kVocab + k] -
+                                        block.data()[kVocab + k]));
+  }
+  LLM_CHECK_EQ(first, 0.0f);
+  LLM_CHECK_GT(inside, 1e-4f);
+
+  // Слои без окна остаются причинными: если у слоёв с окном выход внимания
+  // обнулить (их блоки уже ничего не вносят), блоки изображения обязаны
+  // не менять выход вовсе, побитово.
+  {
+    std::vector<llm::nn::NamedParameter> params = model.parameters();
+    int zeroed = 0;
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      for (int layer = 0; layer < kLayers; ++layer) {
+        if (is_full(layer)) continue;
+        if (params[i].name ==
+            "block." + std::to_string(layer) + ".attention.output.weight") {
+          Tensor& value = params[i].value->value();
+          for (int64_t k = 0; k < value.numel(); ++k) value.data()[k] = 0.0f;
+          ++zeroed;
+        }
+      }
+    }
+    LLM_CHECK_EQ(zeroed, 4);  // слои 0, 1, 3, 4
+    const Tensor still_causal =
+        model.forward_with_images(ids, 1, 6, plain).value().contiguous();
+    const Tensor still_block =
+        model.forward_with_images(ids, 1, 6, blocks).value().contiguous();
+    double signal = 0.0;
+    for (int64_t i = 0; i < still_causal.numel(); ++i) {
+      LLM_CHECK_MSG(still_causal.data()[i] == still_block.data()[i],
+                    "слой без окна увидел блок, логит " << i);
+      signal = std::max(signal,
+                        static_cast<double>(std::fabs(still_causal.data()[i])));
+    }
+    LLM_CHECK_MSG(signal > 1e-3, "логиты нулевые: проверка пуста");
+  }
+
+  // Блоки считаются целиком с нуля: со смещением и кэшем отказ.
+  llm::nn::KvCache cache(mixed, 1);
+  LLM_EXPECT_THROWS(model.forward_with_images(ids, 1, 6, blocks, 1, &cache));
 }
