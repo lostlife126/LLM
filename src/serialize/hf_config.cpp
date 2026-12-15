@@ -1277,12 +1277,23 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
       }
     }
   }
-  const JsonValue vision_json =
-      outer_name == "qwen2_vl" ? file_root.find("vision_config") : JsonValue();
+  const bool vision_25 = outer_name == "qwen2_5_vl";
+  const JsonValue vision_json = (outer_name == "qwen2_vl" || vision_25)
+                                    ? file_root.find("vision_config")
+                                    : JsonValue();
   if (given(vision_json)) {
     LLM_CHECK_MSG(vision_json.is_object(),
                   origin << ": vision_config не объект");
     nn::VisionConfig& v = result.vision;
+    if (vision_25) {
+      // Qwen2_5_VLVisionConfig (configuration_qwen2_5_vl.py): у башни свои
+      // умолчания, и ширина башни зовётся hidden_size, а ширина языковой модели
+      // — out_hidden_size.
+      v.family = nn::VisionFamily::kQwen25Vl;
+      v.activation = nn::VisionActivation::kSilu;
+      v.embed_dim = 3584;
+      v.hidden_size = 3584;
+    }
     // Имена полей — Qwen2VLVisionConfig (configuration_qwen2_vl.py:33-44);
     // in_chans и spatial_patch_size — прежние названия in_channels и
     // patch_size в файлах Qwen2-VL, лежащих рядом с новыми.
@@ -1293,9 +1304,21 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
         v.depth = value.integer();
       else if (name == "embed_dim")
         v.embed_dim = value.integer();
-      else if (name == "hidden_size")
+      else if (name == "hidden_size") {
+        // Qwen2-VL: ширина языковой модели; Qwen2.5-VL: ширина башни.
+        (vision_25 ? v.embed_dim : v.hidden_size) = value.integer();
+      } else if (name == "out_hidden_size" && vision_25)
         v.hidden_size = value.integer();
-      else if (name == "num_heads")
+      else if (name == "intermediate_size" && vision_25)
+        v.intermediate_size = value.integer();
+      else if (name == "window_size" && vision_25)
+        v.window_size = value.integer();
+      else if (name == "fullatt_block_indexes" && vision_25) {
+        v.fullatt_blocks.clear();
+        for (std::size_t k = 0; k < value.size(); ++k) {
+          v.fullatt_blocks.push_back(value.at(k).integer());
+        }
+      } else if (name == "num_heads")
         v.num_heads = value.integer();
       else if (name == "mlp_ratio")
         v.mlp_ratio = value.integer();
@@ -1315,6 +1338,8 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
           v.activation = nn::VisionActivation::kGelu;
         else if (act == "gelu_pytorch_tanh" || act == "gelu_new")
           v.activation = nn::VisionActivation::kGeluTanh;
+        else if (act == "silu")
+          v.activation = nn::VisionActivation::kSilu;
         else
           LLM_CHECK_MSG(false, origin << ": vision_config.hidden_act \"" << act
                                       << "\" мы не считаем");

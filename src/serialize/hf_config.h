@@ -66,9 +66,10 @@ struct HfConfig {
   // тензорами зрительной башни, которой у нас нет.
   bool vision_wrapper = false;
 
-  // Зрительная башня Qwen2-VL, если файл её описывает (model_type qwen2_vl с
-  // vision_config). У qwen2_5_vl и qwen3_vl башни другие (окна, RMSNorm,
-  // SwiGLU; свой слой слияния) — их не читаем, и has_vision у них ложно.
+  // Зрительная башня Qwen2-VL или Qwen2.5-VL, если файл её описывает
+  // (model_type qwen2_vl / qwen2_5_vl с vision_config; vision.family говорит,
+  // чья). У qwen3_vl башня другая (глубинные признаки, позиции из таблицы) — её
+  // не читаем, и has_vision у неё ложно.
   bool has_vision = false;
   nn::VisionConfig vision;
   // Служебные токены изображений из config.json; -1, если поля нет. Заглушки

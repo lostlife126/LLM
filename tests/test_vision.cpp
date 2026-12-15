@@ -244,6 +244,8 @@ double act_reference(llm::nn::VisionActivation a, double x) {
       return 0.5 * x *
              (1.0 +
               std::tanh(std::sqrt(2.0 / M_PI) * (x + 0.044715 * x * x * x)));
+    case llm::nn::VisionActivation::kSilu:
+      return x / (1.0 + std::exp(-x));
   }
   return x;
 }
@@ -263,9 +265,18 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
   // Позиции и границы кусков внимания.
   std::vector<int64_t> pos_h;
   std::vector<int64_t> pos_w;
-  std::vector<int64_t> bounds(1, 0);
+  // Кадр токена и окно токена (кадр, строка окна, столбец окна) — окно по
+  // определению: блок слияния (hb, wb) лежит в окне (hb / v, wb / v), где v —
+  // сторона окна в блоках. У реализации то же получается перестановкой и
+  // границами; здесь — прямо по принадлежности.
+  std::vector<int64_t> frame_group;
+  std::vector<int64_t> window_group;
+  const bool is25 = c.family == llm::nn::VisionFamily::kQwen25Vl;
+  const int64_t v_blocks = is25 ? c.window_blocks() : 1;
+  int64_t frame_counter = 0;
   for (const VisionGrid& g : grids) {
     for (int64_t t = 0; t < g.t; ++t) {
+      ++frame_counter;
       for (int64_t f = 0; f < g.h * g.w; ++f) {
         const int64_t ix = f % m;
         const int64_t iy = (f / m) % m;
@@ -273,8 +284,10 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
         const int64_t hb = f / (m * m * (g.w / m));
         pos_h.push_back(hb * m + iy);
         pos_w.push_back(wb * m + ix);
+        frame_group.push_back(frame_counter);
+        window_group.push_back(frame_counter * 1000000 +
+                               (hb / v_blocks) * 1000 + wb / v_blocks);
       }
-      bounds.push_back(bounds.back() + g.h * g.w);
     }
   }
 
@@ -295,9 +308,21 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
       }
     return r;
   };
+  // Qwen2-VL: LayerNorm со смещением; Qwen2.5-VL: RMSNorm без него
+  // (weight * x * rsqrt(mean(x^2) + eps)).
   const auto layer_norm = [&](const std::vector<Vec>& a, const Tensor& w,
-                              const Tensor& b) {
+                              const Tensor* b) {
     std::vector<Vec> r = a;
+    if (is25) {
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        double mean_square = 0.0;
+        for (double value : a[i]) mean_square += value * value;
+        mean_square /= static_cast<double>(a[i].size());
+        for (std::size_t k = 0; k < a[i].size(); ++k)
+          r[i][k] = a[i][k] / std::sqrt(mean_square + 1e-6) * w.data()[k];
+      }
+      return r;
+    }
     for (std::size_t i = 0; i < a.size(); ++i) {
       double mean = 0.0;
       for (double v : a[i]) mean += v;
@@ -307,7 +332,7 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
       var /= static_cast<double>(a[i].size());
       for (std::size_t k = 0; k < a[i].size(); ++k)
         r[i][k] = (a[i][k] - mean) / std::sqrt(var + 1e-6) * w.data()[k] +
-                  b.data()[k];
+                  b->data()[k];
     }
     return r;
   };
@@ -324,8 +349,12 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
   const int64_t quarter = d / 4;
   for (int64_t layer = 0; layer < c.depth; ++layer) {
     const std::string p = "blocks." + std::to_string(layer) + ".";
+    bool full = !is25;
+    for (int64_t f : c.fullatt_blocks) full = full || f == layer;
+    const std::vector<int64_t>& group = full ? frame_group : window_group;
     const std::vector<Vec> h =
-        layer_norm(x, weight(p + "norm1.weight"), weight(p + "norm1.bias"));
+        layer_norm(x, weight(p + "norm1.weight"),
+                   is25 ? nullptr : &weight(p + "norm1.bias"));
     const std::vector<Vec> qkv =
         matmul(h, weight(p + "attn.qkv.weight"), &weight(p + "attn.qkv.bias"));
     // qkv: (N, 3, heads, d). Поворот q и k.
@@ -381,34 +410,37 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
     }
     std::vector<Vec> attended(static_cast<std::size_t>(n),
                               Vec(static_cast<std::size_t>(e), 0.0));
-    for (std::size_t s = 0; s + 1 < bounds.size(); ++s) {
-      for (int64_t i = bounds[s]; i < bounds[s + 1]; ++i) {
-        for (int64_t head = 0; head < heads; ++head) {
-          std::vector<double> scores;
-          double top = -1e300;
-          for (int64_t j = bounds[s]; j < bounds[s + 1]; ++j) {
-            double dot = 0.0;
-            for (int64_t t = 0; t < d; ++t)
-              dot += q[static_cast<std::size_t>(i)]
-                      [static_cast<std::size_t>(head * d + t)] *
-                     k[static_cast<std::size_t>(j)]
-                      [static_cast<std::size_t>(head * d + t)];
-            scores.push_back(dot / std::sqrt(static_cast<double>(d)));
-            top = std::max(top, scores.back());
-          }
-          double total = 0.0;
-          for (double& sc : scores) {
-            sc = std::exp(sc - top);
-            total += sc;
-          }
-          for (int64_t j = bounds[s]; j < bounds[s + 1]; ++j)
-            for (int64_t t = 0; t < d; ++t)
-              attended[static_cast<std::size_t>(i)]
-                      [static_cast<std::size_t>(head * d + t)] +=
-                  scores[static_cast<std::size_t>(j - bounds[s])] / total *
-                  v[static_cast<std::size_t>(j)]
-                   [static_cast<std::size_t>(head * d + t)];
+    for (int64_t i = 0; i < n; ++i) {
+      for (int64_t head = 0; head < heads; ++head) {
+        std::vector<int64_t> peers;
+        for (int64_t j = 0; j < n; ++j)
+          if (group[static_cast<std::size_t>(j)] ==
+              group[static_cast<std::size_t>(i)])
+            peers.push_back(j);
+        std::vector<double> scores;
+        double top = -1e300;
+        for (int64_t j : peers) {
+          double dot = 0.0;
+          for (int64_t t = 0; t < d; ++t)
+            dot += q[static_cast<std::size_t>(i)]
+                    [static_cast<std::size_t>(head * d + t)] *
+                   k[static_cast<std::size_t>(j)]
+                    [static_cast<std::size_t>(head * d + t)];
+          scores.push_back(dot / std::sqrt(static_cast<double>(d)));
+          top = std::max(top, scores.back());
         }
+        double total = 0.0;
+        for (double& sc : scores) {
+          sc = std::exp(sc - top);
+          total += sc;
+        }
+        for (std::size_t pj = 0; pj < peers.size(); ++pj)
+          for (int64_t t = 0; t < d; ++t)
+            attended[static_cast<std::size_t>(i)]
+                    [static_cast<std::size_t>(head * d + t)] +=
+                scores[pj] / total *
+                v[static_cast<std::size_t>(peers[pj])]
+                 [static_cast<std::size_t>(head * d + t)];
       }
     }
     const std::vector<Vec> projected =
@@ -419,13 +451,31 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
         x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)] +=
             projected[static_cast<std::size_t>(i)]
                      [static_cast<std::size_t>(k2)];
-    std::vector<Vec> hidden = matmul(
-        layer_norm(x, weight(p + "norm2.weight"), weight(p + "norm2.bias")),
-        weight(p + "mlp.fc1.weight"), &weight(p + "mlp.fc1.bias"));
-    for (Vec& row : hidden)
-      for (double& value : row) value = act_reference(c.activation, value);
-    const std::vector<Vec> back = matmul(hidden, weight(p + "mlp.fc2.weight"),
-                                         &weight(p + "mlp.fc2.bias"));
+    const std::vector<Vec> n2 =
+        layer_norm(x, weight(p + "norm2.weight"),
+                   is25 ? nullptr : &weight(p + "norm2.bias"));
+    std::vector<Vec> hidden;
+    std::vector<Vec> back;
+    if (is25) {
+      // down(act(gate(x)) * up(x)), все три со смещением.
+      hidden = matmul(n2, weight(p + "mlp.gate_proj.weight"),
+                      &weight(p + "mlp.gate_proj.bias"));
+      const std::vector<Vec> up = matmul(n2, weight(p + "mlp.up_proj.weight"),
+                                         &weight(p + "mlp.up_proj.bias"));
+      for (std::size_t i = 0; i < hidden.size(); ++i)
+        for (std::size_t k2 = 0; k2 < hidden[i].size(); ++k2)
+          hidden[i][k2] =
+              act_reference(c.activation, hidden[i][k2]) * up[i][k2];
+      back = matmul(hidden, weight(p + "mlp.down_proj.weight"),
+                    &weight(p + "mlp.down_proj.bias"));
+    } else {
+      hidden =
+          matmul(n2, weight(p + "mlp.fc1.weight"), &weight(p + "mlp.fc1.bias"));
+      for (Vec& row : hidden)
+        for (double& value : row) value = act_reference(c.activation, value);
+      back = matmul(hidden, weight(p + "mlp.fc2.weight"),
+                    &weight(p + "mlp.fc2.bias"));
+    }
     for (int64_t i = 0; i < n; ++i)
       for (int64_t k2 = 0; k2 < e; ++k2)
         x[static_cast<std::size_t>(i)][static_cast<std::size_t>(k2)] +=
@@ -433,7 +483,8 @@ std::vector<Vec> reference_forward(VisionEncoder* encoder,
   }
 
   const std::vector<Vec> normed =
-      layer_norm(x, weight("merger.ln_q.weight"), weight("merger.ln_q.bias"));
+      layer_norm(x, weight("merger.ln_q.weight"),
+                 is25 ? nullptr : &weight("merger.ln_q.bias"));
   std::vector<Vec> glued(static_cast<std::size_t>(n / (m * m)),
                          Vec(static_cast<std::size_t>(e * m * m), 0.0));
   for (int64_t i = 0; i < n; ++i)
@@ -583,6 +634,14 @@ std::string vl_json(const char* kind, const std::string& vision,
          extra + "}";
 }
 
+const char* kVision25 =
+    "{\"model_type\":\"qwen2_5_vl\",\"depth\":3,\"hidden_size\":16,"
+    "\"hidden_act\":\"silu\",\"intermediate_size\":24,\"num_heads\":2,"
+    "\"in_chans\":3,\"patch_size\":2,\"spatial_patch_size\":2,"
+    "\"spatial_merge_size\":2,\"temporal_patch_size\":2,"
+    "\"tokens_per_second\":2,\"window_size\":8,\"out_hidden_size\":48,"
+    "\"fullatt_block_indexes\":[1]}";
+
 const char* kVision =
     "{\"model_type\":\"qwen2_vl\",\"depth\":3,\"embed_dim\":16,"
     "\"hidden_size\":48,\"hidden_act\":\"gelu\",\"mlp_ratio\":2,"
@@ -614,11 +673,33 @@ LLM_TEST(VisionFiles, ConfigIsReadForQwen2VlOnlyAndRefusesWhatItCannotCompute) {
   LLM_CHECK(std::find(config.ignored.begin(), config.ignored.end(),
                       "vision_config.model_type") != config.ignored.end());
 
-  // Башня Qwen2.5-VL другая (окна, RMSNorm, SwiGLU): её не читаем, текст — да.
+  // Qwen2.5-VL: свой vision_config (ширина башни — hidden_size, ширина
+  // языковой модели — out_hidden_size), окна и блоки с полным вниманием.
   const llm::serialize::HfConfig other = llm::serialize::parse_hf_config(
-      vl_json("qwen2_5_vl", kVision, ""), "vl", 16);
-  LLM_CHECK(!other.has_vision);
-  LLM_CHECK(other.vision_wrapper);
+      vl_json("qwen2_5_vl", kVision25, ""), "vl", 16);
+  LLM_CHECK(other.has_vision && other.vision_wrapper);
+  const VisionConfig& w = other.vision;
+  LLM_CHECK(w.family == llm::nn::VisionFamily::kQwen25Vl);
+  LLM_CHECK_EQ(w.embed_dim, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(w.hidden_size, static_cast<int64_t>(48));
+  LLM_CHECK_EQ(w.intermediate_size, static_cast<int64_t>(24));
+  LLM_CHECK_EQ(w.window_size, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(w.window_blocks(), static_cast<int64_t>(2));
+  LLM_CHECK(w.fullatt_blocks == std::vector<int64_t>({1}));
+  LLM_CHECK(w.activation == llm::nn::VisionActivation::kSilu);
+  LLM_CHECK(std::find(other.ignored.begin(), other.ignored.end(),
+                      "vision_config.tokens_per_second") !=
+            other.ignored.end());
+  // Блок с полным вниманием вне глубины и пустое окно — отказ.
+  std::string bad_full = kVision25;
+  bad_full.replace(bad_full.find("[1]"), 3, "[3]");  // глубина 3: номера 0..2
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      vl_json("qwen2_5_vl", bad_full, ""), "vl", 16));
+  std::string bad_window = kVision25;
+  bad_window.replace(bad_window.find("\"window_size\":8"), 15,
+                     "\"window_size\":2");
+  LLM_EXPECT_THROWS(llm::serialize::parse_hf_config(
+      vl_json("qwen2_5_vl", bad_window, ""), "vl", 16));
 
   // Активацию, которой нет, считать нельзя: отказ, а не подмена.
   std::string unknown = kVision;
@@ -640,90 +721,110 @@ LLM_TEST(VisionFiles, ConfigIsReadForQwen2VlOnlyAndRefusesWhatItCannotCompute) {
 }
 
 LLM_TEST(VisionFiles, WeightsAreReadFromBothPrefixesWithTheirTransposes) {
-  const llm::serialize::HfConfig config = llm::serialize::parse_hf_config(
-      vl_json("qwen2_vl", kVision, ""), "vl", 16);
-  const VisionConfig& v = config.vision;
-  for (int prefix_kind = 0; prefix_kind < 2; ++prefix_kind) {
-    const std::string prefix = prefix_kind == 0 ? "visual." : "model.visual.";
-    VisionEncoder source(v, 1);
-    std::vector<llm::serialize::NamedTensor> file;
-    // Файл строится от формы параметра, значения — уникальные числа по месту.
-    int index = 0;
-    for (const llm::nn::VisionParameter& p : source.parameters()) {
-      const Tensor& shape_of = p.value->value();
-      std::vector<int64_t> dims;
-      if (p.flatten) {
-        dims = {shape_of.dim(1), v.in_channels, v.temporal_patch_size,
-                v.patch_size, v.patch_size};
-      } else if (p.transpose) {
-        dims = {shape_of.dim(1), shape_of.dim(0)};
-      } else {
-        dims = {shape_of.dim(0)};
+  // Обе башни: у Qwen2.5-VL другие тензоры (gate/up/down, RMSNorm без
+  // смещения) и один параметр на блок меньше не бывает — число считается явно.
+  for (int family = 0; family < 2; ++family)
+    for (int prefix_kind = 0; prefix_kind < 2; ++prefix_kind) {
+      const llm::serialize::HfConfig config = llm::serialize::parse_hf_config(
+          family == 0 ? vl_json("qwen2_vl", kVision, "")
+                      : vl_json("qwen2_5_vl", kVision25, ""),
+          "vl", 16);
+      LLM_CHECK(config.has_vision);
+      const VisionConfig& v = config.vision;
+      const std::string prefix = prefix_kind == 0 ? "visual." : "model.visual.";
+      VisionEncoder source(v, 1);
+      std::vector<llm::serialize::NamedTensor> file;
+      // Файл строится от формы параметра, значения — уникальные числа по месту.
+      int index = 0;
+      for (const llm::nn::VisionParameter& p : source.parameters()) {
+        const Tensor& shape_of = p.value->value();
+        std::vector<int64_t> dims;
+        if (p.flatten) {
+          dims = {shape_of.dim(1), v.in_channels, v.temporal_patch_size,
+                  v.patch_size, v.patch_size};
+        } else if (p.transpose) {
+          dims = {shape_of.dim(1), shape_of.dim(0)};
+        } else {
+          dims = {shape_of.dim(0)};
+        }
+        llm::serialize::NamedTensor tensor;
+        tensor.name = prefix + p.name;
+        tensor.value = Tensor::zeros(llm::Shape(dims));
+        for (int64_t i = 0; i < tensor.value.numel(); ++i) {
+          tensor.value.data()[i] =
+              static_cast<float>((index * 7919 + i * 31) % 1009) / 100.0f;
+        }
+        file.push_back(tensor);
+        ++index;
       }
-      llm::serialize::NamedTensor tensor;
-      tensor.name = prefix + p.name;
-      tensor.value = Tensor::zeros(llm::Shape(dims));
-      for (int64_t i = 0; i < tensor.value.numel(); ++i) {
-        tensor.value.data()[i] =
-            static_cast<float>((index * 7919 + i * 31) % 1009) / 100.0f;
-      }
-      file.push_back(tensor);
-      ++index;
-    }
-    const std::string path = "/tmp/llm_vision_weights.safetensors";
-    llm::serialize::write_safetensors(path, file);
-    const llm::serialize::SafeTensors loaded =
-        llm::serialize::SafeTensors::load(path);
+      const std::string path = "/tmp/llm_vision_weights.safetensors";
+      llm::serialize::write_safetensors(path, file);
+      const llm::serialize::SafeTensors loaded =
+          llm::serialize::SafeTensors::load(path);
 
-    VisionEncoder tower(v, 2);
-    LLM_CHECK_EQ(llm::serialize::import_vision_weights(loaded, &tower),
-                 static_cast<int64_t>(3 * 12 + 7));
-    index = 0;
-    for (const llm::nn::VisionParameter& p : tower.parameters()) {
-      const Tensor& got = p.value->value();
-      const Tensor& raw = file[static_cast<std::size_t>(index)].value;
-      if (p.flatten) {
-        // Файл: (e, c, t, py, px); у нас строка патча ((c*T + t)*P + py)*P +
-        // px.
-        const int64_t patch = got.dim(0);
-        for (int64_t e = 0; e < got.dim(1); ++e)
-          for (int64_t k = 0; k < patch; ++k)
-            LLM_CHECK_MSG(
-                got.data()[k * got.dim(1) + e] == raw.data()[e * patch + k],
-                p.name << " (" << k << ", " << e << ")");
-      } else if (p.transpose) {
-        for (int64_t i = 0; i < got.dim(0); ++i)
-          for (int64_t o = 0; o < got.dim(1); ++o)
-            LLM_CHECK_MSG(got.data()[i * got.dim(1) + o] ==
-                              raw.data()[o * got.dim(0) + i],
-                          p.name << " (" << i << ", " << o << ")");
-      } else {
-        for (int64_t i = 0; i < got.numel(); ++i)
-          LLM_CHECK_MSG(got.data()[i] == raw.data()[i], p.name);
+      VisionEncoder tower(v, 2);
+      LLM_CHECK_EQ(llm::serialize::import_vision_weights(loaded, &tower),
+                   static_cast<int64_t>(family == 0 ? 3 * 12 + 7 : 3 * 12 + 6));
+      index = 0;
+      for (const llm::nn::VisionParameter& p : tower.parameters()) {
+        const Tensor& got = p.value->value();
+        const Tensor& raw = file[static_cast<std::size_t>(index)].value;
+        if (p.flatten) {
+          // Файл: (e, c, t, py, px); у нас строка патча ((c*T + t)*P + py)*P +
+          // px.
+          const int64_t patch = got.dim(0);
+          for (int64_t e = 0; e < got.dim(1); ++e)
+            for (int64_t k = 0; k < patch; ++k)
+              LLM_CHECK_MSG(
+                  got.data()[k * got.dim(1) + e] == raw.data()[e * patch + k],
+                  p.name << " (" << k << ", " << e << ")");
+        } else if (p.transpose) {
+          for (int64_t i = 0; i < got.dim(0); ++i)
+            for (int64_t o = 0; o < got.dim(1); ++o)
+              LLM_CHECK_MSG(got.data()[i * got.dim(1) + o] ==
+                                raw.data()[o * got.dim(0) + i],
+                            p.name << " (" << i << ", " << o << ")");
+        } else {
+          for (int64_t i = 0; i < got.numel(); ++i)
+            LLM_CHECK_MSG(got.data()[i] == raw.data()[i], p.name);
+        }
+        ++index;
       }
-      ++index;
-    }
 
-    // Нет тензора — отказ с именем; неверная форма — отказ.
-    std::vector<llm::serialize::NamedTensor> missing = file;
-    missing.pop_back();
-    llm::serialize::write_safetensors(path, missing);
-    LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
-        llm::serialize::SafeTensors::load(path), &tower));
-    std::vector<llm::serialize::NamedTensor> wrong = file;
-    wrong[3].value = Tensor::zeros(llm::Shape({5}));
-    llm::serialize::write_safetensors(path, wrong);
-    LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
-        llm::serialize::SafeTensors::load(path), &tower));
-    std::remove(path.c_str());
-  }
+      // Нет тензора — отказ с именем; неверная форма — отказ.
+      std::vector<llm::serialize::NamedTensor> missing = file;
+      missing.pop_back();
+      llm::serialize::write_safetensors(path, missing);
+      LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
+          llm::serialize::SafeTensors::load(path), &tower));
+      std::vector<llm::serialize::NamedTensor> wrong = file;
+      wrong[3].value = Tensor::zeros(llm::Shape({5}));
+      llm::serialize::write_safetensors(path, wrong);
+      LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
+          llm::serialize::SafeTensors::load(path), &tower));
+      // Файл одной башни в башню другой не читается: тензоры называются иначе.
+      llm::serialize::write_safetensors(path, file);
+      VisionEncoder foreign(
+          llm::serialize::parse_hf_config(
+              family == 0 ? vl_json("qwen2_5_vl", kVision25, "")
+                          : vl_json("qwen2_vl", kVision, ""),
+              "vl", 16)
+              .vision,
+          4);
+      LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
+          llm::serialize::SafeTensors::load(path), &foreign));
+      std::remove(path.c_str());
+    }
   // Файл без башни.
   const std::string path = "/tmp/llm_vision_none.safetensors";
   llm::serialize::NamedTensor other;
   other.name = "model.embed_tokens.weight";
   other.value = Tensor::zeros(llm::Shape({2, 2}));
   llm::serialize::write_safetensors(path, {other});
-  VisionEncoder tower(v, 3);
+  VisionEncoder tower(llm::serialize::parse_hf_config(
+                          vl_json("qwen2_vl", kVision, ""), "vl", 16)
+                          .vision,
+                      3);
   LLM_EXPECT_THROWS(llm::serialize::import_vision_weights(
       llm::serialize::SafeTensors::load(path), &tower));
   std::remove(path.c_str());
@@ -899,4 +1000,182 @@ LLM_TEST(VisionModel, ImageChangesLaterTokensAndNeverEarlierOnes) {
   for (int64_t i = 0; i < with_layout.numel(); ++i)
     differs = differs || with_layout.data()[i] != plain_positions.data()[i];
   LLM_CHECK(differs);
+}
+
+namespace {
+
+VisionConfig tiny_vision25() {
+  VisionConfig config = tiny_vision(llm::nn::VisionActivation::kSilu);
+  config.family = llm::nn::VisionFamily::kQwen25Vl;
+  config.depth = 3;
+  config.intermediate_size = 24;
+  config.window_size = 8;  // 8 / 2 / 2 = окно 2x2 блока слияния
+  config.fullatt_blocks = {1};
+  return config;
+}
+
+}  // namespace
+
+LLM_TEST(Vision25, WindowsFollowHandWorkedExamplesAndAnIndependentSort) {
+  std::vector<int64_t> index;
+  std::vector<int64_t> cu;
+  // Сетка 6x10 патчей = блоки 3x5, окно 2x2: правый и нижний края неполные.
+  // Выписано руками: окна идут по строкам, внутри окна блоки по строкам.
+  llm::nn::vision_window_index({{1, 6, 10}}, 2, 2, &index, &cu);
+  const std::vector<int64_t> want_index = {0, 1, 5,  6,  2,  3,  7, 8,
+                                           4, 9, 10, 11, 12, 13, 14};
+  const std::vector<int64_t> want_cu = {0, 16, 32, 40, 48, 56, 60};
+  LLM_CHECK(index == want_index);
+  LLM_CHECK(cu == want_cu);
+  // Размер кратен окну: у transformers дополнение даёт целое пустое окно, его
+  // длина нуль, повтор границы выбрасывается — результат без пустых окон.
+  llm::nn::vision_window_index({{2, 4, 4}}, 2, 2, &index, &cu);
+  LLM_CHECK(index == std::vector<int64_t>({0, 1, 2, 3, 4, 5, 6, 7}));
+  LLM_CHECK(cu == std::vector<int64_t>({0, 16, 32}));
+
+  // Независимая формулировка: блоки сортируются по ключу (изображение, кадр,
+  // строка окна, столбец окна, строка, столбец); окна — группы равного ключа.
+  struct Case {
+    std::vector<VisionGrid> grids;
+    int64_t window;
+  };
+  const Case cases[] = {{{{2, 8, 4}, {1, 6, 10}}, 2},
+                        {{{3, 14, 6}}, 3},
+                        {{{1, 2, 2}, {1, 10, 14}}, 4},
+                        {{{2, 12, 12}}, 1}};
+  for (const Case& c : cases) {
+    llm::nn::vision_window_index(c.grids, 2, c.window, &index, &cu);
+    struct Block {
+      int64_t id, frame, wy, wx, y, x;
+    };
+    std::vector<Block> blocks;
+    int64_t offset = 0;
+    int64_t frame = 0;
+    for (const VisionGrid& g : c.grids) {
+      const int64_t rows = g.h / 2;
+      const int64_t columns = g.w / 2;
+      for (int64_t t = 0; t < g.t; ++t) {
+        ++frame;
+        for (int64_t y = 0; y < rows; ++y)
+          for (int64_t x = 0; x < columns; ++x)
+            blocks.push_back({offset + (t * rows + y) * columns + x, frame,
+                              y / c.window, x / c.window, y, x});
+      }
+      offset += g.t * rows * columns;
+    }
+    std::sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b) {
+      if (a.frame != b.frame) return a.frame < b.frame;
+      if (a.wy != b.wy) return a.wy < b.wy;
+      if (a.wx != b.wx) return a.wx < b.wx;
+      if (a.y != b.y) return a.y < b.y;
+      return a.x < b.x;
+    });
+    LLM_CHECK_EQ(index.size(), blocks.size());
+    std::vector<int64_t> want_cu_sorted(1, 0);
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+      LLM_CHECK_MSG(index[i] == blocks[i].id, "блок " << i);
+      const bool last = i + 1 == blocks.size();
+      if (last || blocks[i + 1].frame != blocks[i].frame ||
+          blocks[i + 1].wy != blocks[i].wy || blocks[i + 1].wx != blocks[i].wx)
+        want_cu_sorted.push_back(static_cast<int64_t>(i + 1) * 4);
+    }
+    LLM_CHECK(cu == want_cu_sorted);
+    // Перестановка: каждый блок ровно один раз.
+    std::vector<int64_t> seen = index;
+    std::sort(seen.begin(), seen.end());
+    for (std::size_t i = 0; i < seen.size(); ++i)
+      LLM_CHECK(seen[i] == static_cast<int64_t>(i));
+  }
+  LLM_EXPECT_THROWS(
+      llm::nn::vision_window_index({{1, 6, 9}}, 2, 2, &index, &cu));
+  LLM_EXPECT_THROWS(
+      llm::nn::vision_window_index({{1, 6, 10}}, 2, 0, &index, &cu));
+}
+
+LLM_TEST(Vision25, TowerMatchesIndependentReferenceAndWindowsMatter) {
+  VisionEncoder encoder(tiny_vision25(), 11);
+  scatter(&encoder, 800);
+  // 4x6 блоков при окне 2x2 — окна ровные; 3x5 блоков — края неполные; у видео
+  // каждый кадр режется окнами отдельно.
+  const std::vector<VisionGrid> grids = {{1, 8, 12}, {2, 6, 10}};
+  const int64_t n = 96 + 2 * 60;
+  const Tensor patches = random_tensor(
+      llm::Shape({n, encoder.config().patch_dim()}), 801, -1.5f, 1.5f);
+  const Tensor got = encoder.forward(patches, grids).value().contiguous();
+  const std::vector<Vec> want = reference_forward(&encoder, patches, grids);
+  LLM_CHECK_EQ(got.dim(0), static_cast<int64_t>(want.size()));
+  double worst = 0.0;
+  double spread = 0.0;
+  for (int64_t i = 0; i < got.dim(0); ++i)
+    for (int64_t k = 0; k < 12; ++k) {
+      const double w =
+          want[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+      worst = std::max(worst, std::fabs(got.data()[i * 12 + k] - w));
+      spread = std::max(spread, std::fabs(w));
+    }
+  std::printf("  Qwen2.5-VL: наибольшее расхождение %.2e при размахе %.2f\n",
+              worst, spread);
+  LLM_CHECK_GT(spread, 0.5);
+  // Измерено 1.2e-6 размаха (шесть слоёв поворота и окон); допуск 5e-6.
+  LLM_CHECK_MSG(worst < 5e-6 * spread, "расхождение " << worst);
+
+  // Окна на самом деле влияют: те же веса с полным вниманием во всех блоках
+  // дают другой результат (иначе тест не отличил бы окна от кадра).
+  VisionConfig all_full = tiny_vision25();
+  all_full.fullatt_blocks = {0, 1, 2};
+  VisionEncoder full(all_full, 11);
+  scatter(&full, 800);
+  const Tensor other = full.forward(patches, grids).value().contiguous();
+  double apart = 0.0;
+  for (int64_t i = 0; i < got.numel(); ++i)
+    apart = std::max(
+        apart, static_cast<double>(std::fabs(got.data()[i] - other.data()[i])));
+  LLM_CHECK_MSG(apart > 1e-3 * spread, "окна не влияют: " << apart);
+}
+
+LLM_TEST(Vision25, ImagesAreIndependentAndParametersMatchTheirFiles) {
+  VisionEncoder encoder(tiny_vision25(), 12);
+  scatter(&encoder, 900);
+  const int64_t pd = encoder.config().patch_dim();
+  const Tensor a = random_tensor(llm::Shape({96, pd}), 901, -1.5f, 1.5f);
+  const Tensor b = random_tensor(llm::Shape({60, pd}), 902, -1.5f, 1.5f);
+  Tensor both = Tensor::zeros(llm::Shape({156, pd}));
+  std::copy(a.data(), a.data() + a.numel(), both.data());
+  std::copy(b.data(), b.data() + b.numel(), both.data() + a.numel());
+  const Tensor together =
+      encoder.forward(both, {{1, 8, 12}, {1, 6, 10}}).value().contiguous();
+  const Tensor alone_a = encoder.forward(a, {{1, 8, 12}}).value().contiguous();
+  const Tensor alone_b = encoder.forward(b, {{1, 6, 10}}).value().contiguous();
+  for (int64_t i = 0; i < alone_a.numel(); ++i)
+    LLM_CHECK_MSG(together.data()[i] == alone_a.data()[i], "A " << i);
+  for (int64_t i = 0; i < alone_b.numel(); ++i)
+    LLM_CHECK_MSG(together.data()[alone_a.numel() + i] == alone_b.data()[i],
+                  "B " << i);
+
+  // Имена параметров — те, что у Qwen2_5_VisionTransformerPretrainedModel;
+  // у RMSNorm смещения нет, у MLP — gate/up/down со смещением.
+  std::vector<std::string> names;
+  for (const llm::nn::VisionParameter& p : encoder.parameters())
+    names.push_back(p.name);
+  const auto has = [&](const std::string& name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+  };
+  LLM_CHECK(has("blocks.2.mlp.gate_proj.bias") &&
+            has("blocks.0.mlp.up_proj.weight"));
+  LLM_CHECK(has("blocks.1.mlp.down_proj.weight") && has("merger.ln_q.weight"));
+  LLM_CHECK(!has("blocks.0.norm1.bias") && !has("merger.ln_q.bias") &&
+            !has("blocks.0.mlp.fc1.weight"));
+  LLM_CHECK_EQ(names.size(), static_cast<std::size_t>(3 * 12 + 6));
+
+  // Градиент доходит до каждого параметра.
+  const Var out = encoder.forward(a, {{1, 8, 12}});
+  llm::testing::weighted_sum(out, 7).backward();
+  for (const llm::nn::VisionParameter& p : encoder.parameters()) {
+    const Tensor grad = p.value->grad();
+    LLM_CHECK_MSG(grad.defined(), p.name);
+    double total = 0.0;
+    for (int64_t i = 0; i < grad.numel(); ++i)
+      total += std::fabs(grad.data()[i]);
+    LLM_CHECK_MSG(total > 0.0, "градиент " << p.name << " нулевой");
+  }
 }

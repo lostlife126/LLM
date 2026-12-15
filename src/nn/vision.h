@@ -46,10 +46,21 @@ enum class VisionActivation {
   kQuickGelu,  // x * sigmoid(1.702 x): "quick_gelu", по умолчанию у Qwen2-VL
   kGelu,      // точный GELU: "gelu"
   kGeluTanh,  // "gelu_pytorch_tanh", "gelu_new", "gelu_fast"
+  kSilu,      // "silu", по умолчанию у Qwen2.5-VL
 };
 
+// Чья башня. Qwen2-VL: LayerNorm со смещением, MLP fc1-активация-fc2, внимание
+// везде по кадрам. Qwen2.5-VL (Qwen2_5_VisionTransformerPretrainedModel):
+// RMSNorm, MLP gate/up/down со смещениями и активацией на вентиле, внимание
+// ОКНАМИ во всех блоках, кроме перечисленных в fullatt_blocks, где оно по
+// кадрам.
+enum class VisionFamily { kQwen2Vl, kQwen25Vl };
+
 struct VisionConfig {
+  VisionFamily family = VisionFamily::kQwen2Vl;
   int64_t depth = 32;
+  // Ширина башни. У Qwen2.5-VL это hidden_size из vision_config, а ширина
+  // языковой модели — out_hidden_size (она же hidden_size здесь).
   int64_t embed_dim = 1280;
   int64_t hidden_size = 3584;  // ширина языковой модели: выход слияния
   int64_t num_heads = 16;
@@ -66,9 +77,22 @@ struct VisionConfig {
   // (rope_parameters.rope_theta), берётся оттуда.
   double rope_theta = 10000.0;
   VisionActivation activation = VisionActivation::kQuickGelu;
+  // Только Qwen2.5-VL: ширина SwiGLU (intermediate_size), размер окна в
+  // пикселях (window_size) и номера блоков с вниманием по кадру
+  // (fullatt_block_indexes).
+  int64_t intermediate_size = 3420;
+  int64_t window_size = 112;
+  std::vector<int64_t> fullatt_blocks = {7, 15, 23, 31};
 
   int64_t head_dim() const { return embed_dim / num_heads; }
-  int64_t mlp_hidden() const { return embed_dim * mlp_ratio; }
+  int64_t mlp_hidden() const {
+    return family == VisionFamily::kQwen25Vl ? intermediate_size
+                                             : embed_dim * mlp_ratio;
+  }
+  // Сторона окна в блоках слияния: window_size // merge // patch.
+  int64_t window_blocks() const {
+    return window_size / spatial_merge_size / patch_size;
+  }
   // Значений в одном патче: C * T * P * P.
   int64_t patch_dim() const {
     return in_channels * temporal_patch_size * patch_size * patch_size;
@@ -92,7 +116,22 @@ struct VisionBlock {
   autograd::Var norm2_weight, norm2_bias;
   autograd::Var fc1_weight, fc1_bias;  // (E, mlp), (mlp)
   autograd::Var fc2_weight, fc2_bias;  // (mlp, E), (E)
+  // Qwen2.5-VL вместо fc1/fc2: down(act(gate(x)) * up(x)), все со смещением.
+  autograd::Var gate_weight, gate_bias;  // (E, mlp), (mlp)
+  autograd::Var up_weight, up_bias;      // (E, mlp), (mlp)
+  autograd::Var down_weight, down_bias;  // (mlp, E), (E)
 };
+
+// Окна внимания Qwen2.5-VL (get_vision_window_index из vision_utils.py).
+// index — перестановка БЛОКОВ СЛИЯНИЯ: новый j-й блок — старый index[j]; окна
+// идут подряд, внутри окна блоки по строкам. cu_tokens — границы окон В ПАТЧАХ
+// (блок слияния = spatial_merge_size^2 патчей), без повторов: пустые окна у
+// края картинки, дающие нулевую длину, отброшены (unique_consecutive).
+// Каждое изображение и каждый кадр режутся окнами сами по себе.
+void vision_window_index(const std::vector<VisionGrid>& grids,
+                         int64_t merge_size, int64_t window_blocks,
+                         std::vector<int64_t>* index,
+                         std::vector<int64_t>* cu_tokens);
 
 // Параметр башни под именем из файла HF (без приставки visual.) и форма, в
 // которой он лежит у НАС; transpose — в файле матрица (выход, вход) и её надо

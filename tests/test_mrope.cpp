@@ -567,7 +567,8 @@ std::string flat_vl_config(const std::string& kind, const std::string& rope,
          "\"use_sliding_window\":false,\"max_window_layers\":2,"
          "\"tie_word_embeddings\":false," +
          rope +
-         ",\"vision_config\":{\"depth\":2,\"hidden_size\":16},"
+         ",\"vision_config\":{\"depth\":2,\"hidden_size\":16,\"embed_dim\":16,"
+         "\"num_heads\":2,\"window_size\":56,\"fullatt_block_indexes\":[1]},"
          "\"image_token_id\":15,\"video_token_id\":14,"
          "\"vision_start_token_id\":13,\"vision_end_token_id\":12" +
          extra + "}";

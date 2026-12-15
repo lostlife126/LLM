@@ -64,6 +64,65 @@ void VisionConfig::validate() const {
                           << " не делится на четыре: осевой поворот по двум "
                              "осям требует head_dim % 4 == 0");
   LLM_CHECK_MSG(rope_theta > 1.0, "основание поворота " << rope_theta);
+  if (family == VisionFamily::kQwen25Vl) {
+    LLM_CHECK_MSG(intermediate_size >= 1,
+                  "intermediate_size " << intermediate_size);
+    // Окно — целое число блоков слияния, и не пустое (vit_merger_window_size у
+    // transformers равно window_size // merge // patch).
+    LLM_CHECK_MSG(window_blocks() >= 1,
+                  "window_size " << window_size << " меньше блока слияния "
+                                 << spatial_merge_size * patch_size
+                                 << " пикселей");
+    for (std::size_t i = 0; i < fullatt_blocks.size(); ++i) {
+      LLM_CHECK_MSG(fullatt_blocks[i] >= 0 && fullatt_blocks[i] < depth,
+                    "fullatt_block_indexes: блок " << fullatt_blocks[i]
+                                                   << " вне 0.." << depth);
+    }
+  }
+}
+
+void vision_window_index(const std::vector<VisionGrid>& grids,
+                         int64_t merge_size, int64_t window_blocks,
+                         std::vector<int64_t>* index,
+                         std::vector<int64_t>* cu_tokens) {
+  LLM_CHECK_MSG(merge_size >= 1 && window_blocks >= 1,
+                "merge " << merge_size << ", окно " << window_blocks);
+  index->clear();
+  cu_tokens->assign(1, 0);
+  const int64_t unit = merge_size * merge_size;
+  int64_t offset = 0;
+  for (std::size_t g = 0; g < grids.size(); ++g) {
+    const VisionGrid& grid = grids[g];
+    LLM_CHECK_MSG(grid.t >= 1 && grid.h >= 1 && grid.w >= 1 &&
+                      grid.h % merge_size == 0 && grid.w % merge_size == 0,
+                  "сетка " << grid.t << "x" << grid.h << "x" << grid.w
+                           << " не делится на блок слияния " << merge_size);
+    const int64_t rows = grid.h / merge_size;
+    const int64_t columns = grid.w / merge_size;
+    // У transformers дополнение pad = window - rows % window, то есть при
+    // кратности это ЦЕЛОЕ лишнее окно из одних пустых мест; его длина нуль, и
+    // unique_consecutive выкидывает такие повторы. Здесь пустые окна просто не
+    // порождаются — результат тот же.
+    const int64_t windows_h = (rows + window_blocks - 1) / window_blocks;
+    const int64_t windows_w = (columns + window_blocks - 1) / window_blocks;
+    for (int64_t t = 0; t < grid.t; ++t) {
+      for (int64_t wy = 0; wy < windows_h; ++wy) {
+        for (int64_t wx = 0; wx < windows_w; ++wx) {
+          int64_t count = 0;
+          for (int64_t y = wy * window_blocks;
+               y < std::min(rows, (wy + 1) * window_blocks); ++y) {
+            for (int64_t x = wx * window_blocks;
+                 x < std::min(columns, (wx + 1) * window_blocks); ++x) {
+              index->push_back(offset + (t * rows + y) * columns + x);
+              ++count;
+            }
+          }
+          cu_tokens->push_back(cu_tokens->back() + count * unit);
+        }
+      }
+    }
+    offset += grid.t * rows * columns;
+  }
 }
 
 VisionEncoder::VisionEncoder(const VisionConfig& config, uint64_t seed)
@@ -74,24 +133,37 @@ VisionEncoder::VisionEncoder(const VisionConfig& config, uint64_t seed)
   patch_weight_ = weight(Shape({config_.patch_dim(), e}), &rng, "patch");
   for (int64_t i = 0; i < config_.depth; ++i) {
     VisionBlock b;
+    const bool gated = config_.family == VisionFamily::kQwen25Vl;
     b.norm1_weight = ones(e, "norm1.weight");
-    b.norm1_bias = zeros(e, "norm1.bias");
+    if (!gated) b.norm1_bias = zeros(e, "norm1.bias");
     b.qkv_weight = weight(Shape({e, 3 * e}), &rng, "qkv.weight");
     b.qkv_bias = zeros(3 * e, "qkv.bias");
     b.proj_weight = weight(Shape({e, e}), &rng, "proj.weight");
     b.proj_bias = zeros(e, "proj.bias");
     b.norm2_weight = ones(e, "norm2.weight");
-    b.norm2_bias = zeros(e, "norm2.bias");
-    b.fc1_weight = weight(Shape({e, config_.mlp_hidden()}), &rng, "fc1.weight");
-    b.fc1_bias = zeros(config_.mlp_hidden(), "fc1.bias");
-    b.fc2_weight = weight(Shape({config_.mlp_hidden(), e}), &rng, "fc2.weight");
-    b.fc2_bias = zeros(e, "fc2.bias");
+    if (!gated) b.norm2_bias = zeros(e, "norm2.bias");
+    const int64_t mlp = config_.mlp_hidden();
+    if (gated) {
+      b.gate_weight = weight(Shape({e, mlp}), &rng, "gate.weight");
+      b.gate_bias = zeros(mlp, "gate.bias");
+      b.up_weight = weight(Shape({e, mlp}), &rng, "up.weight");
+      b.up_bias = zeros(mlp, "up.bias");
+      b.down_weight = weight(Shape({mlp, e}), &rng, "down.weight");
+      b.down_bias = zeros(e, "down.bias");
+    } else {
+      b.fc1_weight = weight(Shape({e, mlp}), &rng, "fc1.weight");
+      b.fc1_bias = zeros(mlp, "fc1.bias");
+      b.fc2_weight = weight(Shape({mlp, e}), &rng, "fc2.weight");
+      b.fc2_bias = zeros(e, "fc2.bias");
+    }
     blocks_.push_back(b);
   }
   const int64_t merged =
       e * config_.spatial_merge_size * config_.spatial_merge_size;
   merger_norm_weight_ = ones(e, "merger.ln_q.weight");
-  merger_norm_bias_ = zeros(e, "merger.ln_q.bias");
+  if (config_.family == VisionFamily::kQwen2Vl) {
+    merger_norm_bias_ = zeros(e, "merger.ln_q.bias");
+  }
   merger_fc1_weight_ = weight(Shape({merged, merged}), &rng, "merger.fc1");
   merger_fc1_bias_ = zeros(merged, "merger.fc1.bias");
   merger_fc2_weight_ =
@@ -114,21 +186,33 @@ std::vector<VisionParameter> VisionEncoder::parameters() {
   for (std::size_t i = 0; i < blocks_.size(); ++i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
     VisionBlock& b = blocks_[i];
+    const bool gated = config_.family == VisionFamily::kQwen25Vl;
     add(p + "norm1.weight", &b.norm1_weight);
-    add(p + "norm1.bias", &b.norm1_bias);
+    if (!gated) add(p + "norm1.bias", &b.norm1_bias);
     add(p + "attn.qkv.weight", &b.qkv_weight, true);
     add(p + "attn.qkv.bias", &b.qkv_bias);
     add(p + "attn.proj.weight", &b.proj_weight, true);
     add(p + "attn.proj.bias", &b.proj_bias);
     add(p + "norm2.weight", &b.norm2_weight);
-    add(p + "norm2.bias", &b.norm2_bias);
-    add(p + "mlp.fc1.weight", &b.fc1_weight, true);
-    add(p + "mlp.fc1.bias", &b.fc1_bias);
-    add(p + "mlp.fc2.weight", &b.fc2_weight, true);
-    add(p + "mlp.fc2.bias", &b.fc2_bias);
+    if (!gated) add(p + "norm2.bias", &b.norm2_bias);
+    if (gated) {
+      add(p + "mlp.gate_proj.weight", &b.gate_weight, true);
+      add(p + "mlp.gate_proj.bias", &b.gate_bias);
+      add(p + "mlp.up_proj.weight", &b.up_weight, true);
+      add(p + "mlp.up_proj.bias", &b.up_bias);
+      add(p + "mlp.down_proj.weight", &b.down_weight, true);
+      add(p + "mlp.down_proj.bias", &b.down_bias);
+    } else {
+      add(p + "mlp.fc1.weight", &b.fc1_weight, true);
+      add(p + "mlp.fc1.bias", &b.fc1_bias);
+      add(p + "mlp.fc2.weight", &b.fc2_weight, true);
+      add(p + "mlp.fc2.bias", &b.fc2_bias);
+    }
   }
   add("merger.ln_q.weight", &merger_norm_weight_);
-  add("merger.ln_q.bias", &merger_norm_bias_);
+  if (config_.family == VisionFamily::kQwen2Vl) {
+    add("merger.ln_q.bias", &merger_norm_bias_);
+  }
   add("merger.mlp.0.weight", &merger_fc1_weight_, true);
   add("merger.mlp.0.bias", &merger_fc1_bias_);
   add("merger.mlp.2.weight", &merger_fc2_weight_, true);
@@ -146,6 +230,8 @@ Var VisionEncoder::activate(const Var& input) const {
       return autograd::gelu_exact(input);
     case VisionActivation::kGeluTanh:
       return autograd::gelu(input);
+    case VisionActivation::kSilu:
+      return autograd::silu(input);
   }
   LLM_CHECK_MSG(false, "неизвестная активация");
   return input;
@@ -224,22 +310,74 @@ Var VisionEncoder::forward(const Tensor& patches,
   Tensor cos_table;
   Tensor sin_table;
   rope_tables(grids, &cos_table, &sin_table);
+
+  const bool windowed = config_.family == VisionFamily::kQwen25Vl;
+  const int64_t m2 = config_.spatial_merge_size * config_.spatial_merge_size;
+  // Qwen2.5-VL: патчи переставляются блоками слияния так, чтобы окно лежало
+  // подряд (permute_input_for_window_attn), поворот переставляется так же, а в
+  // конце выход возвращается в прежний порядок обратной перестановкой.
+  std::vector<int64_t> window_blocks;
+  std::vector<int64_t> window_bounds;
+  std::vector<int32_t> row_order;
+  std::vector<int32_t> restore;
+  if (windowed) {
+    vision_window_index(grids, config_.spatial_merge_size,
+                        config_.window_blocks(), &window_blocks,
+                        &window_bounds);
+    for (std::size_t j = 0; j < window_blocks.size(); ++j) {
+      for (int64_t k = 0; k < m2; ++k) {
+        row_order.push_back(static_cast<int32_t>(window_blocks[j] * m2 + k));
+      }
+    }
+    restore.assign(window_blocks.size(), 0);
+    for (std::size_t j = 0; j < window_blocks.size(); ++j) {
+      restore[static_cast<std::size_t>(window_blocks[j])] =
+          static_cast<int32_t>(j);
+    }
+    const auto gather = [&](const Tensor& table) {
+      Tensor out = Tensor::uninitialized(table.shape());
+      for (std::size_t r = 0; r < row_order.size(); ++r) {
+        std::copy(table.data() + row_order[r] * d,
+                  table.data() + (row_order[r] + 1) * d,
+                  out.data() + static_cast<int64_t>(r) * d);
+      }
+      return out;
+    };
+    cos_table = gather(cos_table);
+    sin_table = gather(sin_table);
+  }
   const Var cos = Var::constant(cos_table.reshape(Shape({total, 1, d})));
   const Var sin = Var::constant(sin_table.reshape(Shape({total, 1, d})));
 
-  // Границы кусков внимания: каждый кадр — свой кусок (h * w патчей).
-  std::vector<int64_t> bounds(1, 0);
+  // Границы кусков внимания по кадрам: каждый кадр — свой кусок (h * w
+  // патчей). Перестановка окон остаётся внутри кадра, поэтому границы те же.
+  std::vector<int64_t> frame_bounds(1, 0);
   for (std::size_t g = 0; g < grids.size(); ++g) {
     for (int64_t t = 0; t < grids[g].t; ++t) {
-      bounds.push_back(bounds.back() + grids[g].h * grids[g].w);
+      frame_bounds.push_back(frame_bounds.back() + grids[g].h * grids[g].w);
     }
   }
 
   Var x = autograd::matmul(Var::constant(patches), patch_weight_);
+  if (windowed) {
+    x = autograd::take_rows(x, row_order);
+  }
+  // Нормировка перед вниманием и MLP: LayerNorm со смещением у Qwen2-VL,
+  // RMSNorm без него у Qwen2.5-VL.
+  const auto normalize = [&](const Var& v, const Var& w, const Var& bias) {
+    return windowed ? autograd::rms_norm(v, w, 1e-6f)
+                    : autograd::layer_norm(v, w, bias, 1e-6f);
+  };
   const float scale = 1.0f / std::sqrt(static_cast<float>(d));
   for (std::size_t i = 0; i < blocks_.size(); ++i) {
     const VisionBlock& b = blocks_[i];
-    const Var h = autograd::layer_norm(x, b.norm1_weight, b.norm1_bias, 1e-6f);
+    const Var h = normalize(x, b.norm1_weight, b.norm1_bias);
+    // Окна — во всех блоках, кроме перечисленных: там внимание по кадрам.
+    bool full = !windowed;
+    for (std::size_t f = 0; f < config_.fullatt_blocks.size(); ++f) {
+      full = full || config_.fullatt_blocks[f] == static_cast<int64_t>(i);
+    }
+    const std::vector<int64_t>& bounds = full ? frame_bounds : window_bounds;
     const Var qkv = autograd::reshape(affine(h, b.qkv_weight, b.qkv_bias),
                                       Shape({total, 3, heads, d}));
     const auto part = [&](int64_t k) {
@@ -276,18 +414,25 @@ Var VisionEncoder::forward(const Tensor& patches,
         outputs.size() == 1 ? outputs[0] : autograd::cat(outputs, 0);
     x = autograd::add(x, affine(attended, b.proj_weight, b.proj_bias));
 
-    const Var n = autograd::layer_norm(x, b.norm2_weight, b.norm2_bias, 1e-6f);
-    x = autograd::add(x, affine(activate(affine(n, b.fc1_weight, b.fc1_bias)),
-                                b.fc2_weight, b.fc2_bias));
+    const Var n = normalize(x, b.norm2_weight, b.norm2_bias);
+    if (windowed) {
+      // down(act(gate(x)) * up(x)), как Qwen2_5_VLMLP.
+      const Var gated =
+          autograd::mul(activate(affine(n, b.gate_weight, b.gate_bias)),
+                        affine(n, b.up_weight, b.up_bias));
+      x = autograd::add(x, affine(gated, b.down_weight, b.down_bias));
+    } else {
+      x = autograd::add(x, affine(activate(affine(n, b.fc1_weight, b.fc1_bias)),
+                                  b.fc2_weight, b.fc2_bias));
+    }
   }
 
-  const int64_t m2 = config_.spatial_merge_size * config_.spatial_merge_size;
-  const Var normed =
-      autograd::layer_norm(x, merger_norm_weight_, merger_norm_bias_, 1e-6f);
+  const Var normed = normalize(x, merger_norm_weight_, merger_norm_bias_);
   const Var merged = autograd::reshape(normed, Shape({total / m2, e * m2}));
-  return affine(autograd::gelu_exact(
-                    affine(merged, merger_fc1_weight_, merger_fc1_bias_)),
-                merger_fc2_weight_, merger_fc2_bias_);
+  const Var out = affine(autograd::gelu_exact(affine(merged, merger_fc1_weight_,
+                                                     merger_fc1_bias_)),
+                         merger_fc2_weight_, merger_fc2_bias_);
+  return windowed ? autograd::take_rows(out, restore) : out;
 }
 
 void smart_resize(int64_t height, int64_t width, int64_t factor,
