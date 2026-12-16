@@ -122,3 +122,97 @@ LLM_TEST(QwenVlInput, ExpandKeepsTokensOfDifferentLengthApart) {
   LLM_EXPECT_THROWS(
       llm::nn::qwen_vl_expand_text("abc", "ab", {"1"}, "bc", {"2"}));
 }
+
+namespace {
+
+using llm::nn::MropeSegment;
+using llm::nn::qwen_vl_mrope_segments;
+
+constexpr int32_t kImg = 100;
+constexpr int32_t kVid = 200;
+
+}  // namespace
+
+LLM_TEST(QwenVlInput, SegmentsFollowTokenTypesAndTheirGrids) {
+  // текст, картинка 1x4x4 (после слияния 1x2x2 = 4 токена), текст
+  const std::vector<int32_t> ids = {1, 2, kImg, kImg, kImg, kImg, 3};
+  std::vector<MropeSegment> seg =
+      qwen_vl_mrope_segments(ids, kImg, kVid, {grid(1, 4, 4)}, {}, 2, false);
+  LLM_CHECK_EQ(seg.size(), 3u);
+  LLM_CHECK(!seg[0].vision && seg[0].length == 2);
+  LLM_CHECK(seg[1].vision);
+  LLM_CHECK_EQ(seg[1].grid_t, 1);
+  LLM_CHECK_EQ(seg[1].grid_h, 2);
+  LLM_CHECK_EQ(seg[1].grid_w, 2);
+  LLM_CHECK(!seg[2].vision && seg[2].length == 1);
+  // Позиции, выписанные руками: текст 0 1; картинка с 2: время 2 2 2 2,
+  // высота 2 2 3 3, ширина 2 3 2 3; текст 4; сдвиг 5 - 7 = -2.
+  const llm::nn::MropeLayout l = llm::nn::mrope_layout(seg);
+  const std::vector<int64_t> t = {0, 1, 2, 2, 2, 2, 4};
+  const std::vector<int64_t> h = {0, 1, 2, 2, 3, 3, 4};
+  const std::vector<int64_t> w = {0, 1, 2, 3, 2, 3, 4};
+  LLM_CHECK(l.positions.axis[0] == t);
+  LLM_CHECK(l.positions.axis[1] == h);
+  LLM_CHECK(l.positions.axis[2] == w);
+  LLM_CHECK_EQ(l.delta, -2);
+}
+
+LLM_TEST(QwenVlInput, Qwen2VideoIsOneSegmentQwen3SplitsPerFrame) {
+  // Видео 2x2x2 после слияния 2x1x1: два токена.
+  const std::vector<int32_t> joined = {1, kVid, kVid, 8};
+  std::vector<MropeSegment> a =
+      qwen_vl_mrope_segments(joined, kImg, kVid, {}, {grid(2, 2, 2)}, 2, false);
+  LLM_CHECK_EQ(a.size(), 3u);
+  LLM_CHECK_EQ(a[1].grid_t, 2);
+  LLM_CHECK_EQ(a[1].grid_h, 1);
+  // Qwen3: кадры разделены текстом (метка и границы), каждому свой кусок.
+  const std::vector<int32_t> framed = {1, kVid, 7, kVid, 8};
+  std::vector<MropeSegment> b =
+      qwen_vl_mrope_segments(framed, kImg, kVid, {}, {grid(2, 2, 2)}, 2, true);
+  LLM_CHECK_EQ(b.size(), 5u);
+  LLM_CHECK(b[1].vision && b[1].grid_t == 1);
+  LLM_CHECK(b[3].vision && b[3].grid_t == 1);
+  // Позиции: 0; кадр 1 — 1; текст 2; кадр 2 — 3; текст 4.
+  const llm::nn::MropeLayout l = llm::nn::mrope_layout(b);
+  const std::vector<int64_t> p = {0, 1, 2, 3, 4};
+  LLM_CHECK(l.positions.axis[0] == p);
+  LLM_CHECK(l.positions.axis[1] == p);
+  LLM_CHECK(l.positions.axis[2] == p);
+  LLM_CHECK_EQ(l.delta, 0);
+  // Видео подряд без текста между кадрами при разрезании — не тот размер.
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments(joined, kImg, kVid, {}, {grid(2, 2, 2)}, 2, true));
+}
+
+LLM_TEST(QwenVlInput, SegmentsRefuseInconsistentInputs) {
+  const std::vector<int32_t> ids = {kImg, kImg, kImg, kImg};
+  // Нет сетки / лишняя сетка / размер куска / деление на слияние / те же id.
+  LLM_EXPECT_THROWS(qwen_vl_mrope_segments(ids, kImg, kVid, {}, {}, 2, false));
+  LLM_EXPECT_THROWS(qwen_vl_mrope_segments(
+      ids, kImg, kVid, {grid(1, 4, 4), grid(1, 4, 4)}, {}, 2, false));
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments(ids, kImg, kVid, {grid(1, 4, 8)}, {}, 2, false));
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments(ids, kImg, kVid, {grid(1, 3, 4)}, {}, 2, false));
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments(ids, kImg, kImg, {grid(1, 4, 4)}, {}, 2, false));
+  // Размер куска совпал, но высота или ширина не делится на слияние.
+  LLM_EXPECT_THROWS(qwen_vl_mrope_segments({kImg, kImg, kImg}, kImg, kVid,
+                                           {grid(1, 3, 4)}, {}, 2, false));
+  LLM_EXPECT_THROWS(qwen_vl_mrope_segments({kImg, kImg, kImg}, kImg, kVid,
+                                           {grid(1, 4, 3)}, {}, 2, false));
+  // Отрицательные размеры дают «правильное» произведение.
+  LLM_EXPECT_THROWS(qwen_vl_mrope_segments({kImg}, kImg, kVid,
+                                           {grid(1, -2, -2)}, {}, 2, false));
+  // Видео без кадров при разрезании.
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments({1}, kImg, kVid, {}, {grid(0, 2, 2)}, 2, true));
+  // Лишняя сетка видео.
+  LLM_EXPECT_THROWS(
+      qwen_vl_mrope_segments({1}, kImg, kVid, {}, {grid(1, 2, 2)}, 2, false));
+  // Без заглушек и без сеток — один текст.
+  LLM_CHECK_EQ(
+      qwen_vl_mrope_segments({1, 2}, kImg, kVid, {}, {}, 2, false).size(), 1u);
+  LLM_CHECK_EQ(qwen_vl_mrope_segments({}, kImg, kVid, {}, {}, 2, false).size(),
+               0u);
+}

@@ -157,5 +157,69 @@ std::string qwen_vl_expand_text(
   return out;
 }
 
+std::vector<MropeSegment> qwen_vl_mrope_segments(
+    const std::vector<int32_t>& ids, int32_t image_token, int32_t video_token,
+    const std::vector<VisionGrid>& image_grids,
+    const std::vector<VisionGrid>& video_grids, int64_t merge_size,
+    bool split_video_frames) {
+  const int64_t m2 = checked_merge2(merge_size);
+  LLM_CHECK_MSG(image_token != video_token,
+                "токены картинки и видео совпадают: " << image_token);
+  std::vector<VisionGrid> videos;
+  for (const VisionGrid& g : video_grids) {
+    if (!split_video_frames) {
+      videos.push_back(g);
+      continue;
+    }
+    LLM_CHECK_MSG(g.t > 0, "число кадров видео " << g.t);
+    VisionGrid frame = g;
+    frame.t = 1;
+    for (int64_t f = 0; f < g.t; ++f) videos.push_back(frame);
+  }
+  std::vector<MropeSegment> out;
+  size_t next_image = 0, next_video = 0;
+  size_t i = 0;
+  while (i < ids.size()) {
+    const int type =
+        ids[i] == image_token ? 1 : (ids[i] == video_token ? 2 : 0);
+    size_t j = i;
+    while (j < ids.size() &&
+           (ids[j] == image_token ? 1 : (ids[j] == video_token ? 2 : 0)) ==
+               type)
+      ++j;
+    MropeSegment seg;
+    const int64_t run = static_cast<int64_t>(j - i);
+    if (type == 0) {
+      seg.length = run;
+    } else {
+      const std::vector<VisionGrid>& grids = type == 1 ? image_grids : videos;
+      size_t& next = type == 1 ? next_image : next_video;
+      LLM_CHECK_MSG(next < grids.size(),
+                    "заглушек " << (type == 1 ? "картинок" : "видео")
+                                << " больше, чем сеток");
+      const VisionGrid& g = grids[next++];
+      LLM_CHECK_MSG(g.t > 0 && g.h > 0 && g.w > 0 && g.h % merge_size == 0 &&
+                        g.w % merge_size == 0,
+                    "сетка " << g.t << "x" << g.h << "x" << g.w
+                             << " не делится на слияние " << merge_size);
+      LLM_CHECK_MSG(run == g.patches() / m2,
+                    "кусок из " << run << " токенов не совпал с сеткой на "
+                                << g.patches() / m2);
+      seg.vision = true;
+      seg.grid_t = g.t;
+      seg.grid_h = g.h / merge_size;
+      seg.grid_w = g.w / merge_size;
+    }
+    out.push_back(seg);
+    i = j;
+  }
+  LLM_CHECK_MSG(
+      next_image == image_grids.size(),
+      "неиспользованных сеток картинок: " << image_grids.size() - next_image);
+  LLM_CHECK_MSG(next_video == videos.size(),
+                "неиспользованных сеток видео: " << videos.size() - next_video);
+  return out;
+}
+
 }  // namespace nn
 }  // namespace llm

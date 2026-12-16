@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "nn/mrope.h"
 #include "nn/vision.h"
 
 namespace llm {
@@ -77,6 +78,30 @@ std::string qwen_vl_expand_text(
     const std::vector<std::string>& image_replacements,
     const std::string& video_token,
     const std::vector<std::string>& video_replacements);
+
+// Куски входа для M-RoPE по идентификаторам токенов: порт get_rope_index из
+// modeling_qwen2_vl.py и modeling_qwen3_vl.py (прочитаны). Тип токена —
+// create_mm_token_type_ids из processing_utils.py: 1 у токена картинки, 2 у
+// токена видео, иначе 0. Подряд идущие токены одного типа — один кусок; текст
+// даёт текстовый кусок, картинка или видео берёт следующую сетку из своего
+// списка (сетки до слияния, как image_grid_thw / video_grid_thw), размеры
+// высоты и ширины делятся на merge_size, время — нет.
+//
+// split_video_frames — Qwen3-VL: сетка видео перед разбором разрезается на
+// t сеток по одному кадру (repeat_interleave по t и t := 1), потому что кадры
+// разделены метками времени и ложатся отдельными кусками. Qwen2-VL не режет.
+//
+// Отличие от исходника: у них число токенов куска не сверяется с сеткой, а
+// два одинаковых вида подряд без текста между ними слились бы в один кусок и
+// съели одну сетку; здесь длина куска обязана равняться числу токенов сетки,
+// и все сетки должны быть израсходованы, иначе отказ. Видео Qwen2.5-VL с
+// шагом по времени (second_per_grid_t) здесь не строится: у куска остаётся
+// time_interval = 1, а modeling_qwen2_5_vl.py не читался.
+std::vector<MropeSegment> qwen_vl_mrope_segments(
+    const std::vector<int32_t>& ids, int32_t image_token, int32_t video_token,
+    const std::vector<VisionGrid>& image_grids,
+    const std::vector<VisionGrid>& video_grids, int64_t merge_size,
+    bool split_video_frames);
 
 }  // namespace nn
 }  // namespace llm
