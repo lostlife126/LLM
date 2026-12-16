@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "autograd/nn.h"
 #include "autograd/node.h"
 #include "autograd/ops.h"
+#include "core/int8.h"
 #include "gradcheck.h"
 #include "nn/kv_cache.h"
 #include "nn/model.h"
@@ -1057,6 +1059,120 @@ LLM_TEST(Gemma4, BidirectionalAllMatchesTheReferenceWithRecomputedWindow) {
   llm::nn::ModelConfig both = four->config();
   both.vision_blocks_windowed = true;
   LLM_EXPECT_THROWS(both.validate());
+}
+
+// Таблица входов по слоям в режиме kInt8WithTable: float-таблицы нет, строки
+// восстанавливаются из квантованного хранилища. Самый тяжёлый вес семейства
+// (словарь на n_layers * per_layer_dim) уменьшается вчетверо.
+LLM_TEST(Gemma4, PerLayerTableCanBeQuantizedWithTheTokenTable) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(wrapper_config(), "g4", 64);
+  std::vector<NamedTensor> plain = gemma4_file("", true);
+  // Строки таблицы разного размаха: тогда подмена масштаба строки чужим
+  // заметна, а не теряется среди одинаковых строк.
+  for (NamedTensor& t : plain) {
+    if (t.name != "model.embed_tokens_per_layer.weight") continue;
+    const int64_t width = t.value.dim(1);
+    for (int64_t r = 0; r < t.value.dim(0); ++r)
+      for (int64_t c = 0; c < width; ++c)
+        t.value.data()[r * width + c] *= 0.1f + 0.5f * static_cast<float>(r);
+  }
+  const std::string path = "/tmp/llm_gemma4_q.safetensors";
+  llm::serialize::write_safetensors(path, wrapped(plain));
+  const llm::serialize::SafeTensors loaded =
+      llm::serialize::SafeTensors::load(path);
+  const auto load = [&](llm::nn::WeightStorage storage) {
+    auto model = std::make_unique<llm::nn::Model>(config.model, 5, storage);
+    llm::serialize::import_hf_weights(loaded, config, model.get());
+    model->finish_loading();
+    return model;
+  };
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15, 2, 14, 0, 6};
+  const auto logits_of = [&](llm::nn::Model* model) {
+    llm::autograd::NoGradGuard no_grad;
+    const Var out = model->forward(ids, 1, 10);
+    std::vector<float> v(static_cast<std::size_t>(out.value().numel()));
+    for (int64_t i = 0; i < out.value().numel(); ++i)
+      v[static_cast<std::size_t>(i)] = out.value().data()[i];
+    return v;
+  };
+  const auto gap = [](const std::vector<float>& a,
+                      const std::vector<float>& b) {
+    double worst = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      worst = std::max(worst, static_cast<double>(std::fabs(a[i] - b[i])));
+    return worst;
+  };
+
+  auto only = load(llm::nn::WeightStorage::kInt8Only);
+  auto tabled = load(llm::nn::WeightStorage::kInt8WithTable);
+  LLM_CHECK(tabled->table_quantized());
+  const std::vector<float> a = logits_of(only.get());
+  const std::vector<float> b = logits_of(tabled.get());
+  double signal = 0.0;
+  for (float v : a)
+    signal = std::max(signal, static_cast<double>(std::fabs(v)));
+  const double quant_gap = gap(a, b);
+  std::printf("  Gemma 4, таблицы в int8: расхождение %.3g при размахе %.3g\n",
+              quant_gap, signal);
+  LLM_CHECK_MSG(signal > 0.05, "логиты слишком малы для проверки");
+  LLM_CHECK_MSG(quant_gap < 0.1 * signal,
+                "квантованные таблицы сдвинули логиты на " << quant_gap);
+
+  // Слот на месте, квантованный и в нужной раскладке: строка — столбец
+  // хранилища (глубина n_layers * per_layer_dim, ширина — словарь).
+  int64_t found = 0;
+  for (const llm::nn::NamedParameter& slot : tabled->weight_slots()) {
+    if (slot.name != "per_layer_table") continue;
+    ++found;
+    LLM_CHECK(slot.quantized != nullptr && slot.rows);
+    LLM_CHECK_EQ(slot.depth, static_cast<int64_t>(kLayers * kPerLayer));
+    LLM_CHECK_EQ(slot.width, static_cast<int64_t>(kVocab));
+    LLM_CHECK_EQ(slot.quantized->values.size(),
+                 static_cast<std::size_t>(kVocab * kLayers * kPerLayer));
+  }
+  LLM_CHECK_EQ(found, static_cast<int64_t>(1));
+
+  // Память: float-таблиц нет, а квантованные заняли по байту на значение и
+  // по масштабу на блок строки.
+  const llm::nn::Model::WeightBytes fb = only->weight_bytes();
+  const llm::nn::Model::WeightBytes qb = tabled->weight_bytes();
+  const int64_t floats = static_cast<int64_t>(kVocab) * kLayers * kPerLayer +
+                         static_cast<int64_t>(kVocab) * kD;
+  LLM_CHECK_EQ(fb.float_bytes - qb.float_bytes, 4 * floats);
+  // Квантованная таблица эмбеддингов есть у обеих моделей (у kInt8Only — как
+  // выходная проекция при связанных эмбеддингах), поэтому разница в
+  // квантованных байтах — одна таблица входов по слоям.
+  const int64_t blocks_ple = llm::quant_blocks(kLayers * kPerLayer);
+  const int64_t table_bytes = kVocab * (kLayers * kPerLayer + 4 * blocks_ple);
+  LLM_CHECK_EQ(qb.quantized_bytes - fb.quantized_bytes, table_bytes);
+
+  // Страж от пустоты: если обнулить масштабы таблицы входов по слоям, логиты
+  // уходят заметно дальше, чем от самого квантования, — значит, сравнение выше
+  // эту таблицу действительно читает.
+  for (const llm::nn::NamedParameter& slot : tabled->weight_slots()) {
+    if (slot.name != "per_layer_table") continue;
+    std::fill(slot.quantized->scales.begin(), slot.quantized->scales.end(),
+              0.0f);
+  }
+  const double zeroed = gap(a, logits_of(tabled.get()));
+  LLM_CHECK_MSG(
+      zeroed > 5.0 * quant_gap && zeroed > 0.05 * signal,
+      "обнулённая таблица не заметна: " << zeroed << " против " << quant_gap);
+
+  // Квантованный чекпоинт: слот переживает запись и чтение.
+  auto fresh = load(llm::nn::WeightStorage::kInt8WithTable);
+  const std::string file = "/tmp/llm_gemma4_q.llmq";
+  llm::serialize::save_quantized_checkpoint(file, fresh.get(), 3);
+  llm::nn::Model loaded_back(config.model, 0,
+                             llm::nn::WeightStorage::kInt8WithTable);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(file, &loaded_back),
+               static_cast<int64_t>(3));
+  const std::vector<float> c = logits_of(fresh.get());
+  const std::vector<float> d = logits_of(&loaded_back);
+  LLM_CHECK_MSG(gap(c, d) == 0.0, "чекпоинт изменил логиты: " << gap(c, d));
+  std::remove(file.c_str());
+  std::remove(path.c_str());
 }
 
 LLM_TEST(Gemma4, ParameterCountMatchesConfig) {

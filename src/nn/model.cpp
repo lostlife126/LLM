@@ -3464,10 +3464,13 @@ Model::Model(const ModelConfig& config, uint64_t seed, WeightStorage storage)
     // Вход по слоям (общий у Gemma 3n и Gemma 4) и проекции потоков AltUp;
     // заводятся после слоёв и головы, чтобы прочие веса от них не зависели.
     const int64_t width = config.n_layers * config.per_layer_dim;
-    per_layer_table_ =
-        Var::leaf(normal_tensor(Shape({config.per_layer_vocab, width}),
-                                config.init_std, &rng),
-                  true, "per_layer_table");
+    // В режиме kInt8WithTable float-таблицы нет, как и у таблицы эмбеддингов.
+    if (storage != WeightStorage::kInt8WithTable) {
+      per_layer_table_ =
+          Var::leaf(normal_tensor(Shape({config.per_layer_vocab, width}),
+                                  config.init_std, &rng),
+                    true, "per_layer_table");
+    }
     per_layer_projection_ =
         Linear(config.d_model, width, config.init_std, &rng, false);
     per_layer_norm_ =
@@ -3860,9 +3863,31 @@ Var Model::per_layer_inputs(const std::vector<int32_t>& ids,
       table_ids[i] = 0;
     }
   }
+  Var rows;
+  if (table_quantized()) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "у модели нет float-таблицы входов по слоям (режим "
+                  "kInt8WithTable), градиент до неё считать не к чему");
+    LLM_CHECK_MSG(!per_layer_table_q_.values.empty(),
+                  "таблица входов по слоям не загружена: модель нужно "
+                  "заполнить через weight_slots() и вызвать "
+                  "finish_loading()");
+    const int64_t depth = layers * width;
+    const int64_t blocks = quant_blocks(depth);
+    Tensor out = Tensor::uninitialized(
+        Shape({static_cast<int64_t>(table_ids.size()), depth}));
+    for (std::size_t i = 0; i < table_ids.size(); ++i) {
+      const int64_t id = table_ids[i];
+      dequantize_row_int8(per_layer_table_q_.values.data() + id * depth,
+                          per_layer_table_q_.scales.data() + id * blocks, depth,
+                          out.data() + static_cast<int64_t>(i) * depth);
+    }
+    rows = Var::constant(std::move(out));
+  } else {
+    rows = autograd::embedding(per_layer_table_, table_ids);
+  }
   const Var from_table = autograd::reshape(
-      autograd::mul_scalar(autograd::embedding(per_layer_table_, table_ids),
-                           std::sqrt(static_cast<float>(width))),
+      autograd::mul_scalar(rows, std::sqrt(static_cast<float>(width))),
       Shape({batch, seq, layers, width}));
   const Var projected = autograd::rms_norm(
       autograd::reshape(
@@ -4458,7 +4483,16 @@ std::vector<NamedParameter> Model::collect_parameters(Prepared prepared) {
   if (config_.per_layer_dim > 0) {
     NamedParameter table;
     table.name = "per_layer_table";
-    table.value = &per_layer_table_;
+    if (table_quantized()) {
+      // Слот квантованной таблицы: источник приходит построчно (словарь,
+      // n_layers * per_layer_dim), строка — столбец хранилища.
+      table.quantized = &per_layer_table_q_;
+      table.depth = config_.n_layers * config_.per_layer_dim;
+      table.width = config_.per_layer_vocab;
+      table.rows = true;
+    } else {
+      table.value = &per_layer_table_;
+    }
     result.push_back(table);
     per_layer_projection_.collect("per_layer_projection", &result, prepared);
     NamedParameter norm;
