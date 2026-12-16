@@ -742,17 +742,20 @@ void ModelConfig::validate_gemma3n() const {
         "Gemma 4: сэндвич-нормировка, нормировки запроса, ключа и "
         "значения, обычный вес, множитель входа, поворот и GeGLU — "
         "набор развилок класса");
-    LLM_CHECK_MSG(!mla() && !dca() && !mrope() && !dsa() && mtp_depth == 0 &&
-                      (moe_experts > 0) == moe_gemma4 &&
-                      full_attention_period == 0 && !attention_output_gate &&
-                      !attention_sinks && !ffn_bias && !attention_out_bias &&
-                      !attention_qkv_bias && !gemma3n() &&
-                      rope_scaling == ops::RopeScaling::kNone &&
-                      !bidirectional_attention && !cross_attention(),
-                  "Gemma 4 (плотная) не сочетается с MLA, DCA, M-RoPE, DSA, "
-                  "MTP, экспертами, линейными слоями, вентилем, стоками, "
-                  "свободными членами, AltUp, двунаправленным вниманием и "
-                  "перекрёстным вниманием");
+    LLM_CHECK_MSG(
+        !mla() && !dca() && !mrope() && !dsa() && mtp_depth == 0 &&
+            (moe_experts > 0) == moe_gemma4 && full_attention_period == 0 &&
+            !attention_output_gate && !attention_sinks && !ffn_bias &&
+            !attention_out_bias && !attention_qkv_bias && !gemma3n() &&
+            rope_scaling == ops::RopeScaling::kNone && !cross_attention(),
+        "Gemma 4 (плотная) не сочетается с MLA, DCA, M-RoPE, DSA, "
+        "MTP, экспертами, линейными слоями, вентилем, стоками, "
+        "свободными членами, AltUp и перекрёстным вниманием");
+    // "all" делает двунаправленным весь вход, "vision" — только блоки
+    // изображения: это два разных режима, вместе они не бывают.
+    LLM_CHECK_MSG(!(bidirectional_attention && vision_blocks_windowed),
+                  "Gemma 4: use_bidirectional_attention — либо \"all\", "
+                  "либо \"vision\"");
     LLM_CHECK_MSG(!vision_blocks_windowed || sliding_window > 0,
                   "блоки изображения только на слоях с окном осмысленны лишь "
                   "при скользящем окне");

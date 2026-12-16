@@ -257,6 +257,9 @@ struct ReferenceOptions {
   bool router_scale = true;  // вектор на нормированном входе роутера
   bool router_sees_residual =
       true;  // роутер читает остаток, а не вход экспертов
+  // Режим «all»: полные слои видят весь вход, слои с окном — позиции на
+  // расстоянии не больше radius в обе стороны. radius < 0 — причинное внимание.
+  int radius = -1;
 };
 
 // Логиты всей модели в double. Не использует ничего из кода модели.
@@ -393,8 +396,13 @@ std::vector<Row> reference_model(const std::vector<NamedTensor>& file,
         const int kv = h / (kHeads / kv_heads);  // голова ключей группы
         std::vector<double> score;
         std::vector<int64_t> where;
-        for (int64_t s = 0; s <= t; ++s) {
-          if (!full && s <= t - kWindow) continue;
+        for (int64_t s = 0; s < seq; ++s) {
+          if (options.radius < 0) {
+            if (s > t) break;
+            if (!full && s <= t - kWindow) continue;
+          } else if (!full && std::llabs(s - t) > options.radius) {
+            continue;
+          }
           double dot = 0.0;
           for (int i = 0; i < head; ++i)
             dot += query[i] * (*keys)[s][kv * head + i];
@@ -658,7 +666,7 @@ LLM_TEST(Gemma4, ConfigIsReadWithClassDefaultsAndRefusals) {
         llm::serialize::parse_hf_config(text_config(change), "g4", 64));
   };
   refuses({{"enable_moe_block", "true"}});
-  refuses({{"use_bidirectional_attention", "\"all\""}});
+  refuses({{"use_bidirectional_attention", "\"both\""}});
   refuses({{"pad_token_id", "3"}});
   refuses({{"attention_bias", "true"}});
   refuses({{"attention_dropout", "0.1"}});
@@ -984,6 +992,71 @@ LLM_TEST(Gemma4, PerLayerConfigReplacesTheGlobalFields) {
   refuses("{\"2\":{\"skip\":[\"mlp\"]},\"5\":{\"skip\":[\"mlp\"]}}");
   // Нечётная голова, получившаяся из списка, отвергается проверкой модели.
   LLM_EXPECT_THROWS(parse("{\"2\":{\"head_dim\":15},\"5\":{\"head_dim\":15}}"));
+}
+
+// use_bidirectional_attention = "all" (Gemma4TextConfig.__post_init__,
+// masking_utils.py): весь вход двунаправленный, окно — радиус
+// sliding_window // 2 + 1 в обе стороны. Эталон тот же, что у причинного
+// случая, с другой видимостью.
+LLM_TEST(Gemma4, BidirectionalAllMatchesTheReferenceWithRecomputedWindow) {
+  const std::vector<NamedTensor> plain = gemma4_file("", true);
+  const std::string path = "/tmp/llm_gemma4_all.safetensors";
+  llm::serialize::write_safetensors(path, wrapped(plain));
+  const llm::serialize::SafeTensors loaded =
+      llm::serialize::SafeTensors::load(path);
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15, 2, 14, 0, 6};
+  const auto build = [&](const std::string& window) {
+    const HfConfig config = llm::serialize::parse_hf_config(
+        wrapper_config({{"use_bidirectional_attention", "\"all\""},
+                        {"sliding_window", window}}),
+        "g4", 64);
+    auto model = std::make_unique<llm::nn::Model>(config.model, 5);
+    llm::serialize::import_hf_weights(loaded, config, model.get());
+    return model;
+  };
+  const auto gap_to = [&](const llm::nn::Model& model,
+                          const std::vector<Row>& expected) {
+    const Var logits = model.forward(ids, 1, 10);
+    double worst = 0.0;
+    for (int t = 0; t < 10; ++t)
+      for (int v = 0; v < kVocab; ++v)
+        worst = std::max(worst,
+                         std::fabs(logits.value()(0, t, v) - expected[t][v]));
+    return worst;
+  };
+  const auto expected = [&](int radius) {
+    ReferenceOptions options;
+    options.radius = radius;
+    return reference_model(plain, ids, options);
+  };
+  // sliding_window 4 и 5 дают радиус 3, 6 и 7 — радиус 4.
+  const auto four = build("4");
+  const auto six = build("6");
+  LLM_CHECK_EQ(four->config().sliding_window, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(six->config().sliding_window, static_cast<int64_t>(5));
+  LLM_CHECK(four->config().bidirectional_attention);
+  LLM_CHECK(!four->config().vision_blocks_windowed);
+  const double d4 = gap_to(*four, expected(3));
+  const double d6 = gap_to(*six, expected(4));
+  std::printf("  Gemma 4 all: расхождение с эталоном %.3g (r=3), %.3g (r=4)\n",
+              d4, d6);
+  LLM_CHECK_MSG(d4 < 2e-5, "радиус 3: " << d4);
+  LLM_CHECK_MSG(d6 < 2e-5, "радиус 4: " << d6);
+  // Стражи от пустоты: соседний радиус и причинный режим эталон различает.
+  LLM_CHECK(largest_gap(expected(3), expected(4)) > 1e-3);
+  LLM_CHECK(largest_gap(expected(4), expected(-1)) > 1e-3);
+  LLM_CHECK(gap_to(*four, expected(4)) > 1e-4);
+  LLM_CHECK(gap_to(*six, expected(3)) > 1e-4);
+  // Окно, больше входа, ничем не отличается от «видит всех».
+  const auto wide = build("100");
+  LLM_CHECK(gap_to(*wide, expected(50)) < 2e-5);
+  // Генерация с кэшем в этом режиме не имеет смысла.
+  llm::nn::KvCache cache(four->config(), 1);
+  LLM_EXPECT_THROWS(four->forward(ids, 1, 10, 0, &cache));
+  // "all" вместе с "vision" не бывает.
+  llm::nn::ModelConfig both = four->config();
+  both.vision_blocks_windowed = true;
+  LLM_EXPECT_THROWS(both.validate());
 }
 
 LLM_TEST(Gemma4, ParameterCountMatchesConfig) {

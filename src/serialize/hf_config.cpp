@@ -1765,7 +1765,7 @@ void parse_gemma4_audio(const JsonValue& audio, const std::string& origin,
 // класса. Многомодальный файл (model_type "gemma4": text_config рядом с
 // vision_config и audio_config) читается по текстовой части, веса башен
 // остаются невостребованными. Разреженный вариант (enable_moe_block) читается;
-// use_bidirectional_attention = "all" пока отвергается явно.
+// use_bidirectional_attention = "all" читается как режим энкодера.
 HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
                       int64_t max_seq_len) {
   HfConfig result;
@@ -1859,14 +1859,20 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   LLM_CHECK_MSG(!given(dropout) || dropout.number() == 0.0,
                 origin << ": attention_dropout — приём обучения, а не вывода");
   const bool moe = truthy(take("enable_moe_block"));
-  // "vision": блоки изображения двунаправленны на слоях с окном; "all" (весь
-  // текст двунаправленный, окно пересчитывается) пока не читается.
+  // "vision": блоки изображения двунаправленны на слоях с окном. "all": весь
+  // вход двунаправленный (режим энкодера,
+  // ModelConfig::bidirectional_attention), окно пересчитывается ниже вместе с
+  // чтением sliding_window.
   const JsonValue bidirectional = take("use_bidirectional_attention");
-  LLM_CHECK_MSG(!given(bidirectional) || bidirectional.text() == "vision",
+  LLM_CHECK_MSG(!given(bidirectional) || bidirectional.text() == "vision" ||
+                    bidirectional.text() == "all",
                 origin << ": use_bidirectional_attention=\""
                        << bidirectional.text()
-                       << "\": читается только null и \"vision\"");
-  model.vision_blocks_windowed = given(bidirectional);
+                       << "\": читается только null, \"vision\" и \"all\"");
+  model.vision_blocks_windowed =
+      given(bidirectional) && bidirectional.text() == "vision";
+  model.bidirectional_attention =
+      given(bidirectional) && bidirectional.text() == "all";
   const JsonValue experts = take("num_experts");
   const JsonValue top_k = take("top_k_experts");
   const JsonValue expert_width = take("moe_intermediate_size");
@@ -1936,6 +1942,13 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   model.sliding_window = integer_or("sliding_window", 512);
   LLM_CHECK_MSG(model.sliding_window > 0,
                 origin << ": sliding_window=" << model.sliding_window);
+  if (model.bidirectional_attention) {
+    // Gemma4TextConfig.__post_init__ (прочитан): при "all" класс заменяет
+    // окно на sliding_window // 2 + 1, а create_bidirectional_sliding_window_
+    // mask берёт его радиусом r: |q - k| <= r. Наше окно — число видимых
+    // ключей позади, то есть r + 1 (см. ModelConfig::bidirectional_attention).
+    model.sliding_window = model.sliding_window / 2 + 2;
+  }
   const JsonValue types = take("layer_types");
   model.sliding_window_period =
       period_from_layer_types(types, model.n_layers, 6, origin);
