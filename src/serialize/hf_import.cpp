@@ -550,7 +550,7 @@ Layout check_gemma3n(const nn::ModelConfig& shape, const char* what) {
   return Layout::kGemma3n;
 }
 
-// Gemma 4 (плотные варианты): раскладка только на чтение. Набор развилок
+// Gemma 4 (плотные варианты и с экспертами). Набор развилок
 // проверяет сама конфигурация (validate_gemma3n); здесь — то, что нужно
 // чтению: окно задаётся периодом, у слоёв с окном своё основание поворота.
 Layout check_gemma4(const nn::ModelConfig& shape, const char* what) {
@@ -1767,9 +1767,10 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   const Layout written = check_layout(shape, "запись весов");
   LLM_CHECK_MSG(
       written != Layout::kRecurrentGemma && written != Layout::kGemma3n &&
-          written != Layout::kGemma4 && written != Layout::kVaultGemma,
-      "запись весов: раскладки RecurrentGemma, Gemma 3n, Gemma 4 и VaultGemma "
-      "мы только читаем");
+          written != Layout::kVaultGemma,
+      "запись весов: раскладки RecurrentGemma, Gemma 3n и VaultGemma мы только "
+      "читаем");
+  const bool gemma4 = written == Layout::kGemma4;
   LLM_CHECK_MSG(shape.mtp_depth <= 1, "запись весов: модулей MTP "
                                           << shape.mtp_depth
                                           << ", а у Qwen3.5 склейка fc и "
@@ -1778,8 +1779,11 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
                                              "записать несколько нечем");
 
   std::vector<nn::NamedParameter> parameters = model->parameters();
-  const int64_t head_dim = shape.head_dim();
-  const int64_t rotary = rotary_width(shape);
+  // Голова и число повёрнутых координат — свои у каждого слоя Gemma 4 (см.
+  // import_block при чтении), поэтому это переменные, которые export_block
+  // выставляет на слой.
+  int64_t head_dim = shape.head_dim();
+  int64_t rotary = rotary_width(shape);
   std::vector<NamedTensor> out;
 
   auto take = [&parameters](const std::string& name) -> Tensor {
@@ -1821,7 +1825,21 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   // MTP (см. одноимённую функцию при чтении).
   const auto export_block = [&](const std::string& destination,
                                 const std::string& source, nn::LayerKind kind,
-                                bool sparse) {
+                                bool sparse, int64_t layer_index) {
+    // Слой с общим KV у Gemma 4 ключей, значений и нормировки ключа не имеет:
+    // в классе этих модулей у такого слоя нет (Gemma4TextAttention), и писать
+    // нечего. Конфигурация слоя — как при чтении.
+    const bool borrows_kv =
+        gemma4 && layer_index >= 0 && shape.layer_shares_kv(layer_index);
+    const nn::ModelConfig layer_shape =
+        gemma4 && layer_index >= 0 ? shape.for_layer(layer_index) : shape;
+    if (gemma4 && layer_index >= 0) {
+      head_dim = layer_shape.head_dim();
+      rotary = (shape.rope_global_fraction > 0.0f &&
+                shape.layer_is_global(layer_index))
+                   ? head_dim
+                   : rotary_width(layer_shape);
+    }
     plain(source + "attention_norm.weight",
           destination + "input_layernorm.weight");
 
@@ -1845,11 +1863,26 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
       const std::string from = source + "attention.";
       const std::string to = destination + "self_attn.";
       rotated(from + "query.weight", to + "q_proj.weight", shape.n_heads,
-              query_stride(shape));
-      rotated(from + "key.weight", to + "k_proj.weight", shape.n_kv_heads,
-              head_dim);
-      transposed(from + "value.weight", to + "v_proj.weight");
-      transposed(from + "output.weight", to + "o_proj.weight");
+              query_stride(layer_shape));
+      if (!borrows_kv) {
+        rotated(from + "key.weight", to + "k_proj.weight",
+                layer_shape.n_kv_heads, head_dim);
+        if (!layer_shape.attention_k_eq_v) {
+          transposed(from + "value.weight", to + "v_proj.weight");
+        }
+      }
+      if (layer_shape.attention_k_eq_v) {
+        // Обратное тому, что делает чтение: значение — выход k_proj до
+        // нормировки, и вход выходной проекции переставляется так же, как
+        // строки ключа (halves_to_pairs там, pairs_to_halves здесь).
+        NamedTensor item;
+        item.name = to + "o_proj.weight";
+        item.value = transpose_matrix(pairs_to_halves(
+            take(from + "output.weight"), shape.n_heads, head_dim, head_dim));
+        out.push_back(item);
+      } else {
+        transposed(from + "output.weight", to + "o_proj.weight");
+      }
       if (shape.attention_qkv_bias) {
         NamedTensor q_bias;
         q_bias.name = to + "q_proj.bias";
@@ -1871,7 +1904,7 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
             {from + "query_norm", to + "q_norm.weight"},
             {from + "key_norm", to + "k_norm.weight"},
         };
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < (borrows_kv ? 1 : 2); ++i) {
           NamedTensor item;
           item.name = norms[i][1];
           item.value = permute_norm_weight(take(norms[i][0]), rotary, false);
@@ -1893,7 +1926,7 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     }
 
     const std::string mlp_to = destination + "mlp.";
-    if (sparse) {
+    if (sparse && !shape.moe_gemma4) {
       const std::string mlp_from = source + "moe.";
       transposed(mlp_from + "router.weight", mlp_to + "gate.weight");
       for (int64_t expert = 0; expert < shape.moe_experts; ++expert) {
@@ -1920,13 +1953,67 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
                    mlp_to + kFfnMatrices[i].theirs);
       }
     }
+
+    if (sparse && shape.moe_gemma4) {
+      // Блок экспертов Gemma 4 рядом с плотным FFN — обратное чтению: роутер,
+      // два вектора, три нормировки и эксперты двумя 3-мерными тензорами.
+      const std::string from = source + "moe.";
+      transposed(from + "router.weight", destination + "router.proj.weight");
+      plain(from + "router_scale", destination + "router.scale");
+      plain(from + "expert_scale", destination + "router.per_expert_scale");
+      plain(source + "mlp_post_norm_1.weight",
+            destination + "post_feedforward_layernorm_1.weight");
+      plain(source + "moe_pre_norm.weight",
+            destination + "pre_feedforward_layernorm_2.weight");
+      plain(source + "moe_post_norm.weight",
+            destination + "post_feedforward_layernorm_2.weight");
+      const int64_t count = shape.moe_experts;
+      const int64_t width = shape.moe_hidden;
+      const int64_t d = shape.d_model;
+      Tensor fused = Tensor::uninitialized(Shape({count, 2 * width, d}));
+      Tensor down = Tensor::uninitialized(Shape({count, d, width}));
+      for (int64_t expert = 0; expert < count; ++expert) {
+        const std::string one = from + our_expert_prefix(expert);
+        const Tensor gate = take(one + "gate.weight").contiguous();
+        const Tensor up = take(one + "up.weight").contiguous();
+        const Tensor ours_down = take(one + "down.weight").contiguous();
+        for (int64_t i = 0; i < width; ++i) {
+          for (int64_t j = 0; j < d; ++j) {
+            fused(expert, i, j) = gate(j, i);
+            fused(expert, width + i, j) = up(j, i);
+            down(expert, j, i) = ours_down(i, j);
+          }
+        }
+      }
+      NamedTensor fused_item;
+      fused_item.name = destination + "experts.gate_up_proj";
+      fused_item.value = fused;
+      out.push_back(fused_item);
+      NamedTensor down_item;
+      down_item.name = destination + "experts.down_proj";
+      down_item.value = down;
+      out.push_back(down_item);
+    }
+
+    if (shape.ple_residual) {
+      // Хвост слоя Gemma 4: вентиль, проекция и нормировка входа по слою.
+      transposed(source + "per_layer_input_gate.weight",
+                 destination + "per_layer_input_gate.weight");
+      transposed(source + "per_layer_projection.weight",
+                 destination + "per_layer_projection.weight");
+      plain(source + "post_per_layer_input_norm.weight",
+            destination + "post_per_layer_input_norm.weight");
+    }
+    if (shape.layer_scalar) {
+      plain(source + "layer_scalar", destination + "layer_scalar");
+    }
   };
 
   for (int64_t layer = 0; layer < shape.n_layers; ++layer) {
     std::ostringstream ours;
     ours << "block." << layer << ".";
     export_block(layer_prefix(layer), ours.str(), shape.layer_kind(layer),
-                 shape.layer_is_sparse(layer));
+                 shape.layer_is_sparse(layer), layer);
   }
 
   // Модуль MTP Qwen3.5 (qwen3_5_mtp.py): fc (d, 2d) на склейке [эмбеддинг,
@@ -1953,10 +2040,17 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     }
     out.push_back(joined);
     export_block("mtp.layers.0.", target + "block.", nn::LayerKind::kAttention,
-                 shape.layer_is_sparse(shape.n_layers));
+                 shape.layer_is_sparse(shape.n_layers), -1);
   }
 
   plain("final_norm.weight", "model.norm.weight");
+  if (shape.per_layer_dim > 0) {
+    // Входы по слоям (Gemma4TextModel), обратное чтению.
+    plain("per_layer_table", "model.embed_tokens_per_layer.weight");
+    transposed("per_layer_projection.weight",
+               "model.per_layer_model_projection.weight");
+    plain("per_layer_norm", "model.per_layer_projection_norm.weight");
+  }
 
   if (!shape.tie_embeddings) {
     transposed("lm_head.weight", "lm_head.weight");
@@ -2135,6 +2229,144 @@ std::string gemma_config_json(const nn::ModelConfig& config, Layout layout) {
   return out.str();
 }
 
+// Описание Gemma 4 (gemma4_text), обратное parse_gemma4. Всё, что в классе
+// имеет умолчание, пишется явно: пропущенное поле читалось бы умолчанием
+// класса, и модель с другим значением вернулась бы с чужим.
+//
+// Головы глобальных слоёв пишутся явным per_layer_config, а не полями
+// global_head_dim / num_global_key_value_heads: класс строит из этих полей
+// список сам, но число голов ключей берёт из них только при attention_k_eq_v,
+// и без списка выразить глобальные головы при k != v было бы нечем.
+std::string gemma4_config_json(const nn::ModelConfig& config) {
+  LLM_CHECK_MSG(config.sliding_window > 0 && config.sliding_window_period > 0,
+                "описание Gemma 4: без окна слоёв по схеме не получить");
+  LLM_CHECK_MSG(config.layer_is_global(config.n_layers - 1),
+                "описание Gemma 4: последний слой обязан быть полным (класс "
+                "принудительно делает его таким)");
+  LLM_CHECK_MSG(
+      !(config.bidirectional_attention && config.vision_blocks_windowed),
+      "описание Gemma 4: \"all\" и \"vision\" вместе не бывают");
+  // Широкий FFN — только у слоёв с общим KV (use_double_wide_mlp).
+  bool double_wide = false;
+  if (!config.ffn_hidden_layers.empty()) {
+    for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+      const int64_t expected = config.layer_shares_kv(layer)
+                                   ? 2 * config.ffn_hidden
+                                   : config.ffn_hidden;
+      LLM_CHECK_MSG(
+          config.ffn_hidden_layers[static_cast<std::size_t>(layer)] == expected,
+          "описание Gemma 4: ширина FFN слоя "
+              << layer
+              << " не укладывается в use_double_wide_mlp (вдвое "
+                 "шире только у слоёв с общим KV)");
+    }
+    double_wide = config.kv_shared_layers > 0;
+  }
+  // Радиус двунаправленного окна: файл хранит sliding_window, из которого класс
+  // делает sliding_window // 2 + 1; наше окно — радиус + 1.
+  int64_t window = config.sliding_window;
+  if (config.bidirectional_attention) {
+    LLM_CHECK_MSG(window >= 3, "описание Gemma 4: окно двунаправленного режима "
+                                   << window << " мало");
+    window = 2 * (window - 2);
+  }
+  std::ostringstream out;
+  out << "{\n";
+  out << "  \"architectures\": [\"Gemma4ForCausalLM\"],\n";
+  out << "  \"attention_bias\": false,\n";
+  out << "  \"attention_dropout\": 0.0,\n";
+  out << "  \"attention_k_eq_v\": "
+      << (config.attention_k_eq_v ? "true" : "false") << ",\n";
+  out << "  \"enable_moe_block\": " << (config.moe_gemma4 ? "true" : "false")
+      << ",\n";
+  out << "  \"final_logit_softcapping\": ";
+  if (config.final_logit_softcap > 0.0f) {
+    out << exact_float(config.final_logit_softcap);
+  } else {
+    out << "null";
+  }
+  out << ",\n";
+  out << "  \"head_dim\": " << config.head_dim() << ",\n";
+  out << "  \"hidden_activation\": \"gelu_pytorch_tanh\",\n";
+  out << "  \"hidden_size\": " << config.d_model << ",\n";
+  out << "  \"hidden_size_per_layer_input\": "
+      << (config.ple_residual ? config.per_layer_dim : 0) << ",\n";
+  out << "  \"intermediate_size\": " << config.ffn_hidden << ",\n";
+  out << "  \"layer_types\": [";
+  for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+    out << (layer == 0 ? "" : ", ") << "\""
+        << (config.layer_window(layer) != 0 ? "sliding_attention"
+                                            : "full_attention")
+        << "\"";
+  }
+  out << "],\n";
+  out << "  \"max_position_embeddings\": " << config.max_seq_len << ",\n";
+  out << "  \"model_type\": \"gemma4_text\",\n";
+  if (config.moe_gemma4) {
+    out << "  \"moe_intermediate_size\": " << config.moe_hidden << ",\n";
+    out << "  \"num_experts\": " << config.moe_experts << ",\n";
+  }
+  out << "  \"num_attention_heads\": " << config.n_heads << ",\n";
+  out << "  \"num_hidden_layers\": " << config.n_layers << ",\n";
+  out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";
+  out << "  \"num_kv_shared_layers\": " << config.kv_shared_layers << ",\n";
+  // per_layer_config: головы полных слоёв (если они отличаются) записаны для
+  // каждого такого слоя; пустой список — «у всех слоёв значения класса».
+  out << "  \"per_layer_config\": {";
+  if (config.has_global_overrides() &&
+      (config.global_head_dim != 0 || config.global_kv_heads != 0)) {
+    bool first = true;
+    for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+      if (!config.layer_is_global(layer)) {
+        continue;
+      }
+      out << (first ? "" : ", ") << "\"" << layer << "\": {\"head_dim\": "
+          << (config.global_head_dim != 0 ? config.global_head_dim
+                                          : config.head_dim())
+          << ", \"num_key_value_heads\": "
+          << (config.global_kv_heads != 0 ? config.global_kv_heads
+                                          : config.n_kv_heads)
+          << "}";
+      first = false;
+    }
+  }
+  out << "},\n";
+  out << "  \"rms_norm_eps\": " << exact_float(config.norm_eps) << ",\n";
+  out << "  \"rope_parameters\": {\"sliding_attention\": {\"rope_type\": "
+         "\"default\", \"rope_theta\": "
+      << exact_float(config.rope_local_theta)
+      << "}, \"full_attention\": {\"rope_type\": \""
+      << (config.rope_global_fraction > 0.0f ? "proportional" : "default")
+      << "\"";
+  if (config.rope_global_fraction > 0.0f) {
+    out << ", \"partial_rotary_factor\": "
+        << exact_float(config.rope_global_fraction);
+  }
+  out << ", \"rope_theta\": " << exact_float(config.rope_theta) << "}},\n";
+  out << "  \"sliding_window\": " << window << ",\n";
+  out << "  \"tie_word_embeddings\": "
+      << (config.tie_embeddings ? "true" : "false") << ",\n";
+  if (config.moe_gemma4) {
+    out << "  \"top_k_experts\": " << config.moe_experts_per_token << ",\n";
+  }
+  out << "  \"use_bidirectional_attention\": ";
+  if (config.bidirectional_attention) {
+    out << "\"all\"";
+  } else if (config.vision_blocks_windowed) {
+    out << "\"vision\"";
+  } else {
+    out << "null";
+  }
+  out << ",\n";
+  out << "  \"use_double_wide_mlp\": " << (double_wide ? "true" : "false")
+      << ",\n";
+  out << "  \"vocab_size\": " << config.vocab_size << ",\n";
+  out << "  \"vocab_size_per_layer_input\": "
+      << (config.ple_residual ? config.per_layer_vocab : 0) << "\n";
+  out << "}\n";
+  return out.str();
+}
+
 }  // namespace
 
 std::string hf_config_json(const nn::ModelConfig& config) {
@@ -2143,10 +2375,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   // круговая проверка сверяла бы несопоставимое.
   const Layout layout = check_layout(config, "описание модели");
   LLM_CHECK_MSG(layout != Layout::kRecurrentGemma &&
-                    layout != Layout::kGemma3n && layout != Layout::kGemma4 &&
-                    layout != Layout::kVaultGemma,
-                "описание модели: config.json RecurrentGemma, Gemma 3n, "
-                "Gemma 4 и VaultGemma мы только читаем");
+                    layout != Layout::kGemma3n && layout != Layout::kVaultGemma,
+                "описание модели: config.json RecurrentGemma, Gemma 3n и "
+                "VaultGemma мы только читаем");
   LLM_CHECK_MSG(!config.mrope(),
                 "описание модели: M-RoPE записывается в config.json моделей "
                 "с изображениями (qwen2_vl, qwen3_vl), а их описания мы не "
@@ -2158,6 +2389,9 @@ std::string hf_config_json(const nn::ModelConfig& config) {
                     << ", а записать можно один (см. export_hf_weights)");
   if (is_gemma(layout)) {
     return gemma_config_json(config, layout);
+  }
+  if (layout == Layout::kGemma4) {
+    return gemma4_config_json(config);
   }
   // Qwen3 и Qwen3.5 отличаются набором развилок, но почти всем остальным
   // похожи: имена весов те же, head_dim объявляется полем, mlp_bias их классы

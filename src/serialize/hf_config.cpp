@@ -1833,6 +1833,15 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
     const JsonValue value = take(name);
     return given(value) ? value.integer() : fallback;
   };
+  if (!wrapper) {
+    // Файл gemma4_text сам несёт architectures (у многомодального оно на
+    // внешнем уровне и прочитано выше).
+    const JsonValue architectures = take("architectures");
+    if (architectures.defined() && architectures.is_array() &&
+        architectures.size() > 0) {
+      result.architecture = architectures.at(0).text();
+    }
+  }
   const JsonValue inner_type = root.find("model_type");
   LLM_CHECK_MSG(!given(inner_type) || inner_type.text() == "gemma4_text",
                 origin << ": model_type текста \"" << inner_type.text()
@@ -2036,13 +2045,17 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
       model.attention_head_dim = sliding_heads;
       model.n_kv_heads = sliding_kv;
     }
-    model.global_head_dim = full_heads;
-    model.global_kv_heads = full_kv;
     if (sliding_heads == 0) {
       // Слоёв с окном нет: общие значения — значения полных слоёв.
       model.attention_head_dim = full_heads;
       model.n_kv_heads = full_kv;
     }
+    // Значение, равное общему, — не переопределение (0 у нас значит «как у
+    // остальных»): так список, записанный явно, читается в ту же
+    // конфигурацию, что и поля global_head_dim при том же смысле.
+    model.global_head_dim =
+        full_heads == model.attention_head_dim ? 0 : full_heads;
+    model.global_kv_heads = full_kv == model.n_kv_heads ? 0 : full_kv;
   }
 
   // Поворот по видам слоёв: окно — обычный (по умолчанию основание 1e4), полные

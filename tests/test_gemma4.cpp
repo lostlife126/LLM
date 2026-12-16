@@ -782,9 +782,6 @@ LLM_TEST(Gemma4, FileGivesTheSameLogitsAsTheIndependentReference) {
                   variants[i].what << " не видно в эталоне: " << distance);
   }
 
-  // Запись в эту раскладку отказывает.
-  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&model));
-  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config.model));
   std::remove(path.c_str());
 }
 
@@ -946,14 +943,19 @@ LLM_TEST(Gemma4, PerLayerConfigReplacesTheGlobalFields) {
   LLM_CHECK(same == reference);
   // Пустой список: у всех слоёв значения класса, у полных тоже.
   const ModelConfig empty = parse("{}");
-  LLM_CHECK_EQ(empty.global_head_dim, static_cast<int64_t>(kHeadDim));
-  LLM_CHECK_EQ(empty.global_kv_heads, static_cast<int64_t>(kSlidingKv));
+  LLM_CHECK_EQ(empty.global_head_dim, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(empty.global_kv_heads, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(empty.for_layer(2).attention_head_dim,
+               static_cast<int64_t>(kHeadDim));
+  LLM_CHECK_EQ(empty.for_layer(2).n_kv_heads, static_cast<int64_t>(kSlidingKv));
   LLM_CHECK_EQ(empty.attention_head_dim, static_cast<int64_t>(kHeadDim));
   // Переопределён лишь один из параметров: второй — общий.
   const ModelConfig heads_only =
       parse("{\"2\":{\"head_dim\":32},\"5\":{\"head_dim\":32}}");
   LLM_CHECK_EQ(heads_only.global_head_dim, static_cast<int64_t>(32));
-  LLM_CHECK_EQ(heads_only.global_kv_heads, static_cast<int64_t>(kSlidingKv));
+  LLM_CHECK_EQ(heads_only.global_kv_heads, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(heads_only.for_layer(2).n_kv_heads,
+               static_cast<int64_t>(kSlidingKv));
   // Слои с окном тоже переопределяются, если одинаково: они меняют базу.
   const ModelConfig sliding = parse(
       "{\"0\":{\"head_dim\":4,\"num_key_value_heads\":4},"
@@ -1919,4 +1921,138 @@ LLM_TEST(Gemma4Images, VisionBlocksAreBidirectionalOnWindowedLayersOnly) {
   // Блоки считаются целиком с нуля: со смещением и кэшем отказ.
   llm::nn::KvCache cache(mixed, 1);
   LLM_EXPECT_THROWS(model.forward_with_images(ids, 1, 6, blocks, 1, &cache));
+}
+
+// ---------------------------------------------------------------------------
+// Запись в раскладке Gemma 4 (gemma4_text): обратное чтению.
+
+namespace {
+
+// Читает файл, пишет модель обратно и сверяет с исходным файлом: те же имена,
+// те же формы, те же биты — то есть каждая перестановка (пары и половинки,
+// o_proj при k = v, слитые эксперты) обращена точно.
+void check_write_reproduces_file(const std::string& config_text,
+                                 const std::vector<NamedTensor>& plain,
+                                 const char* label) {
+  const HfConfig config =
+      llm::serialize::parse_hf_config(config_text, "g4", 64);
+  const std::string path = "/tmp/llm_gemma4_write_src.safetensors";
+  llm::serialize::write_safetensors(path, plain);
+  const llm::serialize::SafeTensors loaded =
+      llm::serialize::SafeTensors::load(path);
+  llm::nn::Model model(config.model, 5);
+  llm::serialize::import_hf_weights(loaded, config, &model);
+
+  const std::vector<NamedTensor> written =
+      llm::serialize::export_hf_weights(&model);
+  std::map<std::string, const NamedTensor*> by_name;
+  for (const NamedTensor& t : plain) by_name[t.name] = &t;
+  LLM_CHECK_MSG(written.size() == plain.size(),
+                label << ": записано " << written.size()
+                      << " тензоров, в файле " << plain.size());
+  for (const NamedTensor& t : written) {
+    const auto found = by_name.find(t.name);
+    LLM_CHECK_MSG(found != by_name.end(),
+                  label << ": записан лишний тензор " << t.name);
+    const Tensor& want = found->second->value;
+    LLM_CHECK_MSG(t.value.shape() == want.shape(),
+                  label << ": форма " << t.name << " " << t.value.shape()
+                        << " против " << want.shape());
+    const Tensor got = t.value.contiguous();
+    const Tensor ref = want.contiguous();
+    for (int64_t i = 0; i < got.numel(); ++i)
+      LLM_CHECK_MSG(got.data()[i] == ref.data()[i],
+                    label << ": " << t.name << " расходится в позиции " << i);
+  }
+  std::remove(path.c_str());
+
+  // Описание модели читается обратно в ту же конфигурацию.
+  const std::string text = llm::serialize::hf_config_json(config.model);
+  const HfConfig again = llm::serialize::parse_hf_config(text, "g4-write", 64);
+  LLM_CHECK_MSG(again.model == config.model,
+                label << ": config.json читается в другую конфигурацию");
+}
+
+}  // namespace
+
+LLM_TEST(Gemma4, WriterReproducesTheFileItWasReadFrom) {
+  check_write_reproduces_file(text_config(), gemma4_file("", true), "плотная");
+  check_write_reproduces_file(
+      text_config({{"hidden_size_per_layer_input", "0"}}),
+      gemma4_file("", false), "без входов по слоям");
+}
+
+LLM_TEST(Gemma4Moe, WriterReproducesTheFileItWasReadFrom) {
+  check_write_reproduces_file(moe_config(), gemma4_file("", true, true),
+                              "с экспертами");
+}
+
+LLM_TEST(Gemma4, WrittenModelGivesTheSameLogitsAfterReading) {
+  // Круг: случайная модель -> файл и config.json -> модель; логиты те же до
+  // последнего бита. Охватывает и двунаправленный режим, и блоки изображения,
+  // и разные формы окна.
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15, 2, 14, 0, 6};
+  const std::map<std::string, std::string> variants[] = {
+      {},
+      {{"use_bidirectional_attention", "\"all\""}, {"sliding_window", "6"}},
+      {{"use_bidirectional_attention", "\"vision\""}},
+      {{"attention_k_eq_v", "false"}, {"num_global_key_value_heads", "1"}},
+  };
+  for (const auto& change : variants) {
+    const HfConfig config =
+        llm::serialize::parse_hf_config(text_config(change), "g4", 64);
+    llm::nn::Model source(config.model, 91);
+    // Нулевые начальные значения слоя и таблицы заменяются случайными, иначе
+    // круг проверял бы нули.
+    uint32_t state = 4242u;
+    for (const llm::nn::NamedParameter& p : source.parameters()) {
+      float* data = p.value->value().data();
+      for (int64_t i = 0; i < p.value->value().numel(); ++i) {
+        state = state * 1664525u + 1013904223u;
+        data[i] += (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 0.1f;
+      }
+    }
+    const std::string path = "/tmp/llm_gemma4_circle.safetensors";
+    llm::serialize::write_safetensors(
+        path, llm::serialize::export_hf_weights(&source));
+    const HfConfig read = llm::serialize::parse_hf_config(
+        llm::serialize::hf_config_json(config.model), "g4-circle", 64);
+    LLM_CHECK(read.model == config.model);
+    const llm::serialize::SafeTensors loaded =
+        llm::serialize::SafeTensors::load(path);
+    llm::nn::Model back(read.model, 1);
+    const llm::serialize::HfImportReport report =
+        llm::serialize::import_hf_weights(loaded, read, &back);
+    LLM_CHECK_EQ(report.unused.size(), static_cast<std::size_t>(0));
+    const Var a = source.forward(ids, 1, 10);
+    const Var b = back.forward(ids, 1, 10);
+    double signal = 0.0;
+    for (int64_t i = 0; i < a.value().numel(); ++i) {
+      LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                    "логиты разошлись после круга в позиции " << i);
+      signal =
+          std::max(signal, static_cast<double>(std::fabs(a.value().data()[i])));
+    }
+    LLM_CHECK_MSG(signal > 0.05, "логиты слишком малы для проверки");
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Gemma4, WriterRefusesWhatClassCannotDescribe) {
+  const ModelConfig config =
+      llm::serialize::parse_hf_config(text_config(), "g4", 64).model;
+  // Ширина FFN слоя вне схемы use_double_wide_mlp.
+  ModelConfig odd = config;
+  odd.ffn_hidden_layers.assign(static_cast<std::size_t>(kLayers), kWidth + 1);
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(odd));
+  // Двунаправленное окно, меньшее двух: sliding_window файла был бы нулём.
+  ModelConfig narrow = config;
+  narrow.bidirectional_attention = true;
+  narrow.sliding_window = 2;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(narrow));
+  // «all» и «vision» вместе.
+  ModelConfig both = config;
+  both.bidirectional_attention = true;
+  both.vision_blocks_windowed = true;
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(both));
 }
