@@ -660,7 +660,6 @@ LLM_TEST(Gemma4, ConfigIsReadWithClassDefaultsAndRefusals) {
   refuses({{"enable_moe_block", "true"}});
   refuses({{"use_bidirectional_attention", "\"all\""}});
   refuses({{"pad_token_id", "3"}});
-  refuses({{"per_layer_config", "{}"}});
   refuses({{"attention_bias", "true"}});
   refuses({{"attention_dropout", "0.1"}});
   refuses({{"hidden_activation", "\"relu\""}});
@@ -912,6 +911,79 @@ LLM_TEST(Gemma4, CacheMatchesFullRecomputeBitExactly) {
   LLM_CHECK_MSG(signal > 0.05, "логиты слишком малы для проверки");
   LLM_CHECK_EQ(compared,
                static_cast<int64_t>(ids.size()) * config.model.vocab_size);
+}
+
+// per_layer_config (HeterogeneousConfigMixin): список заменяет global_head_dim
+// и num_global_key_value_heads; читаются только head_dim и num_key_value_heads,
+// одинаковые у слоёв одного вида.
+LLM_TEST(Gemma4, PerLayerConfigReplacesTheGlobalFields) {
+  const ModelConfig reference =
+      llm::serialize::parse_hf_config(text_config(), "g4", 64).model;
+  const auto parse = [](const std::string& per_layer,
+                        const std::string& global = "999") {
+    return llm::serialize::parse_hf_config(
+               text_config({{"per_layer_config", per_layer},
+                            {"global_head_dim", global}}),
+               "g4", 64)
+        .model;
+  };
+  // То же, что даёт умолчание класса: полным слоям голова 16 и один ключ.
+  // Ключи с нулевым заполнением ("02"), как их пишет to_dict; global_head_dim
+  // = 999 (нечётное) показывает, что при списке он не читается.
+  const ModelConfig same = parse(
+      "{\"02\":{\"head_dim\":16,\"num_key_value_heads\":1},"
+      "\"05\":{\"head_dim\":16,\"num_key_value_heads\":1}}");
+  LLM_CHECK(same == reference);
+  // Пустой список: у всех слоёв значения класса, у полных тоже.
+  const ModelConfig empty = parse("{}");
+  LLM_CHECK_EQ(empty.global_head_dim, static_cast<int64_t>(kHeadDim));
+  LLM_CHECK_EQ(empty.global_kv_heads, static_cast<int64_t>(kSlidingKv));
+  LLM_CHECK_EQ(empty.attention_head_dim, static_cast<int64_t>(kHeadDim));
+  // Переопределён лишь один из параметров: второй — общий.
+  const ModelConfig heads_only =
+      parse("{\"2\":{\"head_dim\":32},\"5\":{\"head_dim\":32}}");
+  LLM_CHECK_EQ(heads_only.global_head_dim, static_cast<int64_t>(32));
+  LLM_CHECK_EQ(heads_only.global_kv_heads, static_cast<int64_t>(kSlidingKv));
+  // Слои с окном тоже переопределяются, если одинаково: они меняют базу.
+  const ModelConfig sliding = parse(
+      "{\"0\":{\"head_dim\":4,\"num_key_value_heads\":4},"
+      "\"1\":{\"head_dim\":4,\"num_key_value_heads\":4},"
+      "\"3\":{\"head_dim\":4,\"num_key_value_heads\":4},"
+      "\"4\":{\"head_dim\":4,\"num_key_value_heads\":4}}");
+  LLM_CHECK_EQ(sliding.attention_head_dim, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(sliding.n_kv_heads, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(sliding.global_head_dim, static_cast<int64_t>(kHeadDim));
+  LLM_CHECK_EQ(sliding.global_kv_heads, static_cast<int64_t>(kSlidingKv));
+  LLM_CHECK_EQ(sliding.for_layer(0).attention_head_dim,
+               static_cast<int64_t>(4));
+  LLM_CHECK_EQ(sliding.for_layer(2).attention_head_dim,
+               static_cast<int64_t>(kHeadDim));
+  // skip: [] допустим.
+  parse(
+      "{\"2\":{\"head_dim\":16,\"skip\":[]},"
+      "\"5\":{\"head_dim\":16}}");
+
+  // Отказы: у слоёв одного вида разные переопределения; иные поля; номер слоя
+  // вне границ и не число; не объект; непустой skip.
+  const auto refuses = [&](const std::string& per_layer) {
+    LLM_EXPECT_THROWS(parse(per_layer));
+  };
+  refuses("{\"2\":{\"head_dim\":16}}");  // слой 5 того же вида — без
+  refuses("{\"0\":{\"head_dim\":4}}");  // слои с окном: один из четырёх
+  refuses("{\"2\":{\"intermediate_size\":4},\"5\":{}}");
+  refuses(
+      "{\"2\":{\"num_key_value_heads\":1},"
+      "\"5\":{\"num_key_value_heads\":2}}");  // голова та же, ключи нет
+  refuses("{\"2\":{\"intermediate_size\":[]},\"5\":{}}");
+  refuses("{\"6\":{\"head_dim\":4}}");
+  refuses("{\"x\":{\"head_dim\":4}}");
+  refuses("{\"-1\":{\"head_dim\":4}}");
+  refuses("{\"\":{\"head_dim\":4}}");
+  refuses("{\"2\":4}");
+  refuses("[]");
+  refuses("{\"2\":{\"skip\":[\"mlp\"]},\"5\":{\"skip\":[\"mlp\"]}}");
+  // Нечётная голова, получившаяся из списка, отвергается проверкой модели.
+  LLM_EXPECT_THROWS(parse("{\"2\":{\"head_dim\":15},\"5\":{\"head_dim\":15}}"));
 }
 
 LLM_TEST(Gemma4, ParameterCountMatchesConfig) {

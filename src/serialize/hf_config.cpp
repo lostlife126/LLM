@@ -1957,9 +1957,80 @@ HfConfig parse_gemma4(const JsonValue& file_root, const std::string& origin,
   const JsonValue global_kv = take("num_global_key_value_heads");
   model.global_kv_heads =
       (model.attention_k_eq_v && given(global_kv)) ? global_kv.integer() : 0;
-  LLM_CHECK_MSG(!given(take("per_layer_config")),
-                origin << ": per_layer_config: произвольные переопределения "
-                          "слоёв мы не читаем");
+  // per_layer_config (HeterogeneousConfigMixin, прочитан): разреженный список
+  // «номер слоя -> переопределения полей». Gemma 4 читает из него только
+  // head_dim и num_key_value_heads слоя (Gemma4TextAttention), а поворот берёт
+  // конфиг ВИДА слоя и отказывает, если у слоёв одного вида переопределения
+  // разные. Поэтому понимаем ровно это: head_dim и num_key_value_heads,
+  // одинаковые у всех слоёв одного вида. Заданный per_layer_config заменяет
+  // собой global_head_dim и num_global_key_value_heads (класс не строит их
+  // переопределения, если список есть).
+  const JsonValue layer_overrides = take("per_layer_config");
+  if (given(layer_overrides)) {
+    LLM_CHECK_MSG(layer_overrides.is_object(),
+                  origin << ": per_layer_config не объект");
+    std::vector<int64_t> heads(static_cast<std::size_t>(model.n_layers),
+                               model.attention_head_dim);
+    std::vector<int64_t> kv(static_cast<std::size_t>(model.n_layers),
+                            model.n_kv_heads);
+    for (std::size_t i = 0; i < layer_overrides.size(); ++i) {
+      const std::string key = layer_overrides.key_at(i);
+      LLM_CHECK_MSG(
+          !key.empty() &&
+              key.find_first_not_of("0123456789") == std::string::npos,
+          origin << ": per_layer_config: ключ \"" << key << "\" не номер слоя");
+      const int64_t layer = std::stoll(key);
+      LLM_CHECK_MSG(layer < model.n_layers,
+                    origin << ": per_layer_config: слой " << layer << " вне 0.."
+                           << model.n_layers);
+      const JsonValue entry = layer_overrides.value_at(i);
+      LLM_CHECK_MSG(entry.is_object(),
+                    origin << ": per_layer_config[" << key << "] не объект");
+      for (std::size_t f = 0; f < entry.size(); ++f) {
+        const std::string field = entry.key_at(f);
+        const JsonValue value = entry.value_at(f);
+        if (field == "head_dim") {
+          heads[static_cast<std::size_t>(layer)] = value.integer();
+        } else if (field == "num_key_value_heads") {
+          kv[static_cast<std::size_t>(layer)] = value.integer();
+        } else {
+          // skip: [] — «ничего не пропускать»; всё остальное Gemma 4 не
+          // читает по слоям (MLP берёт глобальное значение).
+          LLM_CHECK_MSG(
+              field == "skip" && value.is_array() && value.size() == 0,
+              origin << ": per_layer_config[" << key << "]." << field
+                     << ": по слоям читаются только head_dim и "
+                        "num_key_value_heads");
+        }
+      }
+    }
+    int64_t sliding_heads = 0, sliding_kv = 0, full_heads = 0, full_kv = 0;
+    for (int64_t layer = 0; layer < model.n_layers; ++layer) {
+      const std::size_t at = static_cast<std::size_t>(layer);
+      int64_t& want_heads =
+          model.layer_is_global(layer) ? full_heads : sliding_heads;
+      int64_t& want_kv = model.layer_is_global(layer) ? full_kv : sliding_kv;
+      if (want_heads == 0) {
+        want_heads = heads[at];
+        want_kv = kv[at];
+      }
+      LLM_CHECK_MSG(want_heads == heads[at] && want_kv == kv[at],
+                    origin << ": per_layer_config: у слоёв одного вида "
+                              "разные переопределения (слой "
+                           << layer << "), а поворот берёт конфиг вида слоя");
+    }
+    if (sliding_heads != 0) {
+      model.attention_head_dim = sliding_heads;
+      model.n_kv_heads = sliding_kv;
+    }
+    model.global_head_dim = full_heads;
+    model.global_kv_heads = full_kv;
+    if (sliding_heads == 0) {
+      // Слоёв с окном нет: общие значения — значения полных слоёв.
+      model.attention_head_dim = full_heads;
+      model.n_kv_heads = full_kv;
+    }
+  }
 
   // Поворот по видам слоёв: окно — обычный (по умолчанию основание 1e4), полные
   // — «proportional» с долей поворачиваемых измерений (по умолчанию 0.25, 1e6).
