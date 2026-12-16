@@ -116,6 +116,7 @@ add_library(llm_core
   src/nn/gemma4_input.cpp
   src/nn/gemma4_inputs.cpp
   src/nn/qwen_vl_input.cpp
+  src/nn/qwen_video_input.cpp
   src/nn/gemma4_vision.cpp
   src/nn/gemma3n_inputs.cpp
   src/nn/mobilenet_v5.cpp
@@ -240,6 +241,7 @@ add_executable(llm_tests
   tests/test_gemma4_audio.cpp
   tests/test_gemma4_inputs.cpp
   tests/test_qwen_vl_input.cpp
+  tests/test_qwen_video_input.cpp
   tests/test_gemma4_vision.cpp
   tests/test_dropout.cpp
   tests/test_elementwise.cpp
