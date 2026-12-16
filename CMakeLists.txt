@@ -240,6 +240,7 @@ add_executable(llm_tests
   tests/test_gemma4.cpp
   tests/test_gemma4_audio.cpp
   tests/test_gemma4_inputs.cpp
+  tests/test_gemma4_input.cpp
   tests/test_qwen_vl_input.cpp
   tests/test_qwen_video_input.cpp
   tests/test_gemma4_vision.cpp
