@@ -1598,13 +1598,60 @@ LLM_TEST(Gemma4Moe, TraceFreezeAndPackingSeeBothBranches) {
   LLM_CHECK(packed_bytes(48, false) > packed_bytes(32, false));
   LLM_CHECK(packed_bytes(48, true) > packed_bytes(32, true));
 
-  // Адаптеры для разреженного слоя не описаны: отказ приходит после заморозки
-  // базовых весов, и обучаемого не остаётся вовсе — ни экспертов, ни плотной
-  // ветки, ни добавочных нормировок, ни вектора роутера.
+  // Адаптеры у разреженного слоя Gemma 4 — внимание и плотная ветка; эксперты,
+  // роутер, добавочные нормировки и вектор роутера остаются замороженными.
   llm::nn::LoraConfig lora;
   lora.rank = 2;
-  LLM_EXPECT_THROWS(model.enable_lora(lora));
-  LLM_CHECK_EQ(model.trainable_parameter_count(), static_cast<int64_t>(0));
+  lora.ffn = true;
+  const std::vector<int32_t> lora_ids = {3, 7, 1, 13, 5, 15};
+  const Var before = model.forward(lora_ids, 1, 6);
+  model.enable_lora(lora);
+  const Var after = model.forward(lora_ids, 1, 6);
+  for (int64_t i = 0; i < before.value().numel(); ++i)
+    LLM_CHECK(before.value().data()[i] == after.value().data()[i]);
+  int64_t dense_branch = 0;
+  const std::vector<llm::nn::NamedParameter> trainable =
+      model.trainable_parameters();
+  LLM_CHECK(!trainable.empty());
+  for (const llm::nn::NamedParameter& p : trainable) {
+    LLM_CHECK_MSG(p.name.find("lora_") != std::string::npos,
+                  "обучаемым остался не адаптер: " << p.name);
+    if (p.name.find(".mlp.") != std::string::npos &&
+        p.name.find("moe") == std::string::npos)
+      ++dense_branch;
+  }
+  // Плотная ветка: gate, up, down, по два адаптера, на каждый из шести слоёв.
+  LLM_CHECK_EQ(dense_branch, static_cast<int64_t>(kLayers * 3 * 2));
+
+  // Вплавление: ненулевые B меняют выход, вплавление его сохраняет и
+  // растворяет адаптеры, в том числе плотной ветки.
+  uint32_t state = 777u;
+  for (const llm::nn::NamedParameter& p : trainable) {
+    if (p.name.find("lora_b") == std::string::npos) continue;
+    float* data = p.value->value().data();
+    for (int64_t i = 0; i < p.value->value().numel(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      data[i] = (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 0.2f;
+    }
+  }
+  const Var adapted = model.forward(lora_ids, 1, 6);
+  double moved = 0.0;
+  for (int64_t i = 0; i < before.value().numel(); ++i)
+    moved = std::max(moved,
+                     static_cast<double>(std::fabs(adapted.value().data()[i] -
+                                                   before.value().data()[i])));
+  LLM_CHECK_MSG(moved > 1e-3, "адаптеры не влияют на выход: " << moved);
+  model.merge_lora();
+  const Var merged = model.forward(lora_ids, 1, 6);
+  double worst = 0.0;
+  for (int64_t i = 0; i < adapted.value().numel(); ++i)
+    worst = std::max(worst,
+                     static_cast<double>(std::fabs(adapted.value().data()[i] -
+                                                   merged.value().data()[i])));
+  LLM_CHECK_MSG(worst < 1e-5, "вплавление изменило выход: " << worst);
+  for (const llm::nn::NamedParameter& p : model.trainable_parameters())
+    LLM_CHECK_MSG(p.name.find("lora_") == std::string::npos,
+                  "после вплавления остался адаптер " << p.name);
 }
 
 // ---------------------------------------------------------------------------

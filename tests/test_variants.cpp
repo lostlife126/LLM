@@ -2385,22 +2385,114 @@ LLM_TEST(Variants, SparseFfnRefusesImpossibleSchemes) {
   }
 }
 
-LLM_TEST(Variants, SparseFfnRefusesLoraAdapters) {
-  // Адаптеры описаны для проекций плотного FFN. Молча пропустить разреженный
-  // слой значило бы дообучать модель, часть которой не дообучается вовсе, и
-  // узнать об этом было бы неоткуда.
+LLM_TEST(Variants, SparseFfnTrainsOnlyAttentionAndSharedExpertAdapters) {
+  // У разреженного слоя адаптеры получают внимание и общий эксперт (если
+  // включён ffn); роутер и маршрутизируемые эксперты остаются замороженными.
+  // Молча пропустить слой вовсе значило бы дообучать модель, часть которой не
+  // дообучается, и узнать об этом было бы неоткуда.
   ModelConfig config = base_config();
   config.moe_experts = 4;
   config.moe_experts_per_token = 2;
   config.moe_hidden = 8;
+  config.moe_shared_hidden = 8;
   config.moe_period = 1;
   config.validate();
+  const std::vector<int32_t> ids = {3, 7, 1, 13, 5, 15};
 
+  const auto names_of = [](Model& m) {
+    std::vector<std::string> names;
+    const std::vector<llm::nn::NamedParameter> t = m.trainable_parameters();
+    for (const llm::nn::NamedParameter& p : t) names.push_back(p.name);
+    return names;
+  };
+  const auto count = [](const std::vector<std::string>& names,
+                        const std::string& part) {
+    int64_t n = 0;
+    for (const std::string& name : names)
+      if (name.find(part) != std::string::npos) ++n;
+    return n;
+  };
+
+  // Только внимание: ни общего эксперта, ни экспертов, ни роутера.
+  {
+    Model model(config, 7);
+    const llm::autograd::Var before = model.forward(ids, 1, 6);
+    llm::nn::LoraConfig lora;
+    lora.rank = 2;
+    lora.alpha = 2.0f;
+    model.enable_lora(lora);
+    const llm::autograd::Var after = model.forward(ids, 1, 6);
+    for (int64_t i = 0; i < before.value().numel(); ++i)
+      LLM_CHECK(before.value().data()[i] == after.value().data()[i]);
+    const std::vector<std::string> names = names_of(model);
+    LLM_CHECK(!names.empty());
+    for (const std::string& name : names)
+      LLM_CHECK_MSG(name.find("lora_") != std::string::npos,
+                    "обучаемым остался не адаптер: " << name);
+    LLM_CHECK_EQ(count(names, ".shared."), static_cast<int64_t>(0));
+  }
+  // С ffn: адаптеры и у общего эксперта (3 матрицы на слой, по два адаптера),
+  // но не у экспертов и не у роутера.
   Model model(config, 7);
   llm::nn::LoraConfig lora;
   lora.rank = 2;
   lora.alpha = 2.0f;
-  LLM_EXPECT_THROWS(model.enable_lora(lora));
+  lora.ffn = true;
+  model.enable_lora(lora);
+  const std::vector<std::string> names = names_of(model);
+  for (const std::string& name : names)
+    LLM_CHECK_MSG(name.find("lora_") != std::string::npos,
+                  "обучаемым остался не адаптер: " << name);
+  LLM_CHECK_EQ(count(names, ".shared."),
+               static_cast<int64_t>(config.n_layers * 3 * 2));
+  LLM_CHECK_EQ(count(names, "experts"), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(count(names, "router"), static_cast<int64_t>(0));
+
+  // Без общего эксперта разреженный слой с ffn тоже принимает адаптеры (на
+  // внимании), а общего эксперта, которого нет, не трогают.
+  {
+    ModelConfig lean = config;
+    lean.moe_shared_hidden = 0;
+    lean.validate();
+    Model lean_model(lean, 7);
+    lean_model.enable_lora(lora);
+    const std::vector<std::string> lean_names = names_of(lean_model);
+    LLM_CHECK(!lean_names.empty());
+    LLM_CHECK_EQ(count(lean_names, ".shared."), static_cast<int64_t>(0));
+  }
+
+  // Вплавление: с ненулевыми B выход до и после совпадает, а адаптеров нет.
+  const std::vector<llm::nn::NamedParameter> trainable =
+      model.trainable_parameters();
+  uint32_t state = 12345u;
+  for (const llm::nn::NamedParameter& p : trainable) {
+    if (p.name.find("lora_b") == std::string::npos) continue;
+    float* data = p.value->value().data();
+    for (int64_t i = 0; i < p.value->value().numel(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      data[i] = (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 0.2f;
+    }
+  }
+  const llm::autograd::Var adapted = model.forward(ids, 1, 6);
+  Model plain(config, 7);
+  const llm::autograd::Var base = plain.forward(ids, 1, 6);
+  double moved = 0.0;
+  for (int64_t i = 0; i < base.value().numel(); ++i)
+    moved = std::max(moved,
+                     static_cast<double>(std::fabs(adapted.value().data()[i] -
+                                                   base.value().data()[i])));
+  LLM_CHECK_MSG(moved > 1e-3, "адаптеры не влияют на выход: " << moved);
+  model.merge_lora();
+  const llm::autograd::Var merged = model.forward(ids, 1, 6);
+  double worst = 0.0;
+  for (int64_t i = 0; i < adapted.value().numel(); ++i)
+    worst = std::max(worst,
+                     static_cast<double>(std::fabs(adapted.value().data()[i] -
+                                                   merged.value().data()[i])));
+  LLM_CHECK_MSG(worst < 1e-5, "вплавление изменило выход: " << worst);
+  // Адаптеры растворены в весах: обучаемого не осталось нигде, в том числе у
+  // общего эксперта.
+  LLM_CHECK_EQ(count(names_of(model), "lora_"), static_cast<int64_t>(0));
 }
 
 LLM_TEST(Variants, RopeScalingIsPartOfConfigIdentity) {

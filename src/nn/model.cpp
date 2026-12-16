@@ -2717,6 +2717,18 @@ void MoeMlp::freeze() {
   }
 }
 
+void MoeMlp::enable_lora(const LoraConfig& config, Rng* rng) {
+  if (config_.moe_shared_hidden != 0) {
+    shared_.enable_lora(config, rng);  // сам смотрит на config.ffn
+  }
+}
+
+void MoeMlp::merge_lora() {
+  if (config_.moe_shared_hidden != 0) {
+    shared_.merge_lora();
+  }
+}
+
 void MoeMlp::pack_half() {
   router_.pack_half();
   for (std::size_t expert = 0; expert < experts_.size(); ++expert) {
@@ -3224,24 +3236,37 @@ void Block::enable_lora(const LoraConfig& config, Rng* rng) {
   LLM_CHECK_MSG(!config_.cross_attention(),
                 "дообучение адаптерами для перекрёстного внимания не описано");
   // Адаптеры описаны для проекций обычного внимания и плотного FFN; у
-  // линейного слоя и у экспертов другие проекции, и натягивать на них те же
-  // имена значило бы обещать то, чего не проверяли.
+  // линейного слоя другие проекции, и натягивать на них те же имена значило
+  // бы обещать то, чего не проверяли.
   LLM_CHECK_MSG(kind_ == LayerKind::kAttention,
                 "дообучение адаптерами для слоёв линейного внимания не "
                 "описано");
-  LLM_CHECK_MSG(!sparse_,
-                "дообучение адаптерами для разреженного FFN не описано");
   LLM_CHECK_MSG(!config_.mla(),
                 "дообучение адаптерами для MLA не описано: LoraConfig "
                 "называет проекции обычного внимания");
   attention_.enable_lora(config, rng);
-  mlp_.enable_lora(config, rng);
+  // Разреженный слой: адаптеры получают только плотные части FFN (общий
+  // эксперт и, у Gemma 4, плотная ветка рядом с экспертами). Роутер и
+  // маршрутизируемые эксперты остаются замороженными: у каждого эксперта
+  // своя тройка матриц, адаптеры на них умножили бы число параметров на число
+  // экспертов и потребовали бы отдельной проверки.
+  if (sparse_) {
+    moe_mlp_.enable_lora(config, rng);
+  }
+  if (!sparse_ || config_.moe_gemma4) {
+    mlp_.enable_lora(config, rng);
+  }
 }
 
 void Block::merge_lora() {
   LLM_CHECK_MSG(!config_.mla(), "у MLA адаптеров нет, вплавлять нечего");
   attention_.merge_lora();
-  mlp_.merge_lora();
+  if (sparse_) {
+    moe_mlp_.merge_lora();
+  }
+  if (!sparse_ || config_.moe_gemma4) {
+    mlp_.merge_lora();
+  }
 }
 
 void Block::freeze() {
