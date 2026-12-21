@@ -33,8 +33,37 @@ namespace nn {
 struct ForwardStats {
   // По одному значению на слой.
   std::vector<float> residual_rms;
+  // Дополнительно к RMS: максимум модуля и эксцесс остаточного потока —
+  // выбросы и тяжёлые хвосты, важные для устойчивости и квантизации.
+  std::vector<float> residual_max_abs;
+  std::vector<float> residual_kurtosis;
   std::vector<float> attention_entropy;
+  // Энтропия внимания по головам: минимум/максимум/медиана и доля «мёртвых»
+  // голов (средняя нормированная энтропия > 0.95, голова почти не выбирает).
+  std::vector<float> attention_entropy_head_min;
+  std::vector<float> attention_entropy_head_max;
+  std::vector<float> attention_entropy_head_median;
+  std::vector<float> attention_dead_head_fraction;
+  // Средняя позиционная дистанция внимания в токенах, масса на первый ключ
+  // (sink) и на непосредственно предшествующий ключ.
+  std::vector<float> attention_distance;
+  std::vector<float> attention_sink_mass;
+  std::vector<float> attention_prev_token_mass;
+  // Доля каналов вентиля с |вход| > 4: насыщенные, переставшие различать входы.
   std::vector<float> gate_open_fraction;
+  std::vector<float> gate_saturated_fraction;
+  // Отношение нормы low-rank поправки shared-KV к норме базовых K/V
+  // (0 у слоёв без адаптера).
+  std::vector<float> shared_kv_delta_ratio;
+
+  // --- Диагностика Gated DeltaNet (является только у linear-слоёв; у
+  // остальных слоёв в тех же позициях стоит NaN, чтобы индексы совпадали с
+  // номером слоя). ---
+  std::vector<float> linear_state_rms;
+  std::vector<float> linear_alpha_mean;
+  std::vector<float> linear_beta_mean;
+  std::vector<float> linear_decay_mean;
+  std::vector<float> linear_output_gate_fraction;
 
   // Чистая перекрёстная энтропия, без вспомогательных слагаемых.
   //
@@ -62,8 +91,24 @@ struct ForwardStats {
 
   void clear() {
     residual_rms.clear();
+    residual_max_abs.clear();
+    residual_kurtosis.clear();
     attention_entropy.clear();
+    attention_entropy_head_min.clear();
+    attention_entropy_head_max.clear();
+    attention_entropy_head_median.clear();
+    attention_dead_head_fraction.clear();
+    attention_distance.clear();
+    attention_sink_mass.clear();
+    attention_prev_token_mass.clear();
     gate_open_fraction.clear();
+    gate_saturated_fraction.clear();
+    shared_kv_delta_ratio.clear();
+    linear_state_rms.clear();
+    linear_alpha_mean.clear();
+    linear_beta_mean.clear();
+    linear_decay_mean.clear();
+    linear_output_gate_fraction.clear();
     loss_by_quarter.clear();
     cross_entropy = 0.0f;
     top1_accuracy = 0.0f;

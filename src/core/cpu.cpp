@@ -8,7 +8,7 @@ namespace {
 
 CpuFeatures probe() {
   CpuFeatures out;
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
   // __builtin_cpu_init обязателен перед первым __builtin_cpu_supports, если
   // тот вызывается не из функции с целевым атрибутом. У clang он не нужен, но
   // и не мешает.
@@ -18,6 +18,9 @@ CpuFeatures probe() {
   out.avx512f = __builtin_cpu_supports("avx512f") != 0;
   out.avx512bw = __builtin_cpu_supports("avx512bw") != 0;
   out.avx512vl = __builtin_cpu_supports("avx512vl") != 0;
+#elif defined(_M_X64)
+  // Под MSVC векторные ядра с атрибутом target не собираются, поэтому
+  // остаётся скалярный путь, а возможностей не заявляем.
 #endif
   return out;
 }

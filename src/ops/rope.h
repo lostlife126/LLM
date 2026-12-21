@@ -19,6 +19,7 @@
 #define LLM_OPS_ROPE_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "core/tensor.h"
 
@@ -28,12 +29,19 @@ namespace ops {
 // input: (..., seq, head_dim), head_dim обязан быть чётным.
 // position_offset сдвигает позиции: при генерации с KV-кэшем запрос один, а
 // его настоящая позиция — длина уже накопленного контекста.
-Tensor rope(const Tensor& input, int64_t position_offset, float theta);
+//
+// factors — необязательные множители частот частичного RoPE (rope_freqs у
+// Gemma 4): по одному на пару координат. Фактор > 1e10 оставляет пару без
+// поворота, положительный фактор делит частоту, ноль/отрицательный — обычная
+// частота.
+Tensor rope(const Tensor& input, int64_t position_offset, float theta,
+            const std::vector<float>* factors = nullptr);
 
 // Поворот — ортогональное преобразование, поэтому обратный проход есть поворот
 // на тот же угол в другую сторону. Отдельной математики не требуется.
 Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
-                     float theta);
+                     float theta,
+                     const std::vector<float>* factors = nullptr);
 
 }  // namespace ops
 }  // namespace llm

@@ -33,6 +33,15 @@ struct NamedParameter {
   autograd::Var* value;
 };
 
+// Ключи и значения, посчитанные в прямом проходе слоя с собственным KV.
+// Нужны shared-KV слоям Gemma 4: они переиспользуют K/V слоя-источника (при
+// обучении — из этого же прохода, при генерации — из KV-кэша).
+struct SharedKvState {
+  bool ready = false;
+  autograd::Var keys;
+  autograd::Var values;
+};
+
 // Нормировка, скрывающая выбор между RMSNorm и LayerNorm.
 //
 // Вынесена в отдельный класс именно ради сравнения: слоям всё равно, чем
@@ -59,10 +68,12 @@ class Norm {
   autograd::Var bias_;  // существует только у LayerNorm
 };
 
-// Линейный слой без свободного члена.
+// Линейный слой с необязательным свободным членом.
 //
 // Веса хранятся как (вход, выход), а не (выход, вход), как в PyTorch. Тогда
-// прямой проход — это просто x * W, без транспонирования на каждом вызове.
+// прямой проход — это просто x * W (+ bias), без транспонирования на каждом
+// вызове. Bias нужен Qwen2/Qwen2.5 (у q/k/v проекций); у остальных он не
+// создаётся.
 //
 // Умеет нести низкоранговый адаптер (LoRA). Идея: вместо того чтобы двигать
 // всю матрицу весов, к ней прибавляется произведение двух узких матриц
@@ -73,7 +84,8 @@ class Norm {
 class Linear {
  public:
   Linear() {}
-  Linear(int64_t in_features, int64_t out_features, float init_std, Rng* rng);
+  Linear(int64_t in_features, int64_t out_features, float init_std, Rng* rng,
+         bool use_bias = false);
 
   autograd::Var forward(const autograd::Var& input) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
@@ -95,10 +107,12 @@ class Linear {
 
  private:
   autograd::Var weight_;
+  autograd::Var bias_;
   autograd::Var lora_a_;
   autograd::Var lora_b_;
   float lora_scale_ = 0.0f;
   bool has_lora_ = false;
+  bool has_bias_ = false;
 };
 
 // Размножение голов ключей и значений для GQA.
@@ -118,6 +132,7 @@ class Attention {
  public:
   Attention() {}
   Attention(const ModelConfig& config, Rng* rng);
+  Attention(const ModelConfig& config, int64_t layer, Rng* rng);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
@@ -129,23 +144,90 @@ class Attention {
   // cache задаётся только при генерации: тогда input содержит лишь новые
   // позиции, а ключи и значения всех прошлых берутся из кэша. Градиент через
   // кэш не идёт, поэтому этот путь допустим только с выключенной лентой.
+  //
+  // kv_states — состояния по слоям для shared-KV Gemma 4: слой с собственным
+  // KV сохраняет туда ключи/значения, shared-слой читает источник.
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        std::vector<SharedKvState>* kv_states = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
  private:
   autograd::Var split_heads(const autograd::Var& input, int64_t batch,
-                            int64_t seq, int64_t heads) const;
+                            int64_t seq, int64_t heads, int64_t head_dim) const;
+  // DeepSeek MLA: K/V восстанавливаются из латента, q/k rope — decoupled.
+  autograd::Var forward_mla(const autograd::Var& input, int64_t position_offset,
+                            KvCache* cache, int64_t layer,
+                            ForwardStats* stats,
+                            std::vector<SharedKvState>* kv_states) const;
 
   ModelConfig config_;
+  int64_t layer_ = 0;
+  bool has_kv_ = true;
   Linear query_;
   Linear key_;
   Linear value_;
   Linear output_;
+  // Параметры MLA (существуют только при config_.uses_mla()).
+  Linear mla_kv_down_;
+  Linear mla_k_up_;
+  Linear mla_v_up_;
+  Linear mla_q_rope_;
+  Linear mla_k_rope_;
+  autograd::Var mla_kv_norm_;
   // Масштабы нормировки запросов и ключей; существуют только при qk_norm.
   autograd::Var query_norm_;
   autograd::Var key_norm_;
+  // Единичный вес для RMSNorm без веса на значениях (Gemma 4).
+  autograd::Var value_norm_;
+  // Делители частот RoPE от rope_scaling; пусто — обычный RoPE.
+  std::vector<float> rope_divisors_;
+  // Множители для частичного RoPE: первые partial_dim/2 пар вращаются с
+  // частотой, посчитанной по partial_dim, остальные помечены > 1e10 и
+  // остаются без поворота.
+  std::vector<float> partial_rope_factors_;
+  // Low-rank поправки к заимствованным K/V у shared-KV слоёв Tessera.
+  // Существуют только при !has_kv_ && config.shared_kv_rank > 0.
+  autograd::Var shared_key_a_;
+  autograd::Var shared_key_b_;
+  autograd::Var shared_value_a_;
+  autograd::Var shared_value_b_;
+};
+
+// Gated DeltaNet — linear_attention-слой Qwen3.5.
+//
+// Вход проходит через depthwise causal conv1d (kernel=4) с SiLU, q/k
+// нормируются по L2, затем рекуррентное состояние на голову обновляется по
+// gated delta rule; выход нормируется gated RMSNorm (умножением на silu(z)) и
+// проецируется обратно в d_model.
+class LinearAttention {
+ public:
+  LinearAttention() {}
+  LinearAttention(const ModelConfig& config, int64_t layer, Rng* rng);
+
+  autograd::Var forward(const autograd::Var& input, KvCache* cache = nullptr,
+                        int64_t layer = 0, ForwardStats* stats = nullptr) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out);
+
+  void enable_lora(const LoraConfig& config, Rng* rng);
+  void merge_lora();
+  void freeze();
+
+ private:
+  ModelConfig config_;
+  int64_t layer_ = 0;
+  Linear qkv_;
+  Linear z_;
+  Linear alpha_;
+  Linear beta_;
+  Linear out_;
+  // Вес depthwise conv1d: (conv_dim, conv_kernel); раскладка совпадает с
+  // HF Conv1d.weight и GGUF ssm_conv1d.weight без перестановки элементов.
+  autograd::Var conv_weight_;
+  autograd::Var dt_bias_;
+  autograd::Var a_log_;
+  autograd::Var norm_weight_;
 };
 
 // FFN: либо SwiGLU, либо обычный двухматричный слой с GELU.
@@ -161,6 +243,7 @@ class Mlp {
  public:
   Mlp() {}
   Mlp(const ModelConfig& config, Rng* rng);
+  Mlp(const ModelConfig& config, int64_t layer, Rng* rng);
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr) const;
@@ -172,9 +255,48 @@ class Mlp {
 
  private:
   FfnKind kind_ = FfnKind::kSwiGlu;
-  Linear gate_;  // существует только у SwiGLU
+  Linear gate_;  // существует у SwiGLU и GeGLU
   Linear up_;
   Linear down_;
+};
+
+// DeepSeekMoE: fine-grained routed experts + shared experts.
+//
+// router (d_model -> n_routed_experts) выбирает top_k экспертов на токен;
+// веса выбранных нормируются (softmax или sigmoid-скоринг), вклад суммируется;
+// shared-эксперты добавляются всегда (эквивалентно одному Mlp шириной
+// moe_ffn_hidden * n_shared_experts). Для V2 при aux_losses != nullptr
+// добавляется aux-loss балансировки нагрузки.
+class MoEFeedForward {
+ public:
+  MoEFeedForward() {}
+  MoEFeedForward(const ModelConfig& config, int64_t layer, Rng* rng);
+
+  autograd::Var forward(const autograd::Var& input,
+                        ForwardStats* stats = nullptr,
+                        std::vector<autograd::Var>* aux_losses = nullptr) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out);
+  void enable_lora(const LoraConfig& config, Rng* rng);
+  void merge_lora();
+  void freeze();
+  // Aux-loss-free балансировка DeepSeek-V3: сдвигает balance_bias_ по
+  // загрузке экспертов на последнем обучающем forward (вызывается после
+  // optimizer.step()).
+  void update_balance_bias();
+
+ private:
+  ModelConfig config_;
+  int64_t layer_ = 0;
+  Linear router_;
+  std::vector<Mlp> experts_;
+  Mlp shared_;
+  bool has_shared_ = false;
+  // Балансировочный bias выбора экспертов (non-trainable, создаётся при
+  // moe_balance_bias_gamma > 0): прибавляется к sigmoid-скорингу только при
+  // выборе top-k, в гейт не входит.
+  autograd::Var balance_bias_;
+  mutable std::vector<double> pending_counts_;
+  mutable int64_t pending_tokens_ = 0;
 };
 
 // Блок трансформера.
@@ -191,22 +313,41 @@ class Block {
  public:
   Block() {}
   Block(const ModelConfig& config, Rng* rng);
+  Block(const ModelConfig& config, int64_t layer, Rng* rng);
 
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        std::vector<SharedKvState>* kv_states = nullptr,
+                        const autograd::Var* ple_input = nullptr,
+                        std::vector<autograd::Var>* moe_aux_losses = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
   void freeze();
+  void update_moe_balance_bias();
 
  private:
   ModelConfig config_;
+  int64_t layer_ = 0;
   Norm attention_norm_;
   Norm mlp_norm_;
+  // Существуют только при сэндвич-нормировке Gemma 2/3/4: нормировка выхода
+  // внимания до прибавления к остатку и нормировка выхода FFN.
+  Norm post_attention_norm_;
+  Norm post_mlp_norm_;
   Attention attention_;
+  LinearAttention linear_attention_;
   Mlp mlp_;
+  MoEFeedForward moe_;
+  // Per-layer embeddings Gemma 4: вентиль, проекция обратно в d_model и
+  // пост-нормировка. Существуют только при ple_dim > 0.
+  Linear ple_inp_gate_;
+  Linear ple_proj_;
+  Norm ple_post_norm_;
+  // Обучаемый скаляр layer_output_scale (Gemma 4).
+  autograd::Var layer_output_scale_;
 };
 
 class Model {
@@ -220,7 +361,8 @@ class Model {
   autograd::Var forward(const std::vector<int32_t>& ids, int64_t batch,
                         int64_t seq, int64_t position_offset = 0,
                         KvCache* cache = nullptr,
-                        ForwardStats* stats = nullptr) const;
+                        ForwardStats* stats = nullptr,
+                        std::vector<autograd::Var>* moe_aux_losses = nullptr) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).
@@ -249,13 +391,84 @@ class Model {
   // Вплавляет все адаптеры в базовые веса.
   void merge_lora();
 
+  // Обновляет aux-loss-free balance bias всех MoE-слоёв по статистике
+  // последнего forward (шаг обучения).
+  void update_moe_balance_bias();
+
  private:
+  // Входные эмбеддинги и tied-логиты: при embedding_rank > 0 используют
+  // факторизацию token_embedding_ (vocab×rank) @ embedding_proj_ (rank×d).
+  autograd::Var token_embeddings(const std::vector<int32_t>& ids) const;
+  autograd::Var tied_output_logits(const autograd::Var& hidden) const;
+  autograd::Var event_memory_forward(const autograd::Var& hidden,
+                                     int64_t position_offset,
+                                     KvCache* cache) const;
+  autograd::Var segment_forward(const autograd::Var& hidden,
+                                KvCache* cache) const;
+  autograd::Var phasor_forward(const autograd::Var& hidden,
+                               int64_t position_offset,
+                               KvCache* cache) const;
+  autograd::Var hyper_forward(const autograd::Var& hidden,
+                              KvCache* cache) const;
+  autograd::Var branch_forward(const autograd::Var& hidden) const;
+  autograd::Var register_forward(const autograd::Var& hidden,
+                                 KvCache* cache) const;
+
   ModelConfig config_;
   autograd::Var token_embedding_;
+  autograd::Var embedding_proj_;  // только при embedding_rank > 0
   autograd::Var position_embedding_;  // только при обучаемых позициях
+  // Gemma 4 PLE: таблица (vocab, n_layers * ple_dim), проекция скрытого
+  // состояния в неё и общая нормировка проекции.
+  autograd::Var per_layer_embedding_;
+  Linear per_layer_model_proj_;
+  autograd::Var per_layer_proj_norm_;
   std::vector<Block> blocks_;
   Norm final_norm_;
   Linear lm_head_;  // не используется при связанных эмбеддингах
+  // Cross-layer memory bus (существует при config_.cross_memory_rank > 0).
+  Linear cross_memory_write_;
+  Linear cross_memory_query_;
+  Linear cross_memory_out_;
+  autograd::Var cross_memory_gate_;
+  // Surprise-gated event memory (event_memory_rank > 0).
+  Linear event_memory_key_;
+  Linear event_memory_value_;
+  Linear event_memory_query_;
+  Linear event_memory_out_;
+  autograd::Var event_memory_read_gate_;
+  // Динамическая иерархическая сегментация (segment_rank > 0).
+  Linear segment_fine_gate_;
+  Linear segment_coarse_gate_;
+  Linear segment_down_;
+  Linear segment_up_;
+  autograd::Var segment_read_gate_;
+  // Phasor/interference attention (phasor_rank > 0).
+  Linear phasor_q_;
+  Linear phasor_k_;
+  Linear phasor_v_;
+  Linear phasor_out_;
+  autograd::Var phasor_read_gate_;
+  // Context-to-weights hypernet (hyper_rank > 0).
+  Linear hyper_net_;
+  Linear hyper_key_;
+  Linear hyper_up_;
+  autograd::Var hyper_read_gate_;
+  // Latent what-if branching (branch_count > 0).
+  Linear branch_proj_;
+  Linear branch_mix_;
+  Linear branch_arbiter_;
+  Linear branch_up_;
+  autograd::Var branch_read_gate_;
+  // Differentiable register file (register_count > 0).
+  Linear register_in_;
+  Linear register_gate_;
+  Linear register_out_;
+  autograd::Var register_read_gate_;
+  // DeepSeek-V3 MTP (существует при config_.mtp_depth > 0).
+  autograd::Var mtp_h_norm_;
+  autograd::Var mtp_e_norm_;
+  Linear mtp_proj_;
 };
 
 }  // namespace nn

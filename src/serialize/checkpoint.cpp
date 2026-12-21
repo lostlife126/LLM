@@ -12,7 +12,27 @@ namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 const uint32_t kVersion =
-    4;  // 2 — развилки, 3 — QK-норма и z-loss, 4 — дропаут
+    22;  // 2 — развилки, 3 — QK-норма и z-loss, 4 — дропаут,
+         // 5 — архитектурные поля Gemma 1/2/3,
+         // 6 — механизмы Gemma 4 (PLE, shared KV, per-layer массивы, rope_freqs),
+         // 7 — attention_bias (Qwen2/Qwen2.5),
+         // 8 — mlp_bias и rope_scaling (linear/yarn/llama3),
+         // 9 — Qwen3.5 (гибридные слои, параметры Gated DeltaNet, partial RoPE,
+         //     выходной гейт внимания),
+         // 10 — Tessera (per-layer RoPE theta/partial RoPE, явная карта shared KV
+         //      и low-rank поправки shared KV),
+         // 11 — DeepSeek MLA (mla_kv_rank, mla_rope_dim),
+         // 12 — DeepSeekMoE (routed/shared эксперты, scoring/balance),
+         // 13 — DeepSeek-V3 MTP (mtp_depth, mtp_loss_weight),
+         // 14 — aux-loss-free bias-балансировка MoE (moe_balance_bias_gamma),
+         // 15 — низкоранговые tied-эмбеддинги (embedding_rank),
+         // 16 — cross-layer memory bus (rank/source/target),
+         // 17 — surprise-gated event memory (rank/layer),
+         // 18 — dynamic hierarchical segmentation (rank/layer),
+         // 19 — phasor attention (rank/layer),
+         // 20 — context-to-weights hypernet (rank/layer),
+         // 21 — latent what-if branching (count/rank/layer),
+         // 22 — differentiable register file (count/rank/layer)
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -66,6 +86,125 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<uint8_t>(file, config.qk_norm ? 1 : 0);
   write_pod<float>(file, config.z_loss_coef);
   write_pod<float>(file, config.dropout);
+  // Версия 5: параметры архитектур Gemma 1/2/3.
+  write_pod<int64_t>(file, config.head_dim_override);
+  write_pod<uint8_t>(file, config.scale_embeddings ? 1 : 0);
+  write_pod<uint8_t>(file, config.sandwich_norm ? 1 : 0);
+  write_pod<float>(file, config.attn_logit_softcapping);
+  write_pod<float>(file, config.final_logit_softcapping);
+  write_pod<int64_t>(file, config.sliding_window);
+  write_pod<int64_t>(file, config.sliding_window_pattern);
+  write_pod<float>(file, config.rope_local_theta);
+  write_pod<float>(file, config.attn_scale_scalar);
+  // Версия 6: механизмы Gemma 4.
+  write_pod<int64_t>(file, config.shared_kv_layers);
+  write_pod<int64_t>(file, config.ple_dim);
+  write_pod<uint8_t>(file, config.v_norm ? 1 : 0);
+  write_pod<uint8_t>(file, config.layer_output_scale ? 1 : 0);
+  write_pod<uint32_t>(file,
+                      static_cast<uint32_t>(config.layer_head_dim.size()));
+  for (std::size_t i = 0; i < config.layer_head_dim.size(); ++i) {
+    write_pod<int64_t>(file, config.layer_head_dim[i]);
+  }
+  write_pod<uint32_t>(file,
+                      static_cast<uint32_t>(config.layer_ffn_hidden.size()));
+  for (std::size_t i = 0; i < config.layer_ffn_hidden.size(); ++i) {
+    write_pod<int64_t>(file, config.layer_ffn_hidden[i]);
+  }
+  write_pod<uint32_t>(file,
+                      static_cast<uint32_t>(config.layer_sliding.size()));
+  for (std::size_t i = 0; i < config.layer_sliding.size(); ++i) {
+    write_pod<uint8_t>(file, config.layer_sliding[i]);
+  }
+  write_pod<uint32_t>(file, static_cast<uint32_t>(config.rope_freqs.size()));
+  for (std::size_t i = 0; i < config.rope_freqs.size(); ++i) {
+    write_pod<float>(file, config.rope_freqs[i]);
+  }
+  // Версия 7: свободные члены проекций внимания (Qwen2/Qwen2.5).
+  write_pod<uint8_t>(file, config.attention_bias ? 1 : 0);
+  // Версия 8: свободные члены FFN и масштабирование RoPE.
+  write_pod<uint8_t>(file, config.mlp_bias ? 1 : 0);
+  write_pod<uint8_t>(file, static_cast<uint8_t>(config.rope_scaling));
+  write_pod<float>(file, config.rope_scaling_factor);
+  write_pod<int64_t>(file, config.rope_scaling_original_max);
+  write_pod<float>(file, config.rope_beta_fast);
+  write_pod<float>(file, config.rope_beta_slow);
+  write_pod<float>(file, config.rope_low_freq_factor);
+  write_pod<float>(file, config.rope_high_freq_factor);
+  write_pod<float>(file, config.rope_attention_factor);
+  // Версия 9: Qwen3.5.
+  write_pod<int64_t>(file, config.full_attention_interval);
+  write_pod<uint32_t>(
+      file, static_cast<uint32_t>(config.layer_linear_attention.size()));
+  for (std::size_t i = 0; i < config.layer_linear_attention.size(); ++i) {
+    write_pod<uint8_t>(file, config.layer_linear_attention[i]);
+  }
+  write_pod<int64_t>(file, config.linear_conv_kernel);
+  write_pod<int64_t>(file, config.linear_key_head_dim);
+  write_pod<int64_t>(file, config.linear_value_head_dim);
+  write_pod<int64_t>(file, config.linear_num_key_heads);
+  write_pod<int64_t>(file, config.linear_num_value_heads);
+  write_pod<int64_t>(file, config.partial_rope_dim);
+  write_pod<uint8_t>(file, config.attn_output_gate ? 1 : 0);
+  // Версия 10: Tessera.
+  write_pod<uint32_t>(file,
+                      static_cast<uint32_t>(config.layer_rope_theta.size()));
+  for (std::size_t i = 0; i < config.layer_rope_theta.size(); ++i) {
+    write_pod<float>(file, config.layer_rope_theta[i]);
+  }
+  write_pod<uint32_t>(
+      file, static_cast<uint32_t>(config.layer_partial_rope_dim.size()));
+  for (std::size_t i = 0; i < config.layer_partial_rope_dim.size(); ++i) {
+    write_pod<int64_t>(file, config.layer_partial_rope_dim[i]);
+  }
+  write_pod<uint32_t>(file,
+                      static_cast<uint32_t>(config.layer_kv_sources.size()));
+  for (std::size_t i = 0; i < config.layer_kv_sources.size(); ++i) {
+    write_pod<int64_t>(file, config.layer_kv_sources[i]);
+  }
+  write_pod<int64_t>(file, config.shared_kv_rank);
+  // Версия 11: DeepSeek MLA.
+  write_pod<int64_t>(file, config.mla_kv_rank);
+  write_pod<int64_t>(file, config.mla_rope_dim);
+  // Версия 12: DeepSeekMoE.
+  write_pod<int64_t>(file, config.n_routed_experts);
+  write_pod<int64_t>(file, config.top_k_experts);
+  write_pod<int64_t>(file, config.n_shared_experts);
+  write_pod<int64_t>(file, config.moe_ffn_hidden);
+  write_pod<uint8_t>(file, config.moe_sigmoid_score ? 1 : 0);
+  write_pod<float>(file, config.moe_aux_loss_coef);
+  write_pod<float>(file, config.moe_routed_scale);
+  // Версия 13: DeepSeek-V3 MTP.
+  write_pod<int64_t>(file, config.mtp_depth);
+  write_pod<float>(file, config.mtp_loss_weight);
+  // Версия 14: aux-loss-free bias-балансировка MoE.
+  write_pod<float>(file, config.moe_balance_bias_gamma);
+  // Версия 15: низкоранговые tied-эмбеддинги.
+  write_pod<int64_t>(file, config.embedding_rank);
+  // Версия 16: cross-layer memory bus.
+  write_pod<int64_t>(file, config.cross_memory_rank);
+  write_pod<int64_t>(file, config.cross_memory_source_layer);
+  write_pod<int64_t>(file, config.cross_memory_target_layer);
+  // Версия 17: surprise-gated event memory.
+  write_pod<int64_t>(file, config.event_memory_rank);
+  write_pod<int64_t>(file, config.event_memory_layer);
+  // Версия 18: динамическая иерархическая сегментация.
+  write_pod<int64_t>(file, config.segment_rank);
+  write_pod<int64_t>(file, config.segment_layer);
+  // Версия 19: phasor attention.
+  write_pod<int64_t>(file, config.phasor_rank);
+  write_pod<int64_t>(file, config.phasor_layer);
+  // Версия 20: context-to-weights hypernet.
+  write_pod<int64_t>(file, config.hyper_rank);
+  write_pod<int64_t>(file, config.hyper_layer);
+  // Версия 21: latent what-if branching.
+  write_pod<int64_t>(file, config.branch_count);
+  write_pod<int64_t>(file, config.branch_rank);
+  write_pod<int64_t>(file, config.branch_layer);
+  // Версия 22: дифференцируемая регистровая машина.
+  write_pod<int64_t>(file, config.register_count);
+  write_pod<int64_t>(file, config.register_rank);
+  write_pod<int64_t>(file, config.register_layer);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -101,6 +240,162 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     // Дропаут на веса не влияет вовсе — он существует только при обучении, —
     // поэтому старые чекпоинты читаются с нулём и остаются правильными.
     config.dropout = read_pod<float>(file, path);
+  }
+  if (version >= 5) {
+    config.head_dim_override = read_pod<int64_t>(file, path);
+    config.scale_embeddings = read_pod<uint8_t>(file, path) != 0;
+    config.sandwich_norm = read_pod<uint8_t>(file, path) != 0;
+    config.attn_logit_softcapping = read_pod<float>(file, path);
+    config.final_logit_softcapping = read_pod<float>(file, path);
+    config.sliding_window = read_pod<int64_t>(file, path);
+    config.sliding_window_pattern = read_pod<int64_t>(file, path);
+    config.rope_local_theta = read_pod<float>(file, path);
+    config.attn_scale_scalar = read_pod<float>(file, path);
+  }
+  if (version >= 6) {
+    config.shared_kv_layers = read_pod<int64_t>(file, path);
+    config.ple_dim = read_pod<int64_t>(file, path);
+    config.v_norm = read_pod<uint8_t>(file, path) != 0;
+    config.layer_output_scale = read_pod<uint8_t>(file, path) != 0;
+    const uint32_t head_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(head_count < (1u << 20),
+                  "неправдоподобная длина layer_head_dim в " << path);
+    config.layer_head_dim.resize(head_count);
+    for (uint32_t i = 0; i < head_count; ++i) {
+      config.layer_head_dim[i] = read_pod<int64_t>(file, path);
+    }
+    const uint32_t ffn_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(ffn_count < (1u << 20),
+                  "неправдоподобная длина layer_ffn_hidden в " << path);
+    config.layer_ffn_hidden.resize(ffn_count);
+    for (uint32_t i = 0; i < ffn_count; ++i) {
+      config.layer_ffn_hidden[i] = read_pod<int64_t>(file, path);
+    }
+    const uint32_t sliding_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(sliding_count < (1u << 20),
+                  "неправдоподобная длина layer_sliding в " << path);
+    config.layer_sliding.resize(sliding_count);
+    for (uint32_t i = 0; i < sliding_count; ++i) {
+      config.layer_sliding[i] = read_pod<uint8_t>(file, path);
+    }
+    const uint32_t freqs_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(freqs_count < (1u << 20),
+                  "неправдоподобная длина rope_freqs в " << path);
+    config.rope_freqs.resize(freqs_count);
+    for (uint32_t i = 0; i < freqs_count; ++i) {
+      config.rope_freqs[i] = read_pod<float>(file, path);
+    }
+  }
+  if (version >= 7) {
+    config.attention_bias = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 8) {
+    config.mlp_bias = read_pod<uint8_t>(file, path) != 0;
+    const uint8_t scaling = read_pod<uint8_t>(file, path);
+    LLM_CHECK_MSG(scaling <= 3, "неизвестный вид rope_scaling в " << path);
+    config.rope_scaling = static_cast<nn::ModelConfig::RopeScalingKind>(scaling);
+    config.rope_scaling_factor = read_pod<float>(file, path);
+    config.rope_scaling_original_max = read_pod<int64_t>(file, path);
+    config.rope_beta_fast = read_pod<float>(file, path);
+    config.rope_beta_slow = read_pod<float>(file, path);
+    config.rope_low_freq_factor = read_pod<float>(file, path);
+    config.rope_high_freq_factor = read_pod<float>(file, path);
+    config.rope_attention_factor = read_pod<float>(file, path);
+  }
+  if (version >= 9) {
+    config.full_attention_interval = read_pod<int64_t>(file, path);
+    const uint32_t linear_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(linear_count < (1u << 20),
+                  "неправдоподобная длина layer_linear_attention в " << path);
+    config.layer_linear_attention.resize(linear_count);
+    for (uint32_t i = 0; i < linear_count; ++i) {
+      config.layer_linear_attention[i] = read_pod<uint8_t>(file, path);
+    }
+    config.linear_conv_kernel = read_pod<int64_t>(file, path);
+    config.linear_key_head_dim = read_pod<int64_t>(file, path);
+    config.linear_value_head_dim = read_pod<int64_t>(file, path);
+    config.linear_num_key_heads = read_pod<int64_t>(file, path);
+    config.linear_num_value_heads = read_pod<int64_t>(file, path);
+    config.partial_rope_dim = read_pod<int64_t>(file, path);
+    config.attn_output_gate = read_pod<uint8_t>(file, path) != 0;
+  }
+  if (version >= 10) {
+    const uint32_t rope_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(rope_count < (1u << 20),
+                  "неправдоподобная длина layer_rope_theta в " << path);
+    config.layer_rope_theta.resize(rope_count);
+    for (uint32_t i = 0; i < rope_count; ++i) {
+      config.layer_rope_theta[i] = read_pod<float>(file, path);
+    }
+    const uint32_t partial_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(partial_count < (1u << 20),
+                  "неправдоподобная длина layer_partial_rope_dim в " << path);
+    config.layer_partial_rope_dim.resize(partial_count);
+    for (uint32_t i = 0; i < partial_count; ++i) {
+      config.layer_partial_rope_dim[i] = read_pod<int64_t>(file, path);
+    }
+    const uint32_t kv_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(kv_count < (1u << 20),
+                  "неправдоподобная длина layer_kv_sources в " << path);
+    config.layer_kv_sources.resize(kv_count);
+    for (uint32_t i = 0; i < kv_count; ++i) {
+      config.layer_kv_sources[i] = read_pod<int64_t>(file, path);
+    }
+    config.shared_kv_rank = read_pod<int64_t>(file, path);
+  }
+  if (version >= 11) {
+    config.mla_kv_rank = read_pod<int64_t>(file, path);
+    config.mla_rope_dim = read_pod<int64_t>(file, path);
+  }
+  if (version >= 12) {
+    config.n_routed_experts = read_pod<int64_t>(file, path);
+    config.top_k_experts = read_pod<int64_t>(file, path);
+    config.n_shared_experts = read_pod<int64_t>(file, path);
+    config.moe_ffn_hidden = read_pod<int64_t>(file, path);
+    config.moe_sigmoid_score = read_pod<uint8_t>(file, path) != 0;
+    config.moe_aux_loss_coef = read_pod<float>(file, path);
+    config.moe_routed_scale = read_pod<float>(file, path);
+  }
+  if (version >= 13) {
+    config.mtp_depth = read_pod<int64_t>(file, path);
+    config.mtp_loss_weight = read_pod<float>(file, path);
+  }
+  if (version >= 14) {
+    config.moe_balance_bias_gamma = read_pod<float>(file, path);
+  }
+  if (version >= 15) {
+    config.embedding_rank = read_pod<int64_t>(file, path);
+  }
+  if (version >= 16) {
+    config.cross_memory_rank = read_pod<int64_t>(file, path);
+    config.cross_memory_source_layer = read_pod<int64_t>(file, path);
+    config.cross_memory_target_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 17) {
+    config.event_memory_rank = read_pod<int64_t>(file, path);
+    config.event_memory_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 18) {
+    config.segment_rank = read_pod<int64_t>(file, path);
+    config.segment_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 19) {
+    config.phasor_rank = read_pod<int64_t>(file, path);
+    config.phasor_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 20) {
+    config.hyper_rank = read_pod<int64_t>(file, path);
+    config.hyper_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 21) {
+    config.branch_count = read_pod<int64_t>(file, path);
+    config.branch_rank = read_pod<int64_t>(file, path);
+    config.branch_layer = read_pod<int64_t>(file, path);
+  }
+  if (version >= 22) {
+    config.register_count = read_pod<int64_t>(file, path);
+    config.register_rank = read_pod<int64_t>(file, path);
+    config.register_layer = read_pod<int64_t>(file, path);
   }
   config.validate();
   return config;

@@ -20,6 +20,16 @@ const char kGpt4Pattern[] =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| "
     "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+// Qwen2/Qwen3: как GPT-4, но цифра всегда берётся по одной (\p{N}).
+const char kQwenPattern[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| "
+    "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+// Qwen3.5: то же, но комбинирующие метки \p{M} — часть буквенного куска.
+const char kQwen35Pattern[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
+    "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 bool is_space(uint32_t code) {
   // \s в этих выражениях — пробельные символы Unicode. Для наших задач
   // достаточно набора ASCII плюс неразрывный пробел и пробелы из блока
@@ -164,40 +174,50 @@ std::size_t match_gpt2(StrView text, std::size_t at) {
   return 0;
 }
 
-std::size_t match_gpt4(StrView text, std::size_t at) {
+std::size_t match_gpt4_like(StrView text, std::size_t at, int max_digits,
+                            bool with_marks) {
   const std::size_t contraction = match_contraction(text, at, true);
   if (contraction != 0) {
     return contraction;
   }
+  const auto letter_like = [with_marks](uint32_t code) {
+    return is_unicode_letter(code) ||
+           (with_marks && is_unicode_mark(code));
+  };
+  const auto other_like = [with_marks](uint32_t code) {
+    return !is_space(code) && !is_unicode_letter(code) &&
+           !is_unicode_number(code) &&
+           !(with_marks && is_unicode_mark(code));
+  };
 
   const Utf8Char first = decode_utf8(text.data() + at, text.size() - at);
 
   // [^\r\n\p{L}\p{N}]?\p{L}+ — необязательный один символ, не перевод строки
   // и не буква с цифрой, затем буквы. Отличие от GPT-2 существенное: сюда
   // попадает не только пробел, но и, например, открывающая скобка перед
-  // словом.
+  // словом. У Qwen3.5 буквенный кусок включает и комбинирующие метки (\p{M}).
   {
     const bool skippable = !is_newline(first.code) &&
                            !is_unicode_letter(first.code) &&
                            !is_unicode_number(first.code);
     if (skippable) {
       const std::size_t after = at + static_cast<std::size_t>(first.bytes);
-      const std::size_t letters = run_end(text, after, is_unicode_letter);
+      const std::size_t letters = run_end(text, after, letter_like);
       if (letters > after) {
         return letters - at;
       }
     }
-    const std::size_t letters = run_end(text, at, is_unicode_letter);
+    const std::size_t letters = run_end(text, at, letter_like);
     if (letters > at) {
       return letters - at;
     }
   }
 
-  // \p{N}{1,3} — не больше трёх цифр подряд.
+  // \p{N}{1,3} у GPT-4 или \p{N} у Qwen — не больше max_digits цифр подряд.
   {
     std::size_t position = at;
     int taken = 0;
-    while (position < text.size() && taken < 3) {
+    while (position < text.size() && taken < max_digits) {
       const Utf8Char ch =
           decode_utf8(text.data() + position, text.size() - position);
       if (!is_unicode_number(ch.code)) {
@@ -215,7 +235,7 @@ std::size_t match_gpt4(StrView text, std::size_t at) {
   {
     const std::size_t after_space =
         first.code == ' ' ? at + static_cast<std::size_t>(first.bytes) : at;
-    const std::size_t others = run_end(text, after_space, is_other);
+    const std::size_t others = run_end(text, after_space, other_like);
     if (others > after_space) {
       const std::size_t newlines = run_end(text, others, is_newline);
       return newlines - at;
@@ -252,14 +272,73 @@ std::size_t match_gpt4(StrView text, std::size_t at) {
   return 0;
 }
 
+bool is_bpe_space_byte(unsigned char byte) {
+  return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' ||
+         byte == '\v' || byte == '\f';
+}
+
+bool is_bpe_letter_byte(unsigned char byte) {
+  return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+         byte >= 0x80;
+}
+
+bool is_bpe_digit_byte(unsigned char byte) {
+  return byte >= '0' && byte <= '9';
+}
+
+// Правило нашего Bpe: повторяет Bpe::pre_tokenize один в один, но от
+// произвольной позиции. Возвращает длину очередного куска.
+std::size_t match_llm_bpe(StrView text, std::size_t at) {
+  const std::size_t size = text.size();
+  std::size_t index = at;
+
+  // Ведущий пробел забираем только если за ним идёт не пробел: иначе это
+  // отступ или перевод строки, и он образует свой кусок.
+  if (text[index] == ' ' && index + 1 < size &&
+      !is_bpe_space_byte(static_cast<unsigned char>(text[index + 1]))) {
+    ++index;
+  }
+
+  const unsigned char head = static_cast<unsigned char>(text[index]);
+  if (is_bpe_letter_byte(head)) {
+    while (index < size &&
+           is_bpe_letter_byte(static_cast<unsigned char>(text[index]))) {
+      ++index;
+    }
+  } else if (is_bpe_digit_byte(head)) {
+    while (index < size &&
+           is_bpe_digit_byte(static_cast<unsigned char>(text[index]))) {
+      ++index;
+    }
+  } else if (is_bpe_space_byte(head)) {
+    while (index < size &&
+           is_bpe_space_byte(static_cast<unsigned char>(text[index]))) {
+      ++index;
+    }
+  } else {
+    ++index;  // одиночный знак препинания
+  }
+  return index - at;
+}
+
 }  // namespace
 
 std::vector<StrView> pretokenize(StrView text, PretokenizeRule rule) {
   std::vector<StrView> out;
   std::size_t at = 0;
   while (at < text.size()) {
-    std::size_t length = rule == PretokenizeRule::kGpt2 ? match_gpt2(text, at)
-                                                        : match_gpt4(text, at);
+    std::size_t length = 0;
+    if (rule == PretokenizeRule::kGpt2) {
+      length = match_gpt2(text, at);
+    } else if (rule == PretokenizeRule::kGpt4) {
+      length = match_gpt4_like(text, at, 3, false);
+    } else if (rule == PretokenizeRule::kQwen2) {
+      length = match_gpt4_like(text, at, 1, false);
+    } else if (rule == PretokenizeRule::kQwen35) {
+      length = match_gpt4_like(text, at, 1, true);
+    } else {
+      length = match_llm_bpe(text, at);
+    }
     if (length == 0) {
       // Ни одно правило не подошло. В обоих образцах последняя ветвь — \s+,
       // и не подойти она может только на непробельном символе, который при
@@ -285,11 +364,31 @@ bool recognize_pretokenizer(const std::string& pattern, PretokenizeRule* rule) {
     *rule = PretokenizeRule::kGpt4;
     return true;
   }
+  if (pattern == kQwenPattern) {
+    *rule = PretokenizeRule::kQwen2;
+    return true;
+  }
+  if (pattern == kQwen35Pattern) {
+    *rule = PretokenizeRule::kQwen35;
+    return true;
+  }
   return false;
 }
 
 const char* pretokenizer_pattern(PretokenizeRule rule) {
-  return rule == PretokenizeRule::kGpt2 ? kGpt2Pattern : kGpt4Pattern;
+  if (rule == PretokenizeRule::kGpt2) {
+    return kGpt2Pattern;
+  }
+  if (rule == PretokenizeRule::kGpt4) {
+    return kGpt4Pattern;
+  }
+  if (rule == PretokenizeRule::kQwen2) {
+    return kQwenPattern;
+  }
+  if (rule == PretokenizeRule::kQwen35) {
+    return kQwen35Pattern;
+  }
+  return "(правило llm-bpe: ведущий пробел + буквы/цифры/пробелы или знак)";
 }
 
 }  // namespace llm

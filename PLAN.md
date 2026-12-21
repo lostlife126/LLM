@@ -1,0 +1,1663 @@
+# План: этап 1 (K-кванты и тесты) и этап 2 (Gemma 4) — ВЫПОЛНЕНО
+
+## Этап 1. Закрыть долги по Gemma 1–3 — ВЫПОЛНЕНО
+
+- [x] K-кванты в квантованном раннере `infer/gguf_runner.*`:
+      Q2_K, Q3_K, Q4_K, Q5_K, Q8_K (кроме уже поддержанных F32, F16,
+      Q4_0, Q8_0, Q6_K): деквант суперблока 256 на лету для умножения
+      вектора на матрицу и для чтения строки таблицы эмбеддингов.
+- [x] Синтетический тест K-квантов в `GgufRunner`: GGUF с сырыми блоками
+      Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K → логиты раннера против float32-модели,
+      собранной через `gguf.cpp`-девант (`import_gguf_weights`).
+- [x] Тест скользящего окна в `GgufRunner`: последовательность длиннее окна
+      (`pos >= sliding_window`), логиты раннера против float32-`nn::Model`.
+- [x] `ctest`: 33/33 наборов проходили после этапа 1 (сейчас 34/34 с
+      `ChatTemplate`).
+
+## Этап 2. Gemma 4 (текстовый MVP + полный цикл модели) — ВЫПОЛНЕНО
+
+### Инференс, токенизатор, метаданные, шаблон чата
+
+- [x] Скачать и разобрать метаданные `gemma4:e2b` (Ollama): 35 слоёв,
+      `d_model=1536`, головы 8/1, SWA head_dim 256 / global 512, FFN
+      6144/12288, PLE `ple_dim=256`, shared KV 20 слоёв, partial RoPE
+      (`rope_freqs`), `layer_output_scale`, softcap 30, Q4_K/Q6_K/BF16,
+      токенизатор `gemma4` (tokens/merges/token_type).
+- [x] Токенизатор `gemma4` в `HfTokenizer::from_gguf_gemma4` и
+      `tokenizer_from_gguf`; сверен с HF-токенизатором `gemma-4-E2B`
+      (17/17 тестовых строк).
+- [x] Полный разбор `general.architecture="gemma4"` в `read_gguf_config`:
+      массивы `head_dim` (SWA/global) и FFN, массив шаблона окна,
+      `shared_kv_layers`, `ple_dim`, `v_norm`, `layer_output_scale`,
+      `rope_freqs.weight`; `gguf_info --config` на реальной `gemma4:e2b`
+      показывает `per_layer_head_dim per_layer_ffn shared_kv=20 ple=256
+      v_norm layer_scale rope_freqs=256`, параметров 4 628 569 379.
+- [x] Квантованный раннер `infer/gguf_runner.*`: BF16, PLE, shared KV
+      (слои 15..34 читают KV слоёв 13/14), разные `head_dim` SWA/global,
+      частичный RoPE по `rope_freqs`, RMSNorm без веса для V, нормы без `+1`,
+      масштаб внимания 1.0, `layer_output_scale`, финальный softcap 30,
+      массив `sliding_window_pattern`, массив `feed_forward_length`.
+- [x] Шаблон чата `tokenizer/chat_template.*`: чтение `tokenizer.chat_template`
+      из GGUF (строка или массив), распознавание и сборка канонических
+      форматов Gemma 1/2/3 и Gemma 4 (обрезка пробелов, `assistant -> model`,
+      системное сообщение, `strip_thinking`, `add_generation_prompt`);
+      неизвестный шаблон — отказ с подсказкой `--raw`. В `gguf_generate`
+      добавлены `--system`, печать типа шаблона и стоп-токены Gemma 4.
+      Тесты: `ChatTemplate` (6) и `GgufImport.ReadsChatTemplateFromMetadata`.
+
+### Модель, чекпоинт, импорт/экспорт GGUF, обучение
+
+- [x] `ModelConfig` и чекпоинт v6: `layer_head_dim`, `layer_ffn_hidden`,
+      `layer_sliding`, `shared_kv_layers`, `ple_dim`, `v_norm`,
+      `layer_output_scale`, `rope_freqs`; помощники `layer_*_at`,
+      `layer_has_kv`, `layer_kv_source`; валидация, подсчёт параметров,
+      сравнение конфигураций; пресет `ModelConfig::gemma4()` (`ple_dim=32`,
+      10 слоёв с шаблоном `[локальный×4, глобальный]`, shared KV 5 слоёв,
+      частичный RoPE). Чекпоинты v1–v5 по-прежнему читаются.
+- [x] `nn::Model`: PLE (таблица per-layer эмбеддингов, проекция, нормировка
+      с `eps * d_model` и масштабом `1/sqrt(2)`), shared KV (обучение — через
+      состояния слоёв в прямом проходе, генерация — через KV-кэш с
+      `KvCache::read`), per-layer `head_dim` и FFN, V-норма без веса,
+      `layer_output_scale`, частичный RoPE (`ops::rope`/`autograd::rope` с
+      множителями частот), масштаб внимания 1.0, softcap 30, обычный RMSNorm.
+      KV-кэш хранит разную `head_dim` по слоям.
+- [x] Импорт/экспорт GGUF для Gemma 4: `import_gguf_weights` переносит PLE,
+      shared KV (неиспользуемые K/V shared-слоёв помечаются использованными),
+      per-layer матрицы и `layer_output_scale`, нормы без сдвига; 
+      `export_gguf_model` пишет архитектуру `gemma4`, массивы FFN и шаблона
+      окна, `key_length_swa`/`value_length_swa`, PLE, `rope_freqs`,
+      `layer_output_scale`; для собственной модели словарь остаётся
+      `.bpe`/`tokenizer.ggml.model="gpt2"`.
+- [x] Синтетические тесты Gemma 4 против float32-`nn::Model`:
+      `GgufExport.ExportsGemmaFamiliesRoundTrip` для `gemma4` в F32/F16/Q8_0/
+      Q4_0 (конфигурация, веса, токенизатор, `GgufGemmaRunner` против
+      float32-`Model`), `Model.GemmaPresetsAreConsistentAndRun`,
+      `Model.Gemma4ForwardMatchesKvCache`,
+      `Train.Gemma4PresetTrainsAndCheckpoints` (переобучение батча и
+      чекпоинт v6). Тест `Train.ReadsOlderCheckpointFormat` обновлён под
+      вычитание полей v6.
+- [x] `ctest`: 34/34 набора проходят (Debug, чистая пересборка).
+
+### Реальные запуски
+
+- [x] `gemma4:e2b` с шаблоном чата из GGUF на «привет» (окно 128, release):
+      ответ «Привет! Чем я могу тебе помочь сегодня? 😊», затравка 11 токенов
+      за 15.992 с, 10 токенов за 8.454 с (~845.4 мс/токен, 1.18 ток/с), всего
+      24.447 с, остановка по `<turn|>` (id 106); пиковый рабочий набор
+      1605.4 МБ, частная память 235.2 МБ.
+- [x] Без шаблона (raw prompt) та же модель отвечала по-арабски: 3 токена
+      затравки за 5.776 с, 16 токенов за 12.547 с.
+- [x] Регрессия `gemma3:270m`: шаблон Gemma 1/2/3 распознан, ответ
+      «Здравствуйте! Чем я могу вам помочь?».
+
+### Ограничения и что осталось за рамками
+
+- Полный импорт реальной `gemma4:e2b` в float32-`.llmw` на этой машине
+  невозможен по памяти: 4.63 млрд параметров (~18.5 ГБ float32, одна
+  PLE-таблица ~2.35 млрд параметров ≈ 9.4 ГБ). Реальная модель запускается
+  квантованным раннером; `nn::Model`, импорт/экспорт и обучение проверены на
+  синтетических Gemma 4.
+- HuggingFace config/import/export для Gemma 4 не добавлялись: поддержаны
+  GGUF и собственный чекпоинт `.llmw` v6 (`import_hf` по-прежнему для Gemma
+  1–3).
+- Чат-шаблон: только канонические шаблоны Gemma 1–4; произвольный Jinja2,
+  инструменты и thinking-каналы Gemma 4 не интерпретируются.
+- Экспорт собственной Gemma 4 пишет `.bpe` как GGUF `gpt2` (не SentencePiece
+  Gemma 4); реальный `gemma4:e2b` использует свой токенизатор `gemma4`.
+- Проверена только `gemma4:e2b`; остальные размеры Gemma 4 не скачивались.
+
+## Этап 3. Qwen (Qwen2/Qwen2.5/Qwen3 dense) — ВЫПОЛНЕНО (MoE и VL — нет)
+
+### Сделано (Qwen2/Qwen2.5 и Qwen3 dense, полный цикл)
+
+- [x] `ModelConfig::qwen2()`/`qwen3()` и `train`/`by_name` (`qwen2.5` —
+      синоним `qwen2`). Qwen2/Qwen2.5: SwiGLU, RMSNorm, RoPE, GQA, bias у
+      q/k/v (`attention_bias`), без QK-нормы. Qwen3: SwiGLU, QK-норма по
+      `head_dim`, `head_dim_override`. Чекпоинт v7 (добавлен `attention_bias`,
+      v1–v6 читаются).
+- [x] `Linear` с необязательным bias (нулевая инициализация, broadcast
+      `autograd::add` с корректным `reduce_to_shape` в обратном проходе,
+      заморозка и параметры); `Attention` создаёт bias у query/key/value при
+      `attention_bias`.
+- [x] `hf_config`/`hf_import`/экспорт: `model_type="qwen2"` и `"qwen3"`.
+      Qwen2: `attention_bias=true` (поле в config.json может отсутствовать),
+      `sliding_window` при `use_sliding_window=false` игнорируется; отказ на
+      `attention_bias=false` (для qwen2), `mlp_bias`, `rope_scaling`,
+      `use_sliding_window=true`, MoE-поля. Импорт/экспорт bias q/k/v
+      (`halves_to_pairs_heads`/`pairs_to_halves_heads` для q/k, v напрямую).
+      Qwen3: `head_dim`, `qk_norm`, `q_norm`/`k_norm` через
+      `halves_to_pairs`/`pairs_to_halves`. `hf_config_json` пишет канонический
+      `qwen2`/`qwen3`-конфиг.
+- [x] Токенизатор: правило предтокенизации `kQwen2` (`\p{N}` вместо
+      `\p{N}{1,3}`) в `pretokenize.*` и `HfTokenizer::parse`; `normalizer: NFC`
+      распознаётся (составленный текст проходит, разложенные символы
+      отвергаются); `tokenizer_from_gguf` учитывает `tokenizer.ggml.pre`
+      (`qwen2`/`qwen3`), спецтокены Qwen берутся из `tokens`/`token_type`.
+- [x] `ChatTemplate`: распознавание и рендер ChatML (system/developer →
+      system, user/assistant, `<|im_start|>…<|im_end|>`), `ChatTemplate::chatml()`
+      как шаблон по умолчанию для `qwen2`/`qwen3` (в т.ч. при отсутствии
+      `tokenizer.chat_template`); `gguf_generate` добавляет стоп-токены
+      `<|im_end|>` и `<|endoftext|>`; `--system` работает с ChatML.
+- [x] GGUF: `read_gguf_config`/`import_gguf_weights`/`export_gguf_model`
+      для `qwen2`/`qwen3`. Qwen2/Qwen2.5: SwiGLU, `attention_bias` по
+      наличию `attn_q.bias`, bias-тензоры `attn_q/k/v.bias`, без QK-нормы;
+      Qwen3: QK-норма без сдвига `+1`, `q_norm`/`k_norm`, `head_dim` из
+      `attention.key_length` или формы `attn_q.weight`. Q/K и q/k bias — в
+      половинках NEOX, v bias — напрямую. `gguf_runner` — общий проход для
+      Qwen: SwiGLU/silu, RoPE по половинкам, QK-норма (Qwen3), добавление
+      bias q/k/v (Qwen2/2.5), без масштаба эмбеддингов, BF16-эмбеддинги.
+- [x] Тесты: `Hf.ReadsQwen2Config`, `Hf.Qwen2RejectsUnsupported`,
+      `Hf.Qwen2RoundTripThroughForeignLayout`, `Hf.ReadsQwen3Config`,
+      `Hf.Qwen3RejectsUnsupported`, `Hf.Qwen3RoundTripThroughForeignLayout`,
+      `Pretokenize.*Qwen*`, `ChatTemplate.RendersChatML`,
+      `HfTokenizer.RecognizesQwenSplitWithNfcNormalizer`,
+      `Model.Qwen2PresetIsConsistentAndRuns`, `Model.Qwen2ForwardMatchesKvCache`,
+      `Model.Qwen3PresetIsConsistentAndRuns`, `Model.Qwen3ForwardMatchesKvCache`,
+      `GgufImport.ReadsQwen2ConfigWithBias`,
+      `GgufImport.ReadsQwen3ConfigAndTokenizerRule`,
+      `GgufExport.ExportsGemmaFamiliesRoundTrip` (семейства `qwen2` и `qwen3`,
+      F32/F16/Q8_0/Q4_0, раннер против float32-`nn::Model`),
+      `Train.Qwen2PresetTrainsAndCheckpoints`,
+      `Train.Qwen3PresetTrainsAndCheckpoints`.
+- [x] `ctest`: 34/34 набора проходят (Debug, чистая пересборка).
+
+### Реальная проверка Qwen3-0.6B
+
+- [x] Скачан `Qwen/Qwen3-0.6B-GGUF` `Qwen3-0.6B-Q8_0.gguf` (639 МБ,
+      `general.architecture="qwen3"`, `tokenizer.ggml.pre="qwen2"`).
+      `gguf_info --config 128`: `norm=rms/pre pos=rope ffn_kind=swiglu
+      head_dim_override=128 qk_norm tied params=596049920`.
+- [x] Раскладка сверена с HF `model.safetensors`: Q/K в GGUF совпадают с
+      HF напрямую (`direct_mae=0.000217` при Q8_0 против `0.0336` у
+      переставленных соседних пар), `q_norm`/`k_norm` — напрямую
+      (`max_err=0`). То есть llama.cpp хранит Qwen3 в половинках (NEOX), и
+      импорт/раннер используют `halves_to_pairs`/RoPE по половинкам.
+- [x] Токенизатор из GGUF сверен с HF `tokenizer.json` (`tokenizers
+      0.23.3`): 13/13 однострочных примеров, строка с переводом строки и
+      ChatML-промпт дали те же id.
+- [x] Реальная генерация (release, окно 512, жадный выбор) на «привет»:
+      `<think>…</think>\n\nПривет! Как можно помочь? 😊`; затравка 11 токенов
+      за 0.935 с (11.77 ток/с), 122 токена за 7.808 с (64.0 мс/ток,
+      15.62 ток/с), всего 8.743 с, остановка по `<|im_end|>` (151645);
+      пиковый рабочий набор 802.9 МБ, частная память 198.9 МБ.
+
+### Реальная проверка Qwen2.5-0.5B
+
+- [x] Скачан `Qwen/Qwen2.5-0.5B-Instruct-GGUF`
+      `qwen2.5-0.5b-instruct-q8_0.gguf` (644 МБ,
+      `general.architecture="qwen2"`, 24 слоя, d_model=896, головы 14/2,
+      head_dim=64, ffn=4864, bias у q/k/v, `output.weight` отдельный,
+      `tokenizer.ggml.pre="qwen2"`). `gguf_info --config 128`:
+      `norm=rms/pre pos=rope ffn_kind=swiglu attn_bias untied
+      params=630167424`.
+- [x] Раскладка сверена с HF `model.safetensors`: `attn_q/k/v.bias`
+      совпадают с HF напрямую (`max_err=0`), Q/K-веса — в половинках
+      (`direct_mae=0.0158` против `0.0518` у перестановки). Импорт
+      переставляет Q/K и q/k bias по головам, v bias и раннер используют
+      напрямую.
+- [x] Реальная генерация (release, окно 512, жадный выбор) на «привет»:
+      «Привет! Как я могу помочь вам сегодня?»; затравка 11 токенов за
+      0.699 с (15.74 ток/с), 13 токенов за 0.419 с (32.2 мс/ток,
+      31.01 ток/с), всего 1.118 с, остановка по `<|im_end|>` (151645);
+      пиковый рабочий набор 599.4 МБ, частная память 98.7 МБ.
+
+### Гигиена тестов
+
+- [x] Временные файлы в GGUF-тестах удаляются через RAII `llm::testing::TempFile`
+      (`tests/testing.h`), а не ручным `std::remove` в конце теста: при падении
+      проверки файл больше не остаётся в рабочем каталоге. Удалены 80 накопившихся
+      `test_*.gguf` (19.3 МБ); `ctest` 34/34, после прогонов остатков нет.
+      В `.gitignore` добавлены `.vs/` и `test_*.{gguf,llmw,safetensors,bpe}`.
+
+### Закрытые мелкие долги Qwen2 (после этапа 3)
+
+- [x] Скользящее окно Qwen2: `use_sliding_window=true`, `sliding_window`,
+      `max_window_layers`/`layer_types` в `hf_config`; локальные слои —
+      суффикс `[max_window_layers, n)`; модель/KV-кэш/раннер уже умели
+      `layer_sliding`; HF-экспорт пишет `use_sliding_window`/`sliding_window`/
+      `max_window_layers`; GGUF-экспорт окна Qwen2 по-прежнему отвергается.
+- [x] `mlp_bias`: поле `ModelConfig`, bias у `Mlp` gate/up/down, подсчёт
+      параметров, HF-импорт/экспорт (`mlp.*_proj.bias`), GGUF
+      (`ffn_{gate,up,down}.bias`, определяется по наличию
+      `blk.0.ffn_gate.bias`), раннер, чекпоинт v8.
+- [x] `rope_scaling`: `linear`, `yarn` (с `beta_fast/beta_slow`,
+      `attention_factor`, `mscale/mscale_all_dim`), `llama3`
+      (`low/high_freq_factor`): разбор `config.json`, делители частот в
+      `ModelConfig::rope_scaling_divisors`, модель (`Attention`), GGUF
+      metadata `*.rope.scaling.*` (linear/yarn), раннер; прочие виды — отказ.
+- [x] Чекпоинт v8 (v1–v7 читаются): `mlp_bias` и поля `rope_scaling`.
+- [x] Тесты: `Hf.Qwen2DebtsRoundTripThroughForeignLayout`,
+      `GgufExport.ExportsQwenWithMlpBiasAndRopeScaling` (F32/Q8_0, linear/yarn,
+      раннер против float32-модели), обновлены `Hf.Qwen2RejectsUnsupported`/
+      `Qwen3RejectsUnsupported`/`RejectsWhatWeCannotRepresent`, `ctest` 34/34.
+
+### Этап 4. Qwen3.5 (текстовый GGUF-инференс) — ВЫПОЛНЕНО (MTP, vision, nn::Model — нет)
+
+- [x] Разобраны `config.json` `Qwen/Qwen3.5-0.8B`/`4B` и заголовок GGUF
+      `unsloth/Qwen3.5-0.8B-GGUF` `Qwen3.5-0.8B-Q8_0.gguf` (только HTTP Range,
+      без скачивания весов).
+- [x] Это **не dense-трансформер**, а гибрид + мультимодальная обёртка:
+      `model_type="qwen3_5"`, архитектура `Qwen3_5ForConditionalGeneration`
+      (текст — `text_config`, `model_type="qwen3_5_text"`), в GGUF
+      `general.architecture="qwen35"`; vision-башня вынесена в отдельный
+      `mmproj-*.gguf`, MTP — в отдельные `mtp-*.gguf`.
+- [x] Текст (пример 0.8B, 24 слоя, d_model=1024, vocab=248320,
+      `tokenizer.ggml.pre="qwen35"`, `eos_token_id=248046` в GGUF): шаблон
+      слоёв `[linear_attention ×3, full_attention]` (`full_attention_interval=4`),
+      у 18 linear-слоёв тензоры `attn_qkv` (q/k/v), `attn_gate` (выходной гейт),
+      `ssm_conv1d` (kernel=4), `ssm_alpha`/`ssm_beta`/`ssm_dt.bias`/`ssm_a`
+      (time_step_rank=16, ssm_a — 16), `ssm_norm` (state_size=128), `ssm_out`;
+      у 6 full-слоёв — `attn_q` (4096 = 2048 query + 2048 выходной гейт),
+      `attn_k`/`attn_v` (GQA 8/2, head_dim 256), `attn_q_norm`/`attn_k_norm`,
+      `attn_output`, без `attn_gate`; norms `attn_norm` + `post_attention_norm`;
+      partial RoPE (`rope.dimension_count=64` из 256) + mRoPE-секции,
+      `rope.freq_base=1e7`; эмбеддинги связанные (`output.weight` нет).
+- [x] Токенизатор Qwen3.5: новое правило `PretokenizeRule::kQwen35` —
+      `pretokenize_regex` из `tokenizer_config.json` (`[\p{L}\p{M}]+`,
+      исключение `\p{M}` из «прочих»), таблица `is_unicode_mark` (290
+      диапазонов, Unicode 13.0.0; буквы/цифры сохранены из Unicode 14.0.0),
+      узнавание в `HfTokenizer::parse`, приём `tokenizer.ggml.pre="qwen35"` в
+      `gguf_import`; тесты `Pretokenize.Qwen35KeepsCombiningMarksWithLetters`,
+      `GgufImport.AcceptsQwen35TokenizerRule`.
+- [x] `read_gguf_config`: архитектура `qwen35`, поля `full_attention_interval`,
+      `ssm.{conv_kernel,group_count,inner_size,state_size,time_step_rank}`,
+      `rope.dimension_count`; `GgufConfig` хранит их отдельно (гибрид не
+      описывается `ModelConfig`).
+- [x] Квантованный раннер `gguf_runner`: ветка `qwen35` — необязательный
+      `qwen35.attention.recurrent_layers` (явные флаги recurrent-слоёв) и
+      `ssm_conv1d` в F32/F16/BF16; Gated DeltaNet (conv1d kernel=4 по времени с состоянием, L2-норма q/k по
+      головам, `beta=sigmoid`, `gate=softplus(alpha+dt)*ssm_a`, рекуррентное
+      состояние `[S_v,S_v]` на голову, `decay=exp(gate)`, выход `*1/sqrt(S_v)`,
+      gated RMSNorm `ssm_norm * silu(z)`, `ssm_out`), full-attention слои
+      (GQA, QK-норма, partial RoPE 64 из 256 по половинкам NEOX/IMROPE,
+      output gate sigmoid на голову, `attn_output`), общая схема слоя
+      (RMSNorm → attention → residual → `post_attention_norm` → SwiGLU FFN →
+      residual), tied `token_embd` как LM head; `reset()` очищает conv/SSM
+      состояния.
+- [x] Синтетический тест `GgufRunner.RunsQwen35HybridModel`: 2 слоя
+      (Gated DeltaNet + full attention), явный `attention.recurrent_layers`
+      `[true, false]`, `ssm_conv1d` в F16, проверка метаданных, конечности
+      логитов и детерминизма после `reset()`.
+- [x] `HfTokenizer.RecognizesQwen35SplitWithMarks`: узнавание regex Qwen3.5
+      (`\p{L}\p{M}`) в `pre_tokenizer`/`Split` и кодирование/декодирование.
+- [x] Qwen1.5 GGUF: fallback правила `kQwen2` по `general.architecture`
+      `qwen2`/`qwen3` при отсутствии `tokenizer.ggml.pre` (старые GGUF);
+      тест `GgufImport.AcceptsOldQwenTokenizerWithoutPre`; реальная проверка
+      `Qwen/Qwen1.5-0.5B-Chat-GGUF` `qwen1_5-0_5b-chat-q8_0.gguf` (664.6 МБ,
+      24 слоя, d_model=1024, головы 16/16, head_dim=64, ffn=2816, bias q/k/v,
+      `output.weight` отдельный): `gguf_info --config 128` →
+      `vocab=151936 ... attn_bias untied params=619570176`; ChatML «привет» →
+      «Привет! Как я могу помочь вам сегодня?», затравка 11 токенов за 0.511 с
+      (21.54 ток/с), 13 токенов за 0.721 с (55.5 мс/ток, 18.03 ток/с), всего
+      1.232 с, стоп 151645; модель удалена.
+- [x] Реальная проверка `unsloth/Qwen3.5-0.8B-GGUF`
+      `Qwen3.5-0.8B-Q8_0.gguf` (774.2 МБ, 24 слоя, d_model=1024, головы 8/2,
+      head_dim=256, ffn=3584, `general.architecture="qwen35"`): `--raw`
+      «привет» → 3 токена затравки, 24 токена за 1.570 с (15.28 ток/с),
+      связное продолжение «…я хочу создать сайт для продажи товаров…»;
+      с шаблоном ChatML из GGUF (распознан как `ChatML (Qwen)`) — 11 токенов
+      затравки за 0.808 с, 8 токенов за 0.685 с (11.69 ток/с), ответ
+      начинается с `<think>`. Модель после проверки удалена.
+
+### Что осталось — план работ
+
+#### Qwen3.5: полный цикл (текстовый GGUF-инференс уже сделан)
+
+- [x] `nn::Model` / `ModelConfig`: гибридные слои (Gated DeltaNet +
+      full attention), partial RoPE, output gate, QK-норма, инициализация и
+      подсчёт параметров, флаги `layer_linear_attention`; пресет `qwen35`,
+      тесты `Model.Qwen35PresetRunsAndMatchesKvCache`,
+      `Hf.Qwen35RoundTripThroughForeignLayout`,
+      `GgufExport.ExportsQwen35RoundTrip`,
+      `Train.Qwen35PresetTrainsAndCheckpoints`,
+      `Lora.Qwen35FreezeAndMergeKeepLogits`.
+- [x] Чекпоинт v9: поля Qwen3.5 (типы слоёв, SSM-параметры, `rope_dim`,
+      output gate), чтение старых v1–v8; `Train.ReadsOlderCheckpointFormat`
+      обновлён под v9.
+- [x] HF `config.json` / `hf_import` / `hf_config_json`: `model_type="qwen3_5"`
+      и `qwen3_5_text`, `text_config`, GDN-тензоры, центрированные RMSNorm
+      (`1 + w`), частичный RoPE и выходной гейт; круговой тест проходит.
+- [x] `import_gguf_weights` и `export_gguf_model` для `qwen35`: bias/веса
+      GDN, `ssm_a` ↔ `A_log`, conv1d, partial RoPE, output gate, recurrent
+      layers; `GgufExport.ExportsQwen35RoundTrip` (F32/Q8_0, tied/untied)
+      сверяет float32-модель с квантованным раннером.
+- [x] Пресет `qwen35` в `train`, LoRA/заморозка, тесты обучения и чекпоинта.
+- [x] Рекуррентный KV/state-кэш для GDN в `nn::Model` (история conv1d +
+      состояние на голову) и тест совпадения пошагового прохода с полным,
+      включая `reset()`.
+- [x] Untied `output.weight` у `qwen35` проверен в
+      `GgufExport.ExportsQwen35RoundTrip`.
+- [ ] Отдельный тест BF16-варианта `ssm_conv1d` (код раннера поддержан, F16
+      проверен синтетикой) и повторный реальный прогон `Qwen3.5-0.8B-Q8_0`
+      после последних правок раннера (`recurrent_layers`, F16-conv).
+- [x] Валидация `qwen35.attention.value_length == attention.key_length`
+      (общая проверка `read_gguf_config`) и чтение/проверка
+      `qwen35.rope.dimension_sections` (сумма секций равна `rope_dim / 2`).
+- [ ] MTP-слои (`mtp-*.gguf`), vision (`mmproj-*`) и мультимодальный mRoPE — не
+      реализованы (вне текстового MVP).
+
+#### Qwen2 / Qwen2.5
+
+- [x] Экспорт включённого скользящего окна (`use_sliding_window=true`,
+      `layer_sliding`) в GGUF: `qwen2.attention.sliding_window` +
+      `attention.sliding_window_pattern` (bool-массив);
+      `GgufExport.ExportsQwen2SlidingWindow` сверяет с раннером.
+- [x] GGUF-импорт Qwen2 со скользящим окном меньше контекста: массив флагов,
+      `attention.max_window_layers` или суффикс по умолчанию 28;
+      `GgufImport.ReadsQwen2SlidingWindowWithPatternAndMaxWindow`.
+- [x] `rope_scaling` типа `llama3` в GGUF: `rope.scaling.type="llama3"`,
+      factor/original_context_length и (при отличии от 1/4) low/high
+      freq factor; покрыто круговым тестом Qwen2.
+
+#### Qwen1.5
+
+- [ ] Проверить реальный HF-путь (`config.json` + `model.safetensors`: bias
+      q/k/v, tied/untied). GGUF-инференс `Qwen1.5-0.5B-Chat-Q8_0` уже проверен.
+
+#### Токенизатор, чат и формат
+
+- [ ] Произвольный Jinja2 и инструменты/tools; управление thinking-режимом
+      (`<think>`; сейчас только `--raw`/свой промпт); vision-шаблон Qwen3.5 не
+      интерпретируется.
+- [ ] Экспорт собственной Qwen-модели пишет `.bpe` как GGUF `gpt2`/`llm-bpe`, а
+      не как Qwen-словарь (`qwen2`), который используют реальные Qwen-модели.
+- [ ] NFC-таблицы: метки из Unicode 13.0.0, буквы/цифры из 14.0.0 (при желании
+      перегенерировать всё на одной версии); полная NFC уже работает.
+- [ ] `rope_scaling` видов `dynamic`/`longrope`/`mrope`/`su` не поддержан — только
+      отказ.
+- [ ] MoE (Qwen2MoE/Qwen3MoE), Qwen3-Next и не-Qwen3.5 гибриды,
+      мультимодальные Qwen (VL/Audio/Omni) — вне рамок.
+
+#### Проверки
+
+- [ ] Другие размеры и кванты Qwen (кроме проверенных `Qwen3-0.6B-Q8_0`,
+      `Qwen2.5-0.5B-Instruct-Q8_0`, `Qwen3.5-0.8B-Q8_0`,
+      `Qwen1.5-0.5B-Chat-Q8_0`); пиковое потребление памяти Qwen3.5 и Qwen1.5 не
+      замерялось.
+
+## Проект собственной архитектуры с нуля: что взять из Gemma и Qwen
+
+Статус: **базовое ядро Tessera и его варианты внедрены в код** (см. раздел 7
+ниже и `README.md`). Тяжёлые опциональные этапы — кольцевой KV-кэш/banded
+attention, факторизованная PLE/MoE, MTP и мультимодальность — остаются
+отдельными следующими этапами. Это набор правил для собственного
+decoder-only трансформера: dense-база, которую можно обучать и запускать
+локально/квантованно, с запасом на длинный контекст. Классическая схема
+сохраняется как каркас: эмбеддинги → позиционное кодирование → слои
+«внимание + FFN» с остаточными связями → финальная нормировка → выходная
+проекция → выбор токена. Меняется только то, что доказало пользу и не ломает
+ядро.
+
+Внедрено в `ModelConfig`/`nn::Model`:
+- `ModelConfig::tessera()` — dense-база: pre-norm RMSNorm, SwiGLU (GeGLU
+  переключается через `ffn`), RoPE `theta=1e6`, GQA 2:1, QK-норма, явный
+  `head_dim=32`, tied embeddings, без bias/softcap; V-норма была включена в
+  первых референсных прогонах, но отключена по итогам `01_vnorm_off`
+  (`results/tessera_progress/`, доступна через `v_norm=true`);
+- `tessera_long()` — 5 локальных + 1 глобальный слой, окна, `layer_rope_theta`
+  по слоям (10k/1M), частичный RoPE у глобального слоя, `layer_output_scale`,
+  `sandwich_norm` (компактный champion, 362 438 параметров; `08`);
+- `tessera_hybrid()` — Gated DeltaNet 3:1 + полное внимание, partial RoPE,
+  output gate (229 948; без изменений);
+- `tessera_shared()` — явная карта `layer_kv_sources`, обучаемая low-rank
+  поправка к заимствованным K/V (`shared_kv_rank`) и `sandwich_norm`
+  (331 584 параметра; `09`);
+- `tessera_wide()` — wide-версия `tessera_long` (`d_model=128`,
+  `ffn_hidden=352`; 1 240 582 параметра; `11_wide_long_sandwich`);
+- `tessera_wide_hd64()` — `tessera_wide` с `head_dim=64` (1 535 878
+  параметров; паритет с `gemma3` 1 535 872; `12_wide_long_hd64`);
+- чекпоинт v10 (старые v1–v9 читаются), пресеты в `train`, тесты `Model` и
+  `Train`; полный `ctest` — 34/34.
+
+### Карта источников
+
+| Источник | Беру | Не беру в ядро |
+|---|---|---|
+| **Gemma 1–4** | GeGLU (как опцию), QK-норму, отдельный `head_dim`, гибрид local/global, две частоты RoPE, V-норму, `layer_output_scale`, частичный RoPE, идею перераспределения ширины по слоям, PLE/shared KV — только после переработки | Gemma-RMSNorm `(1+w)`, масштаб эмбеддингов `sqrt(d)` по умолчанию, attention-softcap, сэндвич-нормы по умолчанию, сырую PLE-таблицу, жёсткую формулу shared KV |
+| **Qwen (1.5/2.5/3/3.5)** | SwiGLU, стандартный RMSNorm, RoPE с `theta=1e6`, `rope_scaling`, GQA, QK-норму, отдельный `head_dim`, output gate, Gated DeltaNet (после переработки), правила токенизатора (цифры по одной, `\p{M}`), ChatML/thinking — как уровень шаблона и обучения, а не ядра | q/k/v-bias и mlp-bias по умолчанию, экстремальный GQA 7:1, принудительный `<think>`, сырой GDN-цикл по токенам в продакшене, словарь 248k без необходимости, MoE/MTP/vision в базовый текстовый трансформер |
+| **Классика** | Остаточные связи, causal mask, scaled dot-product attention, FFN, embedding + lm_head | Post-LN и LayerNorm с bias — заменяю на pre-norm RMSNorm |
+
+### 1. Что добавляется в точности (1:1)
+
+- [ ] **Pre-norm + финальный RMSNorm без bias** (Qwen2/3/3.5, Gemma 4).
+      Обычный RMSNorm с прямым весом, вес инициализируется единицей. Дёшево,
+      стабильно, стандартно для квантования. Финальная нормировка — прямо
+      перед `lm_head`.
+- [ ] **SwiGLU как основной FFN** (Qwen2/Qwen3/Qwen3.5). Три матрицы, вентиль
+      через SiLU, ширина FFN около `8/3 d_model` с округлением до кратного 32.
+      GeGLU из Gemma — переключаемая опция для абляций, но оба одновременно не
+      нужны: это взаимозаменяемые GLU-варианты, а не два разных механизма.
+- [ ] **RoPE с базой `theta=1e6`** (Qwen2/3, Gemma 3/4). Позиция без обучаемой
+      таблицы, длинный контекст без переобучения с нуля. `1e4` — разумный
+      дефолт для короткого контекста, `1e6` даёт запас.
+- [ ] **GQA с умеренным соотношением** (Qwen2.5/Qwen3, Gemma): 2:1–4:1 голов
+      запросов к головам KV. Прямой выигрыш по KV-кэшу и K/V-проекциям без
+      такого падения специализации голов, как у MQA или 7:1.
+- [ ] **QK-норма по `head_dim`** (Gemma 3/4, Qwen3/3.5). RMSNorm на Q и K перед
+      скалярным произведением, по вектору длины `head_dim`. Два маленьких
+      вектора на слой, зато внимание не насыщается, softmax не схлопывается,
+      обучение и низкая точность устойчивее. Лучшая замена softcap.
+- [ ] **Явный `head_dim`, не равный `d_model / n_heads`** (Gemma 3/4,
+      Qwen3/3.5). В конфиге отдельно задаются `head_dim`, `n_heads`,
+      `n_kv_heads`. Позволяет держать голову 128/256 независимо от ширины
+      модели.
+- [ ] **V-норма без веса** (Gemma 4) — дешёвый стабилизатор: RMSNorm на values
+      по `head_dim` без обучаемых параметров. Если абляция покажет потерю
+      масштаба V, добавить один обучаемый скаляр на голову/слой.
+- [ ] **Связанные эмбеддинги для небольших моделей** (Qwen3, Gemma):
+      `tie_embeddings` по умолчанию включён примерно до 1B; для больших —
+      отдельный `lm_head` и конфигом.
+- [ ] **Токенизаторные правила Qwen**: byte-level BPE, цифры режутся по одной,
+      буквы с комбинирующими знаками не рвутся (`\p{L}\p{M}`), byte-fallback.
+      Это не архитектура слоя, но для арифметики, точного копирования чисел и
+      многоязычности влияет на ответ не меньше внимания. Размер словаря
+      выбирается по бюджету, а не копируется 248k автоматически.
+
+### 2. Что добавляется, но немного изменяется
+
+- [ ] **GeGLU из Gemma** — не как второй параллельный FFN, а как переключатель
+      `ffn_kind` рядом со SwiGLU. Полезен для воспроизведения Gemma и честных
+      абляций «GELU-вентиль vs SiLU-вентиль», но два набора кернелов в ядре
+      не нужны.
+- [ ] **Две частоты RoPE из Gemma 3/4** — вместо жёсткой пары «локальные 10k /
+      глобальные 1M» таблица `rope_theta` по слоям. Тот же механизм покрывает
+      обычную модель (везде `1e6`) и гибрид с локальными слоями (`1e4`
+      локально, `1e6/1e7` глобально). `rope_scaling` (`linear`, `yarn`,
+      `llama3`) — конфигурационная опция для расширения контекста.
+- [ ] **Гибрид local/global из Gemma 2/3/4** — идея берётся, но явным массивом
+      `layer_sliding`/окон, а не периодической формулой `(i+1) % pattern`.
+      Для своей модели выбирать, сколько слоёв локальные и какие именно, по
+      замерам. Обязательное условие — кольцевой KV-кэш на окно и
+      оконное/banded-внимание; иначе окно только маскирует, но не экономит
+      вычисления.
+- [ ] **Частичный RoPE** (Gemma 4 `rope_freqs`, Qwen3.5 `partial_rope_dim`) —
+      параметр «доля повёрнутых пар» по слоям/головам, а не жёсткие 64 из 256.
+      По умолчанию 0 (полный RoPE), включать для глобальных слоёв после
+      абляции: часть каналов работает как «контентные», без позиционной фазы,
+      это помогает длинному контексту, но не доказано для всех задач.
+- [ ] **Output gate из Qwen3.5** — опционально и только на полных слоях
+      внимания: `q_proj` выдаёт query и сигмоидный гейт на голову, результат
+      умножается на `sigmoid(gate)`. Плюс — избирательность головы к контексту;
+      минус — Q-проекция удваивается по параметрам. Не в первой версии, а
+      после абляции на конкретном размере.
+- [ ] **GQA** — доля KV-голов выбирается по размеру модели, а не копируются
+      экстремальные 14/2 у Qwen2.5-0.5B или 16/8 у Qwen3-0.6B. Для общего
+      случая 2:1–4:1; 7:1 и MQA — только если железо и задача требуют
+      минимального KV-кэша.
+- [ ] **`layer_output_scale` из Gemma 4** — опциональный обучаемый скаляр
+      инициализации 1 на слой (или поканальный LayerScale) для моделей глубже
+      ~24 слоёв: почти ничего не стоит и позволяет оптимизатору управлять
+      вкладом слоя; в короткой модели польза незаметна.
+- [ ] **Разные `head_dim`/FFN по слоям (Gemma 4)** — сначала НЕ закладывать
+      жёсткий шаблон «локальные узкие, глобальные широкие». Начинать с
+      равномерной ширины; массивы `layer_head_dim`/`layer_ffn_hidden` держать в
+      конфиге и включать асимметрию только после замера чувствительности
+      слоёв.
+- [ ] **Большой словарь Qwen/Gemma** — сжатие текста берётся, но размер
+      выбирается по бюджету памяти: 64k–128k для общего случая, 150k–250k
+      только при сильной многоязычной нагрузке и с учётом того, что таблица
+      эмбеддингов при `tied` всё равно занимает `vocab × d_model` (у
+      Qwen3.5-0.8B это ~39% параметров).
+- [ ] **ChatML/thinking-режим Qwen** — не механизм трансформера, а шаблон +
+      пост-обучение. В ядро не зашивать. Если продукту нужно явное
+      рассуждение — включать на уровне шаблона/обучения с управляемым бюджетом
+      токенов, а не заставлять модель думать над каждым «привет».
+
+### 3. Что добавляется только после серьёзной переработки
+
+- [ ] **Shared KV из Gemma 4.** В оригинале последние 20 из 35 слоёв просто
+      читают KV слоёв 13/14. Это отлично для памяти, но у поздних слоёв
+      пропадает собственная K/V-проекция (меньше независимых «взглядов» на
+      контекст), а формула «суффикс берёт from-2/from-1» жёсткая.
+      **Переработка:** явная карта `layer_kv_source[]`, группы по 2–4 слоя,
+      только часть слоёв (например, последняя треть), плюс маленькая обучаемая
+      low-rank поправка к заимствованным K/V или отдельная проекция для Q.
+      Управляемый компромисс памяти и специализации, а не копирование
+      топологии E2B.
+- [ ] **PLE из Gemma 4.** Идея «ёмкость в lookup-таблице, а не в плотных
+      матрицах» сильная, но сырая таблица `vocab × n_layers × ple_dim` — это
+      гигабайты памяти: у E2B её доля ~2.35 млрд параметров из 4.63 млрд,
+      только в float32 ~9.4 ГБ.
+      **Переработка:** факторизация (низкоранговая/иерархическая таблица),
+      общие блоки между слоями + маленькие per-layer поправки, квантованное
+      хранение и чтение только нужных строк, либо условный top-k выбор. И
+      только если целевая платформа — устройство с быстрым хранилищем и
+      ограниченным compute. Для обычной dense-модели эту роль лучше закрывает
+      **MoE/условный FFN**: тот же принцип «много хранимых параметров, мало
+      активных», но через маршрутизацию.
+- [ ] **Gated DeltaNet и гибрид 3:1 из Qwen3.5.** Механизм перспективный:
+      conv1d kernel=4 + SiLU, L2-норма Q/K, группы key/value-голов,
+      `beta=sigmoid`, `alpha=softplus(alpha_pre + dt_bias)`, затухание
+      `exp(-alpha*exp(A_log))`, delta-rule обновление состояния `S`, выход
+      `/sqrt(kd)`, gated RMSNorm `rms_norm(out) * SiLU(z)`. Даёт O(1) состояние
+      на токен и линейную стоимость длинного контекста, delta-rule умеет
+      перезаписывать ассоциации, а не только накапливать.
+      **Почему не сразу:** нужен chunked-parallel scan для обучения/prefill
+      (последовательный цикл по токенам медленный), fused-кернелы для
+      conv/L2/gated norm, аккуратная точность рекуррентного состояния (`S`
+      чувствительно к fp16/bf16), и вопрос точного извлечения редких фактов из
+      длинного текста — фиксированное состояние всё сжимает.
+      **Переработка:** сначала опциональный тип слоя с эталонной и чанковой
+      версией, проверка на 1/4 и 1/2 слоёв против гибрида «окно + глобальные
+      слои», и только потом 3:1 или 4:1 как основная архитектура. Полное
+      внимание оставлять в каждом 3–5-м слое как якоря точного retrieval.
+- [ ] **MoE и Qwen3-Next.** В проекте не реализованы; с нуля не начинать
+      dense-модель сразу с MoE. **Переработка:** после стабильной dense-базы —
+      sparse FFN с маршрутизатором, load-balancing loss, экспертами и бюджетом
+      активных параметров. Отдельный этап.
+- [ ] **MTP (multi-token prediction).** Полезен для ускорения декодирования,
+      но это отдельная голова, отдельный этап обучения и отдельный
+      формат/чекпоинт. **Переработка:** опциональная вспомогательная голова
+      после обучения базовой модели; в рантайме — только если нужен
+      speculative/draft-режим. Не часть прямого прохода.
+- [ ] **Мультимодальность, vision `mmproj`, mRoPE.** В текстовое ядро не
+      тащить: vision-башня и проектор — отдельный модуль, mRoPE — отдельная
+      схема позиций для мультимодальных токенов. В базовом текстовом
+      трансформере это только усложнит всё.
+
+### 4. Что вряд ли бы добавилось или под вопросом
+
+- [ ] **Сэндвич-нормы Gemma 2/3/4.** Четыре нормы на слой добавляют
+      стабильности, но и лишние операции/параметры. Сначала хватает pre-norm +
+      QK-нормы + опционального `layer_output_scale`; сэндвич-нормы — только
+      если на глубокой модели (>32 слоёв) по `residual_rms` видно, что
+      остаточный поток разгоняется и обучение нестабильно.
+- [ ] **Финальный softcap Gemma 2/4.** `tanh`-ограничение логитов может помочь
+      при низкой точности, но это костыль поверх неоткалиброванного выхода.
+      Сначала — **z-loss** (штраф на `logsumexp`, уже есть в проекте) и
+      нормальная инициализация/weight decay; softcap — как опция для
+      legacy/квантованного режима. Attention-softcap при QK-норме не нужен.
+- [ ] **Масштаб эмбеддингов `sqrt(d)` из Gemma.** С обычным RMSNorm и
+      pre-norm польза сомнительна; в Gemma он исторически связан с её
+      нормировкой `(1+w)`. Только как флаг для воспроизведения Gemma или если
+      абляция на своей модели покажет выигрыш.
+- [ ] **Bias у q/k/v и FFN (Qwen2/2.5).** Небольшая прибавка к качеству на
+      крошечных моделях и в legacy-совместимости, но лишние параметры/кернелы.
+      Qwen3 сам от них отказался; по умолчанию не добавлять, оставить опцией
+      для импорта старых чекпоинтов.
+- [ ] **Экстремальный GQA/MQA.** MQA и 7:1 — только когда память важнее
+      качества (телефон, очень маленькая модель). В общем случае — умеренное
+      GQA.
+- [ ] **Асимметрия ширины и `head_dim` по слоям (Gemma 4).** Полезно, но
+      требует эмпирического подбора. Не закладывать фиксированное «2x для
+      каждого пятого слоя»; массивы в конфиге и решение после
+      sensitivity-анализа.
+- [ ] **Огромный словарь 248k/262k.** Для сильной многоязычности — да; для
+      общего случая — скорее нет: таблица эмбеддингов съедает память и у
+      маленьких моделей составляет 25–40% параметров. Нужен баланс между
+      длиной последовательности, словарём и памятью.
+- [ ] **Очень большой `theta=1e7` и частичный RoPE без необходимости.**
+      `1e6` — хороший дефолт; `1e7` и частичный RoPE — только под конкретную
+      цель длинного контекста, с проверкой на retrieval-задачах.
+
+### 5. Что не добавляется никогда
+
+- [ ] **Gemma-RMSNorm с `(1+w)` в новые веса.** Только как адаптер
+      совместимости при импорте/экспорте Gemma-чекпоинтов. В новом ядре —
+      обычный RMSNorm: проще, стандартнее, без ловушек со сдвигом весов при
+      конвертации.
+- [ ] **Attention-softcap через `tanh`.** QK-норма решает проблему насыщения
+      внимания лучше и без потери градиента на «полках» tanh. Gemma 3 сама от
+      него отказалась.
+- [ ] **Сырая PLE-таблица `vocab × n_layers × ple_dim` как основа обычной
+      модели.** Только после факторизации/квантизации и только под конкретный
+      memory-bound сценарий; иначе это способ получить 4.6B хранимых
+      параметров ради ~2B активных.
+- [ ] **Жёстко зашитая формула shared KV «последние N слоёв берут
+      from-2/from-1».** Только явная карта и переработанная схема с
+      адаптерами; иначе поздние слои теряют собственную специализацию без
+      возможности это исправить.
+- [ ] **Принудительный `<think>`/chain-of-thought как свойство архитектуры.**
+      Рассуждение — вопрос пост-обучения и шаблона; в ядро его встраивать
+      нельзя. Иначе каждый простой запрос платит сотнями лишних токенов (как
+      в прогоне Qwen3-0.6B: 122 токена на «привет»).
+- [ ] **Vision-башня, mRoPE и мультимодальные проекторы в текстовом
+      трансформере.** Только отдельным модулем/веткой, не в базовом текстовом
+      стеке.
+- [ ] **Последовательный цикл по токенам для рекуррентного слоя в
+      продакшене.** Не архитектурный запрет, а инженерный: GDN/линейное
+      внимание в обучении и prefill должны иметь параллельную/чанковую форму;
+      наивный per-token цикл — только эталон для тестов.
+
+### 6. Итоговая сборка по классической схеме
+
+1. **Эмбеддинги**: byte-level BPE с разделением цифр и корректными
+   Unicode-метками; словарь по бюджету (64k–150k); `tie_embeddings` для
+   небольших моделей, без `sqrt(d)`-масштаба по умолчанию.
+2. **Позиция**: RoPE `theta=1e6`; при необходимости — таблица `theta` по слоям
+   (`1e4` локально / `1e6` глобально) и опциональный `rope_scaling`; partial
+   RoPE — только для глобальных слоёв после абляции.
+3. **Слой трансформера**:
+   - pre-norm RMSNorm → GQA (умеренный) + QK-норма + явный `head_dim` +
+     опционально V-норма; опционально локальное окно для части слоёв;
+   - residual;
+   - pre-norm RMSNorm → SwiGLU (GeGLU — переключатель) → residual;
+   - опционально `layer_output_scale` для глубоких моделей.
+   Без qkv/mlp-bias, без attention-softcap, без сэндвич-норм по умолчанию.
+4. **Финал**: RMSNorm → tied/untied `lm_head`; z-loss при необходимости вместо
+   финального softcap.
+5. **Продвинутые опции — отдельными этапами**: Gated DeltaNet-гибрид с
+   чанковым параллельным сканом; переработанный shared KV; факторизованная
+   PLE или MoE; MTP-голова; мультимодальность отдельной веткой.
+
+Критерий выбора простой: **в ядро идёт только то, что либо даёт прямой выигрыш
+по памяти/скорости без потери качества, либо резко стабилизирует обучение при
+копеечной цене.** Всё, что является исторической особенностью конкретной
+семьи — `(1+w)`, softcap, сырая PLE, жёсткий shared KV, принудительный think,
+— либо заменяется более общим механизмом, либо живёт в адаптере
+импорта/экспорта, а не в архитектуре новой модели.
+
+### 7. Порядок внедрения и проверки
+
+- [x] v1 (базовая dense-модель): pre-norm RMSNorm, SwiGLU, RoPE `1e6`, GQA,
+      QK-норма, явный `head_dim`, правила токенизатора, tied-эмбеддинги для
+      малых размеров. Без softcap, bias, сэндвич-норм, PLE и shared KV.
+      Реализовано в `ModelConfig::tessera()` (пресет `tessera`).
+- [ ] Абляции базовых развилок: SwiGLU vs GeGLU, GQA 2:1 vs 4:1, QK-норма vs
+      без неё, `head_dim` 64 vs 128, tied vs untied; метрики — качество,
+      активные параметры, KV-байты/токен, tok/s, пиковый RSS.
+- [~] Длинный контекст: таблица `theta` по слоям, массивы
+      `layer_sliding`/окон и partial RoPE для глобальных слоёв реализованы
+      (`tessera_long()`); кольцевой KV-кэш и banded-attention — ещё нет
+      (окно пока маскирует оценки; в GGUF-раннере оконный срез уже есть).
+      `rope_scaling` поддержан конфигом.
+- [~] Опциональные стабилизаторы: `layer_output_scale` включён в
+      `tessera_long`, output gate и `layer_head_dim`/`layer_ffn_hidden`
+      поддержаны кодом; V-норма в первых Tessera-пресетах была включена, но
+      по итогам `01_vnorm_off` (4.3201 против 4.4135) отключена по умолчанию;
+      остальные абляции — ещё нет.
+- [~] Gated DeltaNet-гибрид: `tessera_hybrid()` использует существующий
+      `LinearAttention` (3:1, partial RoPE, output gate); chunked-parallel
+      scan и fused-кернелы — ещё нет.
+- [ ] Отдельные крупные этапы: факторизованная PLE или MoE, переработанный
+      shared KV с адаптерами, MTP-голова, мультимодальная ветка (vision/mRoPE)
+      — не в базовом текстовом ядре.
+
+Контрольный принцип: ни один механизм не считается принятым, пока он не
+проверен абляцией на своей модели и не даёт выигрыш по выбранной метрике
+(качество на параметр/FLOP/байт KV/токены ответа), а не только по названию.
+
+## Первый сравнительный прогон Gemma / Qwen / Tessera на TinyShakespeare
+
+Статус: **выполнено** (один seed, 2000 шагов; результаты — промежуточные, а не
+финальные потолки).
+
+### Метрики в коде
+
+- `src/train/trainer.h/.cpp`: `TrainReport` расширен — train/validation
+  accuracy, prediction entropy, log Z, train loss first/final/best/best_step,
+  grad norm mean/max/final, update ratio mean/max/final, число срабатываний
+  grad clip, обработанные токены, шаги/с, токены/с, оценочные GFLOPS,
+  раздельные `final_train_stats` и `final_validation_stats` (residual RMS,
+  attention entropy, gate-open fraction, loss по четвертям окна).
+- `apps/train.cpp`: после обучения автоматически пишет
+  `<чекпоинт>.metrics.json` — конфиг и флаги механизмов, параметры
+  (всего/обучаемые/эмбеддинги/плотные), веса и оптимизатор в МБ, размер
+  чекпоинта, KV-байты на токен/контекст/полный аллоцированный кэш,
+  фиксированное состояние GDN, loss/perplexity/accuracy/entropy/log Z,
+  grad norm, update ratio, clip events, послойные массивы диагностики, шаги
+  достижения train loss 5/4/3.
+- Сборка и `ctest`: 34/34 passed.
+
+### Протокол
+
+- Корпус: `data/tinyshakespeare.txt` (1 115 394 байт; train 411 394 токена,
+  validation 45 711 токенов).
+- Словарь: `data/shakespeare-1024.bpe` (1024 токена).
+- Все модели: `steps=2000`, `batch=16`, `seq=64`, `seed=1234`, `dropout=0.0`,
+  `max_learning_rate=3e-4`, `warmup_steps=101`, `weight_decay=0.1`,
+  `grad_clip=1.0`, `eval_batches=8`, `diagnostics_every=200`.
+- Сборка: Release AVX2 `out/build/msvc-release-avx2/train.exe`, одна и та же
+  для всех прогонов.
+- Логи/метрики/чекпоинты: `results/tessera_runs/`;
+  сводка — `results/tessera_runs/summary.md`, `summary.csv`,
+  `generation_metrics.csv`, `samples/*.txt`, `gen_*.log`.
+
+### Результаты обучения
+
+| preset | layers | d | params | train loss | val loss | val ppl | val acc % | val entropy | sec | tok/s | GFLOPS | ctx gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gemma1 | 4 | 128 | 869504 | 3.90204 | 4.04847 | 57.310 | 19.67 | 4.2412 | 294.56 | 6952.8 | 36.27 | 0.0780 |
+| gemma2 | 4 | 128 | 870528 | 3.55331 | 3.73256 | 41.786 | 26.20 | 4.1074 | 292.07 | 7012.0 | 36.63 | 0.1040 |
+| gemma3 | 6 | 128 | 1535872 | 3.39167 | 3.60010 | 36.602 | 29.02 | 3.9267 | 590.11 | 3470.6 | 31.98 | 0.1672 |
+| gemma4 | 10 | 64 | 863754 | 3.88875 | 4.02768 | 56.131 | 23.70 | 4.5244 | 316.28 | 6475.2 | 33.56 | 0.0720 |
+| qwen2 | 4 | 64 | 214080 | 4.30508 | 4.36811 | 78.895 | 16.90 | 4.7283 | 114.75 | 17847.2 | 22.92 | 0.0571 |
+| qwen3 | 4 | 64 | 262976 | 4.25821 | 4.31711 | 74.971 | 17.84 | 4.7037 | 121.75 | 16821.1 | 26.54 | 0.0721 |
+| qwen35 | 4 | 64 | 229948 | 4.21152 | 4.30843 | 74.324 | 18.15 | 4.6684 | 401.43 | 5101.8 | 7.04 | 0.0465 |
+| tessera | 4 | 64 | 262976 | 4.37670 | 4.42649 | 83.637 | 16.46 | 4.7855 | 137.21 | 14926.5 | 23.55 | 0.0779 |
+| tessera_long | 6 | 64 | 361670 | 4.31571 | 4.37267 | 79.255 | 16.77 | 4.7314 | 166.48 | 12301.8 | 26.70 | 0.0920 |
+| tessera_shared | 6 | 64 | 330816 | 4.30919 | 4.36316 | 78.505 | 16.70 | 4.7078 | 152.15 | 13460.4 | 26.72 | 0.0934 |
+| tessera_hybrid | 4 | 64 | 229948 | 4.21298 | 4.30814 | 74.302 | 18.64 | 4.6598 | 408.84 | 5009.4 | 6.91 | 0.0504 |
+
+Дополнительно в JSON/CSV: train accuracy, overfit gap, val log Z, grad
+mean/max/final, clip events, update ratio, шаги достижения loss 5/4/3,
+послойные residual RMS / attention entropy / gate-open fraction, loss по
+четвертям окна.
+
+### Память архитектуры
+
+| preset | KV байт/токен | KV на контекст (с окнами) | Полный аллоц. KV-кэша | Linear state (batch=1) |
+|---|---:|---:|---:|---:|
+| gemma1 | 2048 | 131072 | 131072 | 0 |
+| gemma2 | 2048 | 98304 | 131072 | 0 |
+| gemma3 | 6144 | 229376 | 393216 | 0 |
+| gemma4 | 768 | 24576 | 98304 | 0 |
+| qwen2 | 1024 | 65536 | 65536 | 0 |
+| qwen3 | 2048 | 131072 | 131072 | 0 |
+| qwen35 | 512 | 32768 | 32768 | 9600 |
+| tessera | 2048 | 131072 | 131072 | 0 |
+| tessera_long | 3072 | 73728 | 196608 | 0 |
+| tessera_shared | 1024 | 65536 | 196608 | 0 |
+| tessera_hybrid | 512 | 32768 | 32768 | 9600 |
+
+### Генерация
+
+Общий промпт `ROMEO:`, 80 токенов, `t=0.5` (фактически 62 токена до
+`ctx=64`); примеры — `samples/<preset>.txt`, метрики —
+`generation_metrics.csv`. На таком коротком окне diversity по словам 0.83–0.96,
+повторение биграмм почти нулевое (у `tessera_hybrid` 0.038). Тексты пока
+«сырые» — 2000 шагов на крошечных пресетах недостаточно для читаемой
+генерации; на эти метрики смотреть как на формальность.
+
+### Наблюдения
+
+- **Gemma**: `gemma2` при почти том же числе параметров, что `gemma1`, резко
+  улучшает val loss (4.048 -> 3.733): сэндвич-нормы + softcap + окно дают
+  эффект уже на 4 слоях. `gemma3` — лучший val loss (3.600), accuracy (29.02%)
+  и context gain (0.167), но у неё больше всего параметров (1.536M) и времени
+  (590 с). `gemma4` при 10 слоях и 0.864M параметров практически догоняет
+  `gemma1` и имеет самый маленький KV-кэш среди Gemma (768 Б/токен).
+- **Qwen**: `qwen35` лучший по val loss среди Qwen (4.308), немного лучше
+  `qwen3` (4.317) и `qwen2` (4.368), при этом KV 512 Б/токен против 2048 у
+  `qwen3`; цена — линейное состояние 9600 Б и существенно более медленное
+  обучение (401 с из-за GDN).
+- **Tessera**: `tessera_hybrid` практически повторяет `qwen35`
+  (val loss 4.30814 против 4.30843, val acc 18.64% против 18.15%);
+  `tessera_long` и `tessera_shared` (6 слоёв) улучшают dense `tessera`
+  (4.373/4.363 против 4.426), причём `tessera_shared` архитектурно вдвое
+  сокращает KV/токен относительно `tessera_long` (1024 против 3072), но
+  `KvCache` пока всё равно резервирует полный кэш под все слои (196 608 Б на
+  контекст) — экономия ещё не реализована в рантайме.
+- **V-норма подозрительна на этом масштабе**: `tessera` (263k) и `qwen3`
+  (263k) почти совпадают по конфигурации, кроме `v_norm` (у Tessera включена);
+  Tessera проигрывает: val loss 4.426 против 4.317, train loss 4.377 против
+  4.258, больше градиенты и clip events. Это гипотеза для немедленной A/B-
+  проверки: V-норму в дефолт Tessera без подтверждения не ставить.
+- У **всех** моделей `best_step=2000`: за 2000 шагов они ещё не вышли на
+  плато; это сравнение при фиксированном бюджете, а не финальные потолки.
+- `grad_clip=1.0` срабатывал почти на каждом шаге у большинства моделей
+  (~1500–2000 из 2000); для следующих прогонов стоит поднять порог или
+  уменьшить lr.
+
+### Оговорки к методике
+
+- Одна seed (1234) — разброс по инициализациям не измерен; разница вроде
+  4.3081 vs 4.3084 — шум.
+- Одинаковые шаги, но разные размеры: `gemma3` 1.54M параметров против
+  0.2–0.26M у Qwen/Tessera; для «качества на параметр» нужно выравнивание.
+- Validation loss считается по `eval_batches=8` (8×16×63 = 8064 позиции
+  предсказания из 45 711 проверочных токенов ≈ 17.6%), а не по всей проверочной
+  выборке; окна одинаковы для всех моделей, но абсолютные числа шумнее.
+- Скорость/GFLOPS зависят от AVX2-сборки и общей машины; GDN-модели медленнее
+  из-за последовательного цикла по токенам — это цена реализации, не только
+  архитектуры.
+- Чекпоинты и `.resume` лежат в `results/tessera_runs/`; корпус
+  `data/tinyshakespeare.txt` скачан отдельно (в `.gitignore`).
+
+### Следующие шаги по итогам прогона
+
+> Актуальная приоритизация после 5-сидового референса — в разделе
+> «Скорректированный план работ по Tessera» в конце файла; список ниже —
+> историческая канва первых выводов.
+
+- [ ] A/B по V-норме: `tessera` с `v_norm=false` против `v_norm=true` —
+      проверить, что именно она даёт отставание от `qwen3`.
+- [~] 5 сидов для 11 моделей (Gemma/Qwen/Tessera) собраны в
+      `results/reference_5seeds/` (см. `README.md` и `summary.md`: per-seed
+      val loss, архитектура/память, verification, наблюдения); полная
+      validation-выборка (все доступные батчи, а не 8) — ещё нет.
+- [ ] Увеличить длину прогона (4000–8000 шагов или больше данных/словарь 4096),
+      чтобы увидеть переобучение и реальные различия.
+- [ ] Параметрически выровнять сравнение: `gemma3` с 4 слоями/меньшим FFN или
+      Qwen/Tessera с 6 слоями.
+- [ ] Повторить с `grad_clip` 2–5 (или меньшим lr), т.к. 1.0 слишком жёсткий.
+- [ ] Реализовать реальную экономию shared KV в `KvCache` (сейчас
+      `tessera_shared` архитектурно 1024 Б/токен, но рантайм выделяет
+      196 608 Б на контекст).
+- [ ] Для `qwen35`/`tessera_hybrid` — chunked-parallel GDN и fused-кернелы,
+      иначе на длинном контексте преимущество по памяти/асимптотике съедается
+      скоростью обучения.
+
+## Расширенная аналитика и логирование (внедрено)
+
+Статус: **выполнено**; прогоны из таблицы выше собраны предыдущей версией
+логгера (в их `metrics.json` этих полей ещё нет).
+
+### Что пишется
+
+`train` рядом с чекпоинтом создаёт:
+
+- `<чекпоинт>.metrics.json` — прежние ключи сохранены, добавлены:
+  - `run_info`: команда, timestamp, platform, compiler, build flags, CPU
+    features, потоки (`LLM_THREADS`/hardware), git commit/dirty, FNV-1a хеши
+    корпуса/словаря/конфига, `peak_rss_bytes`;
+  - `parameter_groups` (15 групп: embedding, lm_head, attention
+    query/key/value/output/norm, shared_kv_adapter, linear_attention, mlp
+    gate/up/down, norm, ple, other): параметры, grad norm (last/mean/max),
+    weight norm, `||w_final-w_initial||/||w_initial||`, update ratio;
+  - `layers`: те же групповые метрики по слоям + финальная диагностика
+    (residual RMS/max abs/kurtosis, attention entropy + min/max/median по
+    головам, dead head fraction, attention distance, sink/prev-token mass,
+    gate open/saturated fraction, shared-KV adapter delta, GDN state/alpha/
+    beta/decay/output gate);
+  - `quality`: top-5/top-10 accuracy, MRR, mean rank, ECE, Brier, bits-per-byte,
+    разброс по батчам (std/min/max/p10/p50/p90), bootstrap 95% CI, потери по
+    10/100 самым частым токенам и хвосту, потери по позициям окна;
+  - `loss`: train std/min/max/median/MAD, число и амплитуда loss-скачков,
+    среднее время восстановления, шаги/токены/секунды до validation loss 5/4/3;
+  - `dynamics`: перцентили grad norm и update ratio, доля clip-шагов, косинус
+    градиентов соседних шагов, расширенные послойные массивы train/validation;
+  - `runtime`: фазовые тайминги (forward/backward/optimizer/validation/
+    checkpoint/other), перцентили времени шага и замера, аналитическая оценка
+    FLOPs по компонентам (линейные слои, внимание, GDN) и avg GFLOPS;
+  - `validation_history`: компактная история всех замеров по шагам.
+- `<чекпоинт>.history.csv` — пошаговая история (loss, lr, grad norm/clipped/
+  cosine, update ratio, фазовые тайминги, grad norm по группам).
+- `<чекпоинт>.validation.csv` — история валидации (loss, accuracy/top-k/MRR,
+  entropy/log Z/ECE/Brier/BPB, разброс и CI по батчам, частотные бакеты,
+  четверти, позиции).
+- `<чекпоинт>.layers.csv` — послойная сводка на конце прогона.
+
+`evaluate_detailed()` в `train/trainer.cpp` считает подробные метрики по
+логитам (`model->forward`), не меняя обучение и RNG; `evaluate()` сохранён для
+совместимости. `ForwardStats` расширен по-слойной диагностикой внимания/остатка/
+вентилей/адаптеров/GDN с выравниванием индексов по номеру слоя (NaN у
+неприменимых слоёв). Добавлены ops `attention_diagnostics`, `max_absolute`,
+`kurtosis`, `saturated_fraction`, `mean_value`.
+
+### Проверка
+
+- Clean Debug build (`out/build/msvc`) и полный `ctest`: 34/34 passed.
+- Новые тесты: `Train.DetailedEvaluationReportsMetrics`,
+  `Train.RecordsDetailedHistoryAndGroupStats` (согласованность с `evaluate`,
+  разрезы, BPB, bootstrap CI, история, группы, сумма квадратов норм).
+- Smoke-прогоны `tessera`/`nano`/`tessera_hybrid` в Debug: JSON валиден,
+  NaN пишутся как `null`, CSV-файлы формируются.
+
+## Референсные 5 сидов: Gemma / Qwen / Tessera (TinyShakespeare)
+
+Статус: **выполнено** — 55 прогонов (11 моделей × 5 сидов), данные в
+`results/reference_5seeds/` (см. `README.md`, `summary.csv`,
+`summary_by_model.csv`, `summary.md`, полные лог/метрики/CSV-истории в
+`<preset>/seed_<seed>/`). Канонический md — `results/reference_5seeds/README.md`:
+там протокол, таблица архитектуры/памяти, mean ± std, **per-seed val loss**,
+блок проверки полноты (55 metrics, 0 пропусков, 2000 строк истории, 10
+замеров валидации, совпадение seed 1234 со старыми прогонами), наблюдения и
+команды воспроизведения. `summary.md` генерируется `make_summary.ps1` и
+содержит те же per-seed/архитектура/verification-блоки.
+
+Протокол: TinyShakespeare, `shakespeare-1024.bpe`, 2000 шагов, batch 16,
+seq 64, dropout 0, `eval_batches=8`, Release AVX2, 4 потока; сиды
+1234–1238; запуск по одному пресету за раз (сиды последовательно).
+
+| preset | val loss (mean ± std) | val ppl | val acc % | MRR | BPB | ctx gain | sec | tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| gemma1 | 4.0370 ± 0.0159 | 56.66 | 19.56 | 0.2973 | 2.4645 | 0.0773 | 264.8 | 7744 |
+| gemma2 | 3.7304 ± 0.0219 | 41.70 | 25.87 | 0.3591 | 2.2773 | 0.1264 | 316.6 | 6507 |
+| gemma3 | 3.5886 ± 0.0098 | 36.19 | 28.64 | 0.3856 | 2.1908 | 0.1686 | 524.0 | 3940 |
+| gemma4 | 4.0329 ± 0.0231 | 56.44 | 23.19 | 0.3259 | 2.4620 | 0.0792 | 307.6 | 6679 |
+| qwen2 | 4.3710 ± 0.0064 | 79.13 | 16.91 | 0.2612 | 2.6684 | 0.0519 | 104.1 | 19848 |
+| qwen3 | 4.3201 ± 0.0066 | 75.20 | 17.62 | 0.2685 | 2.6373 | 0.0736 | 118.3 | 17431 |
+| qwen35 | 4.2980 ± 0.0111 | 73.55 | 18.44 | 0.2769 | 2.6238 | 0.0524 | 393.5 | 5205 |
+| tessera | 4.4135 ± 0.0104 | 82.56 | 16.60 | 0.2528 | 2.6944 | 0.0728 | 123.4 | 16730 |
+| tessera_long | 4.3664 ± 0.0087 | 78.76 | 17.13 | 0.2611 | 2.6656 | 0.0762 | 187.2 | 10959 |
+| tessera_shared | 4.3563 ± 0.0067 | 77.97 | 17.40 | 0.2640 | 2.6594 | 0.0811 | 202.5 | 10193 |
+| tessera_hybrid | 4.2927 ± 0.0113 | 73.16 | 18.42 | 0.2769 | 2.6206 | 0.0567 | 414.7 | 4942 |
+
+Сид 1234 по всем 11 моделям совпал с прежними одиночными прогонами
+(`validation_final` побитово), то есть расширенное логирование не изменило
+обучение. Выводы: `gemma3` — лучшее качество (но крупнее и медленнее);
+`gemma2` заметно лучше `gemma1` при почти том же размере; `gemma1` и
+`gemma4` неразличимы по val loss; внутри Qwen `qwen3` > `qwen2`, `qwen35`
+лучший по val loss, но платит скоростью GDN. Внутри Tessera:
+`tessera_shared` (4.3563) лучше `tessera_long` (4.3664) и базовой
+`tessera` (4.4135); `tessera_hybrid` — лучшая из Tessera (4.2927) и
+статистически неотличима от `qwen35` (4.2980 ± 0.0111), что подтверждает
+корректность гибридной реализации.
+
+## Скорректированный план работ по Tessera (приоритеты 1–3)
+
+Ограничение: результаты Qwen/Gemma в `results/reference_5seeds/` заморожены
+(референс); далее меняем и добавляем только Tessera. Старые Tessera-прогоны и
+каждый промежуточный этап сохраняются, чтобы видеть прогресс.
+
+### Правила эксперимента и хранения промежуточных результатов
+
+- **Основные ворота сравнения** — тот же протокол, что у референса:
+  TinyShakespeare, `shakespeare-1024.bpe`, 2000 шагов, batch 16, seq 64,
+  dropout 0, `eval_batches=8`, Release AVX2, 4 потока, сиды 1234–1238. Так
+  каждое изменение Tessera напрямую сравнивается с замороженной таблицей
+  Qwen/Gemma/Tessera.
+- **Каталог экспериментов:** `results/tessera_progress/<exp_id>/`, например
+  `01_vnorm_off`, `02_sandwich_norm`, ... Внутри — `seed_<seed>/` с тем же
+  набором файлов, что у референса (`.llmw`, `.resume`, `.metrics.json`,
+  `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`), плюс
+  `experiment.md` (гипотеза, diff конфига от родителя, протокол, результаты
+  mean ± std и per-seed, вывод) и `config.json`. Референс не перезаписывается.
+- **Сводка прогресса:** `results/tessera_progress/README.md` и генерируемый
+  `summary.md`/`summary.csv` — таблица «эксперимент → val loss mean ± std /
+  Δ к родителю / Δ к qwen3 / Δ к gemma2 / KV-байты / linear state / sec /
+  tok/s / peak RSS», чтобы прогресс был виден от шага к шагу.
+- **Число сидов:** каждый эксперимент — 5 сидов (1234–1238); допустим быстрый
+  скрининг на 2–3 сидах, но вывод и приёмка только по 5 сидам.
+- **Критерий приёмки:** парное сравнение с родителем на тех же сидах и
+  сравнение с референсом по val loss/ppl, top-5/MRR/BPB, context gain,
+  KV-байтам/токен, linear state, peak RSS, sec/tok/s. Ухудшение качества —
+  откат/в архив. Ни один механизм не принимается без измеримого выигрыша.
+- **Протокольные изменения** (полная валидация, `grad_clip` 2–5, длинные
+  прогоны) — отдельная ветка после победы кандидата на основном протоколе;
+  старую reference-таблицу не перезаписываем, для нового протокола при
+  необходимости делаем отдельные замеры-референсы.
+- После каждого этапа обновляем `PLAN.md`, `results/tessera_progress/README.md`
+  и `summary.md`.
+
+### 1-я очередь — снять главного подозреваемого и зафиксировать базовую линию
+
+1.1. **Инфраструктура экспериментов:** производные конфиги Tessera (именованные
+     пресеты или override полей `ModelConfig`), отдельные пути
+     `results/tessera_progress/...`, автосборка сводки прогресса в md.
+1.2. **A/B V-нормы — первый и главный эксперимент.** По `metrics.json`
+     конфигурации `tessera` и `qwen3` совпадают во всём, кроме `v_norm`
+     (262 976 параметров, d_model 64, 4 слоя, 4/2 головы, head_dim 32,
+     FFN 128, RoPE 1e6, QK-норма, без сэндвич/окон/bias/softcap). Значит,
+     отключение V-нормы должно дать baseline уровня `qwen3`
+     (4.3201 ± 0.0066) и убрать текущие 0.093 ната отставания (4.4135).
+     - Прогнать `tessera` с `v_norm=false` на 5 сидах, сравнить с текущей
+       `tessera` и `qwen3` (ожидание: побитовое совпадение с `qwen3`).
+     - Если подтвердится — `v_norm=false` становится дефолтом для всех
+       Tessera-пресетов; `tessera_long` и `tessera_shared` (там сейчас тоже
+       `v_norm=true`) перепрогоняются с `v_norm=false`, старые результаты
+       сохраняются как история.
+     - Если после отключения останется разница с `qwen3` — искать оставшееся
+       расхождение в полях `ModelConfig`/путях forward.
+     - **Статус (выполнено):** `01_vnorm_off` (`tessera:v_norm=false`, 5 сидов)
+       дал 4.32008 ± 0.00657 — побитовое совпадение с `qwen3` на всех 5 сидах,
+       Δ к старой `tessera` −0.0934 ната. `v_norm=false` переведён в дефолт
+       `ModelConfig::tessera()`; подробности — `results/tessera_progress/`.
+       `02_long_vnorm_off` (`tessera_long:v_norm=false`) завершён: 4.26181 ±
+       0.00745 против 4.36638 ± 0.00869 у референса (Δ −0.1046 ната; лучше
+       `qwen3` 4.3201 и `qwen35` 4.2980). `03_shared_vnorm_off`
+       (`tessera_shared:v_norm=false`) завершён: 4.28562 ± 0.01054 против
+       4.35626 ± 0.00666 в референсе (Δ −0.0706 ната; лучше `qwen3`,
+       `qwen35` и `tessera_hybrid`, но хуже нового `tessera_long` 4.2618 —
+       порядок shared/long после снятия V-нормы развернулся, нужен 6-слойный
+       baseline из п. 2.2).
+       `04_sandwich_norm` (`tessera:v_norm=false,sandwich_norm=true`) завершён:
+       4.26993 ± 0.01509 против 4.32008 ± 0.00657 у родителя `01_vnorm_off`
+       (Δ −0.0501 ната, 5/5 сидов; +512 параметров; лучше `qwen3` и
+       `qwen35`). Сэндвич-нормы объясняют ~16% разрыва gemma1→gemma2
+       (−0.050 из −0.307).
+       `05_softcap` (`attn_logit_softcapping=50,final_logit_softcapping=30`)
+       завершён: 4.32340 ± 0.00570 против 4.32008 ± 0.00657 у родителя
+       (Δ +0.0033, хуже на всех 5 сидах) — отклонён, в дефолт не включаем.
+       `06_local_window` (окно 32/pattern 2) завершён: 4.31979 ± 0.00318 против
+       4.32008 ± 0.00657 (Δ −0.0003, в пределах шума; 1 сид лучше / 4 хуже) —
+       как самостоятельный механизм не принят, пересмотреть в длинном
+       контексте вместе с кольцевым/banded-кэшем. Запущен `07_tessera_6l`
+       (6 слоёв без окон/shared) — baseline для честного разбора
+       `tessera_long`/`tessera_shared` (п. 2.2). `07_tessera_6l` завершён:
+       4.27730 ± 0.01128 против 4.32008 ± 0.00657 у 4-слойной базы
+       (Δ −0.0428). Декомпозиция: `long` лучше чистых 6 слоёв на 0.0155
+       (4.2618 при тех же ~362k параметров, +6 параметров на
+       `layer_output_scale`), `shared` хуже чистых 6 слоёв на 0.0083
+       (4.2856, 331k параметров, KV 1024 Б/токен).
+       `08_long_sandwich` (`tessera_long:v_norm=false,sandwich_norm=true`)
+       завершён: **4.19064 ± 0.01414** против 4.26181 ± 0.00745 у родителя
+       (Δ −0.0712 ната, 5/5 сидов; +768 параметров). Лучший результат среди
+       Tessera и лучше всех Qwen-референсов: `qwen3` −0.1294, `qwen35`
+       −0.1073, `tessera_hybrid` −0.1020; но хуже `gemma1` (+0.1536 при 870k
+       параметров — нужен параметрически выровненный кандидат ~0.87M).
+       `09_shared_sandwich` (`tessera_shared:v_norm=false,sandwich_norm=true`)
+       завершён: **4.25758 ± 0.00991** против 4.28562 ± 0.01054 у родителя
+       (Δ −0.0280, 5/5 сидов; +768 параметров; 331 584 параметра). Лучше
+       `qwen3`/`qwen35`/`tessera_hybrid`, примерно на уровне `02_long_vnorm_off`
+       (4.2618), но хуже `08_long_sandwich` (4.1906); чемпион — `long+sandwich`.
+       `10_wide_sandwich` (`tessera:v_norm=false,d_model=128,
+       ffn_hidden=352,sandwich_norm=true`, 870 784 параметра) завершён:
+       **3.72303 ± 0.02796** — статистически на уровне `gemma2`
+       (3.73043 ± 0.02194; Δ −0.0074) при почти равных 870k параметров;
+       лучше `gemma1` (4.0370) на 0.3140 и `gemma4` (4.0329) на 0.3099;
+       лучше `qwen3` на 0.5970 и `qwen35` на 0.5750; хуже только `gemma3`
+       (3.5886, 1.54M) на 0.1344.
+       `11_wide_long_sandwich` (`tessera_long:v_norm=false,d_model=128,
+       ffn_hidden=352,sandwich_norm=true`, 1 240 582 параметра) завершён:
+       **3.62877 ± 0.01489** против 3.72303 ± 0.02796 у `10_wide_sandwich`
+       (Δ −0.0943, 5/5 сидов). Лучше `gemma2` на 0.1017; от `gemma3`
+       (3.58861 ± 0.00980) отстаёт на +0.0402, но имеет на 19% меньше
+       параметров (1.24M против 1.54M). По BPB и context gain `gemma3` тоже
+       впереди (2.1908 против 2.2153 и 0.1686 против 0.1481), то есть при
+       равном качестве `11` пока не обгоняет, но почти догоняет её с меньшим
+       бюджетом. `gemma3` лучше на всех 5 парных сидах. Это лучший
+       Tessera-результат; дальше по плану — инженерные блоки 2.2/3.1
+       (shared/ring KV, GDN), длинный контекст и протокольная устойчивость.
+       `12_wide_long_hd64` (тот же `11` с `head_dim_override=64`,
+       1 535 878 параметров против 1 535 872 у `gemma3`) завершён:
+       **3.59115 ± 0.01068** против 3.58861 ± 0.00980 — Δ +0.0025 ната,
+       статистическая ничья (2 сида лучше у Tessera, 3 у gemma3; по
+       acc/top-5/MRR Tessera чуть выше, по BPB/ctx gain — на одном уровне).
+       Остаточный разрыв `11` с `gemma3` был в основном из-за `head_dim=32`;
+       `13_geglu` для закрытия разрыва не нужен. Пункт 1 очереди закрыт.
+       **Пункт 2 выполнен:** чемпионы закреплены в `ModelConfig`/`by_name`:
+       `tessera_long` (+`sandwich_norm`, 362 438), `tessera_shared`
+       (+`sandwich_norm`, 331 584), `tessera_wide` (1 240 582),
+       `tessera_wide_hd64` (1 535 878); `tessera` база без sandwich и
+       `v_norm=false`; `tessera_hybrid` без изменений. Тесты
+       `Model.TesseraPresetsAreConsistentAndRun` и
+       `PresetOverridesAllowTesseraExperiments` расширены, clean Debug build
+       и `ctest` 34/34, Release AVX2 пересобран. Старые
+       `results/reference_5seeds/` заморожены и соответствуют историческим
+       конфигам; новые пресеты отражают лучшие рецепты. Следующий —
+       инженерный блок (реальный shared/ring KV, chunked GDN, длинный
+       контекст), затем п. 4 (протокольная устойчивость).
+1.3. **Зафиксировать `rope_theta=1e6` у гибрида:** `tessera_hybrid` (1e6) уже
+     лучше `qwen35` (1e7) на всех 5 парных сидах (4.2927 ± 0.0113 против
+     4.2980 ± 0.0111); отличие конфигов только в этом поле — оставить как
+     маленькое, но воспроизводимое преимущество.
+
+### 2-я очередь — качество и память dense-Tessera
+
+2.1. **Механизмы Gemma 2 по одному на базе Tessera (v_norm=false):**
+     - `sandwich_norm` (нормировка выхода внимания и FFN до остатка) — первый
+       кандидат: в референсе `gemma2` против `gemma1` при почти равных
+       параметрах даёт −0.307 ната (4.037 → 3.730) и ppl 56.7 → 41.7;
+       проверить, какую долю этого забирает сэндвич-норма на Tessera.
+     - `attn_logit_softcapping`/`final_logit_softcapping` — только как
+       контролируемая абляция пакета Gemma 2 (ранее планировали не добавлять;
+       дефолтом только при доказанном выигрыше).
+     - локальные/глобальные слои (окно) и `layer_output_scale` — после
+       сэндвич-нормы; `GeGLU` vs `SwiGLU` и `query_pre_attn_scalar` vs
+       `1/sqrt(head_dim)` — короткая абляция, если остаётся разрыв с Gemma.
+     Каждый механизм — отдельный эксперимент, 5 сидов, сравнение с родителем и
+     с `gemma1`/`gemma2`.
+2.2. **Честное сравнение shared/long и реальная экономия памяти:**
+     - 6-слойный baseline `tessera_6l` (v_norm=false, без shared/окон) против
+       `tessera_long` и `tessera_shared` — отделить эффект «+2 слоя» от
+       длинного контекста и shared KV.
+     - Для `tessera_shared` реализовать реальное разделение KV-кэша (слои-
+       потребители читают блок источника, адаптеры применяются при чтении), а
+       для локальных слоёв — кольцевой/windowed KV и banded-attention; затем
+       измерить реальный peak RSS и время, а не только архитектурные байты.
+     - Объединить выигравшие механизмы в dense-кандидат и прогнать 5 сидов,
+       сравнить с `qwen3`, `qwen2`, `tessera_shared`.
+2.3. **Масштаб под Gemma:** собрать Tessera-кандидата на ~0.87M параметров
+     (ширина/FFN/слои под бюджет `gemma1/2/4`), чтобы сравнить архитектуры
+     при равных параметрах, а не только с 0.23–0.26M Qwen/Tessera; цель —
+     понять, догоняет ли Tessera с механизмами Gemma 2 саму `gemma2` на
+     равном бюджете.
+
+### 3-я очередь — скорость, длинный контекст и ёмкость
+
+3.1. **Chunked-parallel GDN + fused-кернелы** для `tessera_hybrid`: сейчас
+     на seq=64 он в ~3.3 раза медленнее dense-`qwen3` (414.7 с против 118.3 с
+     при 229 948 параметрах) — это цена последовательного цикла. После
+     ускорения — длинный контекст seq 256/512/1024: проверить, что 512 Б
+     KV/токен + O(1)-состояние дают ожидаемый выигрыш по памяти/времени и не
+     теряют качество/retrieval; сравнение с `qwen35`, старый seq=64-референс
+     не перезаписываем.
+3.2. **Протокольная устойчивость:** для кандидата-победителя проверить
+     `grad_clip` 2–5/меньший lr, больше `eval_batches` (вплоть до полной
+     валидации), прогоны 4000–8000 шагов или больший словарь. Сейчас
+     `best_step=2000` у всех и 70–99% шагов clipped у большинства — потолок
+     не виден. Это отдельный протокол; при сравнении с Qwen/Gemma на новом
+     протоколе делать отдельные замеры-референсы.
+3.3. **Крупные механизмы — только после 1–2:** MLA-латентное KV, attention
+     sinks, MoE с shared expert, факторизованная PLE, MTP-голова,
+     мультимодальность (отдельной веткой). MoE/PLE/MTP/vision не начинать,
+     пока dense-база и гибрид не превзошли или не сравнялись с референсами на
+     равном бюджете; каждый механизм — отдельный эксперимент с критериями
+     приёмки.
+
+### Инженерный блок (п. 3): сделано и что осталось
+
+**Сделано (код + тесты):**
+
+- `KvCache` (`src/nn/kv_cache.*`): shared-KV слои и `linear_attention` больше
+  не резервируют собственные K/V; локальные sliding-window слои держат
+  кольцевой буфер на `sliding_window`; добавлены `key_offset()` и
+  `kv_bytes()`. `Attention::forward` использует
+  `attention_offset = position_offset - key_base` для корректной маски
+  ring-вида. Фактическая память KV при `max_seq_len=64`, batch=1:
+  `tessera` 131 072 Б, `tessera_long` **73 728 Б** (было 196 608),
+  `tessera_shared` **65 536 Б** (было 196 608), `tessera_hybrid`
+  **32 768 Б** (linear-слои не держат KV). `metrics.json` теперь пишет
+  реальные `kv_bytes_runtime_alloc` / `kv_bytes_full_alloc_current` и
+  отдельно `kv_bytes_naive_full_alloc_legacy`.
+- Тесты: `Infer.CacheAllocatesOnlyNeededKvBuffers`; `TesseraForwardMatchesKvCache`
+  и `Gemma4ForwardMatchesKvCache` удлинены за окно (20 и 24 токена при окне
+  16) — проверяют кольцевой кэш и чтение локального shared-источника.
+- **Fused GDN:** `src/ops/gdn.h/.cpp` и `autograd::gated_delta_net` — один
+  узел на всю последовательность, сырые циклы forward/backward; per-token
+  autograd-цикл в `LinearAttention::forward` заменён. Добавлен тест
+  `Nn.GradGatedDeltaNet` (центральная разность по q/k/v/beta/g/initial_state)
+  — проходит. Benchmark `tessera_hybrid`, seed 1234, 200 шагов (Release AVX2):
+  **27.7 с, step_p50 0.125 с, 7396 ток/с**; у референса на 2000 шагах
+  среднее ~0.207 с/шаг и 4942 ток/с (сравнение с оговоркой разной длины
+  прогона), ускорение по времени шага ~1.65×.
+- Clean Debug build + full `ctest` (34/34) после KvCache и fused GDN;
+  Release AVX2 пересобран.
+- Для п. 4 добавлены env-overrides в `apps/train.cpp`:
+  `LLM_GRAD_CLIP`, `LLM_LR`, `LLM_MIN_LR_RATIO`, `LLM_EVAL_BATCHES`
+  (`-1` = все доступные батчи), `LLM_WARMUP_STEPS`; `run_stage.ps1` принимает
+  `-GradClip/-Lr/-EvalBatches/-WarmupSteps` и сохраняет протокол в
+  `experiment.json` / `metrics.json`.
+
+**Осталось по п. 3 (следующими шагами):**
+
+- fused GDN пока **последовательный по токенам внутри C++** (не chunked
+  WY-скан); **fused conv1d+SiLU сделан:** `src/ops/conv1d.h/.cpp` +
+  `autograd::causal_conv1d_silu` заменяют per-token цикл `slice/mul/add/silu`
+  в `LinearAttention::forward` одним узлом; тест
+  `Nn.CausalConv1dSiluMatchesComposition` (прямая формула + final_state +
+  gradcheck) проходит, полный Debug `ctest` 34/34. Release-бенчмарк
+  `tessera_hybrid` (seed 1234, 200 шагов, `engineering/perf_hybrid_200_conv1d`):
+  **15.39 с, step_p50 0.0667 с, 13 307 ток/с** (train/val 5.81016/5.81603
+  совпали с fused-GDN-only замером 27.69 с / 0.1252 с / 7396 ток/с) — ещё
+  **1.80×** быстрее (forward 1.37×, backward 2.07×); против старого
+  референса (~0.207 с/шаг, ~4942 ток/с) — ~3.1× по шагу.
+- chunked-параллельная форма GDN (WY-скан) — отдельный шаг.
+- banded-attention для обучения/prefill: попытка fused-ядра
+  (QK^T→softcap→softmax→AV только по видимому отрезку ключей,
+  `ops/attention.*` + `autograd::banded_attention`) реализована, проверена
+  тестом совпадения с раздельной цепочкой и gradcheck, но на seq=64
+  надёжного ускорения не дала: `tessera_wide_hd64` 200 шагов — 55.10 с
+  (GEMM-путь) против 56.49/58.66 с (fused) и 58.62 с (контроль после
+  отката); `tessera_hybrid` — 15.39 с против 17.44/18.28 с и 17.81 с после
+  отката; losses совпали. Вывод: скалярный fused-цикл не обходит AVX2
+  GEMM + `fast_exp`; код откачен, модель на быстром GEMM-пути, артефакты —
+  `results/tessera_progress/engineering/README.md`. Для реального
+  ускорения нужен векторизованный/блочный кернел (например, блочные срезы
+  с вызовом существующего GEMM).
+- длинный контекст `seq 256/512/1024` для hybrid/long/shared и сравнение с
+  `qwen35` ещё не запускался.
+- п. 4 начат: `13_protocol_clip5_wide_hd64` — чемпион `tessera_wide_hd64` с
+  `grad_clip=5.0` (остальной протокол как у референса): **3.58885 ± 0.00234**
+  против 3.59115 ± 0.01068 у `12` (Δ −0.0023, 3/5 сидов лучше; std упал
+  0.0107 → 0.0023), обрезка 97% шагов → 0% (2 события на 10 000), редкие
+  пики `grad_norm` до 11.3 проходят без обрезки; качество не хуже, ветка
+  стабильнее. Следующие проверки п. 4: полная валидация
+  (`eval_batches=-1`), меньший `lr`, длинные прогоны 4000–8000 шагов.
+  `14_protocol_fullval_wide_hd64` завершён: `tessera_wide_hd64`, `grad_clip=5.0`,
+  `eval_batches=-1` (44 полных батча / 44 352 токена), родитель `13`:
+  **3.68477 ± 0.00413** против 3.58885 ± 0.00234, Δ **+0.0959** ната.
+  Обучение побитово совпало с `13` — разница только в наборе проверочных
+  батчей: первые 8 из 44 батчей систематически легче остальных. Ранжирование
+  моделей на фиксированных 8 батчах корректно, но абсолютный `val loss`
+  оптимистичен на ~0.096; для абсолютных чисел нужна полная валидация.
+  `15_protocol_lr2e4_wide_hd64` завершён: `tessera_wide_hd64`, `grad_clip=5.0`,
+  `lr=2e-4` (родитель `13`, `eval_batches=8`): **3.78802 ± 0.00712** против
+  3.58885 ± 0.00234 (Δ **+0.1992**, все 5 сидов хуже; ppl 44.17 против
+  36.19; `best_step=2000` у всех) — уменьшение lr на 2000 шагах недосыщает
+  модель; рабочим для 2000-шагового протокола подтверждён `lr=3e-4`.
+  Добавлен инструмент `apps/eval_checkpoint.cpp` (target `eval_checkpoint`):
+  оценивает готовый `.llmw` на проверочной части без обучения, поддерживает
+  `eval_batches < 0` (полная валидация) и JSON-вывод. Замороженные чекпоинты
+  `gemma3` перемерены на полной валидации (44 батча / 44 352 токена):
+  **3.68160 ± 0.01387** против **3.68477 ± 0.00413** у чемпиона Tessera
+  (`14`) — Δ **+0.00317** ната, статистическая ничья (3/5 сидов лучше у
+  Tessera; по acc/top-5/MRR/BPB практически идентично); подробности —
+  `results/tessera_progress/protocol_fullval_reference/README.md`.
+  Исходный `results/reference_5seeds/` не изменялся.
+  `16_protocol_steps4000_wide_hd64` завершён (5 сидов): `tessera_wide_hd64`,
+  `grad_clip=5.0`, `lr=3e-4`, 4000 шагов, `eval_batches=8`, родитель `13`:
+  **3.43367 ± 0.00664** против 3.58885 ± 0.00234 (Δ **−0.1552** ната, 5/5
+  сидов; ppl 30.99 против 36.19, acc 30.97% против 28.75%, top-5 50.84%
+  против 48.39%, BPB 2.0962 против 2.1909). `best_step` 2600–3200 (loss
+  3.408–3.429), к 4000 лёгкое переобучение (`overfit gap` ~0.77), клип на
+  2.4–4.4% шагов. Полная валидация сохранённого `keep_best` чекпоинта
+  (44 батча / 44 352 токена): **3.53987 ± 0.01452** против
+  **3.68160 ± 0.01387** у `gemma3` (Δ **−0.14173**, Tessera лучше на всех
+  5 сидах; acc 28.80% против 26.97%, top-5 49.33% против 47.01%, BPB 2.1691
+  против 2.2559) — чемпион уверенно превосходит `gemma3` при том же числе
+  параметров (1 535 878 против 1 535 872).
+  **Пункт 4 (протокольная устойчивость чемпиона) закрыт:** проверены
+  `grad_clip` 1→5 (`13`), полная валидация (`14`), `lr=2e-4` (`15`),
+  полная валидация `gemma3` и длинный прогон 4000 шагов (`16`).
+
+---
+
+## План от 21.12.2026: 2000 шагов, бюджет ~1.54M, архитектуры и новые механизмы
+
+Полная версия с карточками экспериментов и подробными код-заметками —
+`IDEAS.md` (корень репозитория). Ниже зафиксированы решения и приоритеты в
+каноническом плане.
+
+### Решения, согласованные 21.12.2026
+
+1. **Остаёмся на 2000 шагах.** `16_protocol_steps4000_wide_hd64` — архивный
+   результат отдельной ветки; новые сравнения только на основном протоколе
+   2000 шагов (TinyShakespeare, vocab 1024, batch 16, seq 64, dropout 0,
+   `eval_batches=8`, Release AVX2, 4 потока, сиды 1234–1238).
+2. **Детали Gemma — дозированно:** отдельно проверяем **GeGLU** (главное
+   отличие от SwiGLU, на wide не проверялось). `scale_embeddings`,
+   Gemma-RMSNorm `(1+w)`, окно 16→32, полный RoPE на глобальном слое и
+   softcap по отдельности не гоняем (шум ±0.01 на 2000 шагах, часть уже
+   проверена на компакте); при необходимости — одним бандлом `gemma-align`.
+3. **Распределение бюджета ~1.54M — пробуем.** `lr` 4e-4/5e-4 и
+   `weight_decay`, глубина против ширины (8/4 слоя против 6), GQA/head-
+   аллокация, shared-KV в wide, wide-версия `tessera_hybrid`, GeGLU.
+   Скрининг 2–3 сида → 5 сидов для победителя.
+4. **Полная валидация** (`eval_batches=-1`) — только для финалистов и
+   итоговой сверки с Gemma; скрининг — на 8 батчах (ранжирование
+   сохраняется, ~1.35× быстрее).
+5. **Инженерные хвосты отложены:** chunked WY-скан GDN — если
+   `tessera_hybrid` станет главным кандидатом; векторизованный/блочный
+   banded-attention — под цель скорости/длинного контекста;
+   `seq 256/512/1024` — отдельный протокол.
+
+### Очередь экспериментов (2000 шагов)
+
+| № | эксперимент | суть | статус/приоритет |
+|---|---|---|---|
+| 17 | `17_budget_lr4e4_wide_hd64` | `lr=4e-4`, clip5, 2000 шагов; родитель `13` | **готово (5/5)**: 3.49549 ± 0.00708 (Δ −0.0934 к `13`, 5/5) |
+| 18 | `18_budget_lr5e4_wide_hd64` | `lr=5e-4` | **готово (5/5)**: 3.44972 ± 0.00903 (Δ −0.0458 к `17`); fullval **3.56012 ± 0.01283** против 16 3.53987 (Δ +0.0203) и gemma3 3.68160 — второй, лучший на 2000 шагах |
+| 19 | `19_deepseek_mla` | DeepSeek MLA dense, 1 535 968 | **готово (5/5)**: 3.71915 ± 0.01928 |
+| 20 | `20_deepseek_v2` | DeepSeek V2-style MLA+MoE | **готово (5/5)**: 3.82123 ± 0.02217 |
+| 21 | `21_deepseek_v3` | DeepSeek V3-style MLA+MoE+bias+MTP | **готово (5/5)**: 3.83068 ± 0.01713 |
+| 22 | `22_mistral_dense` | Mistral 7B-style dense, 1 535 616 | **готово (5/5)**: 3.60041 ± 0.01718 |
+| 23 | `23_budget_wd005_wide_hd64` | `weight_decay=0.05`, lr=5e-4, clip5 | **скрининг 2/2**: 3.46534 ± 0.01327, Δ +0.0165 к `18` (оба хуже) — не прошёл |
+| 24 | `24_budget_wd02_wide_hd64` | `weight_decay=0.2`, lr=5e-4, clip5 | **скрининг 2/2**: 3.46450 ± 0.00971, Δ +0.0157 к `18` (оба хуже) — не прошёл; wd=0.1 лучший |
+| 25 | `25_budget_lr6e4_wide_hd64` | `lr=6e-4`, clip5 | **готово (5/5)**: 3.42951 ± 0.01424, Δ −0.0202 к `18` (4/5 сидов лучше) |
+| 26 | `26_budget_lr7e4_wide_hd64` | `lr=7e-4`, clip5 | **готово (5/5)**: 3.41329 ± 0.00862, Δ **−0.0364** к `18` и −0.0162 к `25` (5/5 сидов); fullval 3.53535 ± 0.00758 — чуть лучше `16` 3.53987 (Δ −0.0045) и `gemma3` 3.68160 (Δ −0.146) — новый чемпион на 2000 шагах |
+| 27 | `27_budget_lr8e4_wide_hd64` | `lr=8e-4`, clip5 | **готово (5/5)**: 3.41937 ± 0.00963, Δ −0.0304 к `18`, но Δ +0.0061 к `26` (26 лучше 4/5 сидов), clip 0.01%; оптимум — `lr=7e-4` (`26`) |
+| 28 | `28_budget_4l_wide_hd64` | 4 слоя (ffn=657, 1 536 132) | **готово (5/5)**: 3.39715 ± 0.00741, Δ −0.0161 к `26` (4/5 сидов); fullval **3.50542 ± 0.01000** — новый чемпион (лучше `26` 3.53535 на −0.0299, `31` 3.52436 на −0.0189, `16` 3.53987, `gemma3` 3.68160) |
+| 28b | `28_budget_8l_wide_hd64` | 8 слоёв (ffn=200, 1 537 160) | **скрининг 2/2**: 3.44222 ± 0.01805, Δ +0.0204 к `26` (оба сида хуже) — не прошёл |
+| 29 | `29_gqa4_wide_hd64` | `n_kv_heads=4, ffn_hidden=267` (1 536 646, KV-кэш 786 КБ) | **скрининг 2/2**: 3.42166 ± 0.00742, Δ −0.0002 к `26` (ничья) — не прошёл |
+| 30 | `30_budget_wide_shared` | `tessera_wide_shared` (1 534 918, 3 shared-слоя + rank4, ffn=393) | **скрининг 2/2**: 3.43852 ± 0.02742, Δ +0.0167 к `26` — не прошёл |
+| 31 | `31_budget_wide_hybrid` | `tessera_wide_hybrid` (1 534 712, 8 слоёв GDN 3:1, ffn=329) | **готово (5/5)**: 3.38994 ± 0.01063, Δ **−0.0234** к `26` (5/5 сидов лучше); fullval 3.52436 ± 0.00602 (второй: лучше `26` на −0.0110, хуже `28_4l` на +0.0189); 660 с/сид — лучший по 8-батчевой оценке |
+| 32 | `32_geglu_wide_hd64` | `ffn=geglu` vs SwiGLU (1 535 878) | **скрининг 2/2**: 3.41713 ± 0.00178, Δ −0.0047 к `26` (ничья/шум), в 5 сидов не добираем |
+| 33 | `33_gemma_align_wide_hd64` | бандл Gemma-детали | отложено (низкий приоритет) |
+| 34 | `34_mistral_tied` | `mistral_dense` с tied embeddings и `ffn_hidden=353` (1 535 872) | **скрининг 2/2**: 3.67234 ± 0.01348, Δ +0.0738 к `22` (оба хуже) — не прошёл; untied лучше |
+| 35 | `35_lowrank_emb_r64_4l` | факторизованные tied-эмбеддинги `r=64` на базе `28_4l` (`ffn_hidden=694`, 1 535 620) | **скрининг 2/2**: 3.46164 ± 0.01157, Δ +0.0702 к `28_4l` (оба хуже) — не прошёл |
+| 36 | `36_lowrank_emb_r32_4l` | то же `r=32` (`ffn_hidden=718`, 1 535 620) | **скрининг 2/2**: 3.54660 ± 0.00147, Δ +0.1552 к `28_4l` — не прошёл; low-rank эмбеддинги закрыты как negative result |
+| 37 | `37_cross_layer_memory_bus` | `CrossLayerMemory` (creative #2): банк rank 32 @ layer 1→3, `ffn_hidden=649`, 1 536 133, `KvCache` | **скрининг 2/2**: 3.39397 ± 0.02237, Δ +0.0026 к `28_4l` (ничья/чуть хуже, высокий разброс) — не прошёл; реализация/тесты v16 остаются |
+| 38 | `38_event_memory` | surprise-gated event memory (creative #1), rank 16 @ layer 1, 1 536 645, causal event bank | **скрининг 2/2**: 3.40194 ± 0.01289, Δ +0.0105 к `28_4l` (оба сида хуже) — не прошёл; реализация/тесты v17 остаются |
+| 39 | `39_hierarchical_segmentation` | `tessera_4l_wide_hd64:ffn_hidden=654,segment_rank=16,segment_layer=1` (1 535 879), soft-EMA fine/coarse, чекпоинт v18 | **скрининг 2/2**: 3.40726 ± 0.00103, Δ +0.0159 к `28_4l` (оба сида хуже) — не прошёл; реализация/тесты v18 остаются |
+| 40 | `40_quantized_embeddings` | `src/nn/quantized_embedding.*`: int8/int4 per-row хранение таблицы (inference/export); для 1024×128 int8 135 КБ / int4 70 КБ против 524 КБ fp32 | **готово (утилита + тесты)**: `Model.QuantizedEmbeddingStorageWorks`, Debug Model 40/40; интеграция в GGUF/чекпоинт — отдельный шаг |
+| 41 | `41_phasor_attention` | `tessera_4l_wide_hd64:ffn_hidden=646,phasor_rank=16,phasor_layer=1` (1 535 621), комплексные Q/K/V (re/im), causal phasor-attention, чекпоинт v19 | **скрининг 2/2**: 3.39708 ± 0.02317, Δ +0.0057 к `28_4l` (ничья/чуть хуже, высокий разброс) — не прошёл; реализация/тесты v19 остаются |
+| 42 | `42_context_to_weights` | `tessera_4l_wide_hd64:ffn_hidden=652,hyper_rank=16,hyper_layer=1` (1 536 645), causal EMA-саммари + гиперсеть + rank-1 поправка, чекпоинт v20 | **скрининг 2/2**: 3.40316 ± 0.01222, Δ +0.0118 к `28_4l` (оба сида хуже) — не прошёл; реализация/тесты v20 остаются |
+| 43 | `43_latent_branching` | `tessera_4l_wide_hd64:ffn_hidden=654,branch_count=4,branch_rank=8,branch_layer=1` (1 536 718), 4 ветви/branch-mix/арбитр, чекпоинт v21 | **скрининг 2/2**: 3.40004 ± 0.00036, Δ +0.0086 к `28_4l` (оба сида хуже) — не прошёл; реализация/тесты v21 остаются |
+| 44 | `44_register_file` | `tessera_4l_wide_hd64:ffn_hidden=655,register_count=4,register_rank=8,register_layer=1` (1 535 621), soft-регистры 4×8, чекпоинт v22 | **скрининг 2/2**: 3.39822 ± 0.01767, Δ +0.0068 к `28_4l` (ничья/чуть хуже, высокий разброс) — не прошёл; реализация/тесты v22 остаются |
+| 45 | `45_cpc_aux` | contrastive predictive coding (InfoNCE) aux-loss между скрытыми t и t+k / слоями | новая идея (22.12.2026), prior-art не проверен; первый быстрый кандидат |
+| 46 | `46_kwta_ffn` | sparse dictionary FFN через k-WTA (overcomplete словарь + top-k, без router) | новая идея; прямой конкурент dense FFN при равном бюджете |
+| 47 | `47_signed_event_memory` | event memory с возбуждающими и тормозящими (inhibitory) слотами | новая идея; сначала synthetic recall/needle |
+| 48 | `48_predictive_error_residual` | predictive-error residual stream / «delta-слои» (передавать инновацию `h - P_l(h)`) | новая идея; low-rank предиктор на 1–2 слоях |
+| 49 | `49_ortho_frames` | обучаемые почти-ортогональные Householder/Cayley фреймы между слоями | новая идея; стабилизация/декорреляция residual |
+| 50 | `50_multiscale_ema` | per-channel адаптивные multi-timescale EMA «часы» в residual | новая идея; для длинного контекста (seq 256/512/1024) |
+| 51 | `51_adaptive_latent_lookahead` | адаптивное латентное «думание»: K shared latent-шагов для неуверенных токенов | новая идея; сначала синтетика (copy/sort/арифметика) |
+| 52 | `52_write_protect_scratchpad` | writer-reader scratchpad с write-protect/read-before-write (модерн. NTM) | новая идея; после signed memory |
+| 53 | `53_anti_experts` | отрицательные/анти-эксперты в FFN/MoE (вычитаемый вклад) | новая идея; риск нестабильности |
+| — | отложено | hash/VQ/PQ/byte-level/PKM эмбеддинги; adaptive/hierarchical/sampled softmax; `mixtral_moe`; `deepseek_moe`/`v3_2_sparse`/V4; long-context | **Tier 4**: только при смене цели/большом словаре/длинном контексте |
+
+### Собственные мысли по улучшению кода (код-уровень)
+
+- **Конфиги/override.** `ModelConfig::by_name` поддерживает скалярные
+  override, но `layer_sliding`, `layer_rope_theta`, `layer_partial_rope_dim`,
+  `layer_kv_sources`, `layer_linear_attention` — векторы фиксированной длины.
+  Для экспериментов 20–23 нужны явные пресеты с корректными массивами; затем
+  рефакторинг — хелпер пересборки layer-расписаний (`rebuild_layer_schedules`)
+  + тесты на override `n_layers`, проверка `parameter_count()`/`validate()` в
+  `Model.TesseraPresetsAreConsistentAndRun`.
+- **Протокол/метрики.** Добавить `LLM_WEIGHT_DECAY` в `apps/train.cpp`
+  (рядом с `LLM_GRAD_CLIP`/`LLM_LR`), `-WeightDecay` в
+  `results/tessera_progress/run_stage.ps1`, колонку `weight_decay` в
+  `make_summary.ps1`/`metrics.json`; тест на попадание env в metrics.
+- **Автоподбор бюджета.** Мини-утилита/тест перебирает `d_model`,
+  `ffn_hidden`, `n_layers`, `n_heads`, `head_dim_override` и печатает
+  `parameter_count()` с целью 1 535 878 ± 1% — ускорит выбор 8L/4L и GQA.
+- **Wide hybrid.** Для 23: `layer_linear_attention` длины `n_layers` (3 GDN +
+  1 attention или 7:1), проверка `validate()` (QK-норма/`v_norm=false`),
+  тесты `TesseraForwardMatchesKvCache` и
+  `Infer.CacheAllocatesOnlyNeededKvBuffers` с новыми байтами KV; GDN-слои не
+  резервируют KV.
+- **Banded-attention (альтернатива откаченной скалярной версии):** не писать
+  fused-цикл, а делать блочные срезы `Q_block × K_band` через существующий
+  оптимизированный GEMM: для блока запросов `[q0, q0+B)` брать ключи
+  `[max(0, q0-W+1), q0+B)`, сдвигать `query_offset` на `q0 - k0`, вызывать
+  `matmul -> masked_softmax -> matmul`, склеивать `cat`; тест на совпадение с
+  полным путём (1e-5) и бенчмарк `wide_hd64` 200 шагов. Диагностику либо
+  отключать (`stats == nullptr`), либо собирать из блоков.
+- **Chunked GDN (когда hybrid станет главным):** WY-скан блоками 16/32 с
+  параллельным вычислением внутри блока и переносом состояния между
+  блоками; backward через сохранённые состояния; тест `Nn.GradGatedDeltaNet`
+  + сравнение с текущим `ops/gdn.cpp`; пока не трогаем.
+- **Инфраструктура:** `eval_checkpoint` для fullval финалистов; сохранять все
+  замеры в `engineering/README.md` (включая negative results); повторять
+  бенчмарки на одной загрузке машины (разброс 5–15%); после правок — Debug
+  `ctest` 34/34 и Release AVX2 `train.exe`.
+
+### Разбор открытых архитектур (Mistral, DeepSeek, другие)
+
+- **DeepSeek (V2/V3/R1/V3.2):** MLA (низкоранговое сжатие K/V в латент +
+  decoupled RoPE — прямая линия нашей KV-памяти), DeepSeekMoE
+  (fine-grained эксперты + shared expert, aux-loss-free балансировка), MTP
+  (доп. головы предсказания t+2… — дешёвый aux-loss), NSA/DSA (sparse
+  attention для длинного контекста).
+- **Mistral:** 7B — GQA + SWA + SwiGLU/RMSNorm/RoPE (SWA у нас уже есть);
+  Mixtral 8x7B/8x22B — top-2 MoE; Codestral Mamba — SSM-ветка.
+- **Другие открытые/бесплатные:** Llama 2/3/4 (в основном dense LLaMA-схема;
+  Llama 4 — MoE), Qwen2/2.5/3/3.5 (уже в референсе; Qwen3.5 — GDN),
+  Gemma 2/3/4 (уже), Phi-3/4, SmolLM2/3, OLMo/OLMo 2/OLMoE (полностью
+  открытые данные/код), Falcon/Falcon-H1, Yi, GLM-4/4.5, MiniCPM, InternLM2/3,
+  Granite, Nemotron, Kimi K2/Moonlight (MoE + Muon), MiniMax, Apple
+  OpenELM/MobileLLM, BitNet b1.58 (тернарные веса), T5/UL2 (encoder-decoder),
+  диффузионные LM (LLaDA/Mercury); альтернативные последовательностные:
+  Mamba/Mamba-2, RWKV-7, RetNet, Jamba/Zamba/Bamba, Hymba, Gated DeltaNet.
+- **Что переносить в код (план):** (1) MLA — `mla_kv_rank`, down/up
+  проекции, латент в `KvCache`, тесты gradcheck/cache/`kv_bytes`; (2) MoE —
+  `MoEFeedForward` (router top-k, shared expert, балансировка), тесты
+  градиентов/детерминизма/загрузки экспертов; (3) MTP — aux-голова, вес
+  `mtp_weight` в `TrainConfig`, отдельные поля в metrics, совместимость
+  чекпоинтов; (4) Mistral SWA/MoE — SWA уже есть, Mixtral = top-2 MoE;
+  (5) SSM/гибриды — соотношение GDN:attention 3:1 vs 7:1; (6) sparse/long —
+  позже. Перед «новым» механизмом — обязательная проверка prior art.
+
+### Творческие идеи (7 механизмов, подробные код-планы — в `IDEAS.md`)
+
+1. **Событийная консолидация памяти (surprise-gated event memory):** запись
+   в low-rank память только по триггеру удивления/энтропии, фоновая
+   консолидация и content-addressed чтение. Код: `nn/event_memory.*`,
+   состояние `(batch, slots, kdim, vdim)`, гейт `sigmoid(a*(surprise-thr))`,
+   стирание/запись, surprise из логитов detach; тест recall на длинном
+   контексте, память в байтах.
+2. **Межслойная шина памяти (cross-layer memory bus):** ранние слои пишут
+   сжатые представления в общий банк, поздние читают cross-attention-ом.
+   Код: `CrossLayerMemory` в `model.cpp`, `W_write`, `W_q`, residual-гейт,
+   расширение `KvCache`; тест head-to-head с `tessera_wide_hd64` и синтетика.
+3. **Фазовое/интерференционное внимание (phasor attention):** обучаемые фазы
+   Q/K, комплексная интерференция вместо softmax. Код: `ops/phasor_attention.*`
+   (пары re/im, частоты `theta[h,d]`), autograd-backward, тест gradcheck,
+   эквивариантность, recall/copy.
+4. **Ветвящееся латентное планирование (latent what-if branching):** K
+   латентных ветвей через общий блок, cross-branch mixing, обучаемый арбитр.
+   Код: `n_branches` в `Block`/`Model`, aux-loss на диверсити, тесты формы/
+   градиентов; риск compute ×K и коллапса.
+5. **Динамическая иерархическая сегментация:** обучаемые split/merge-гейты
+   строят сегменты (токен→фраза→абзац), внимание на выбранной гранулярности.
+   Код: `SegmentPooler` (boundary-логиты из `[h_t, h_{t+1}]`, soft/STE
+   пулинг, 2 уровня, обратный unpolling); тест причинности/шума/длины.
+6. **Гиперсеть «контекст → low-rank веса»:** гиперсеть генерирует `A_l,B_l`
+   к весам блоков во время forward. Код: `ContextHyperNet` → low-rank ветка
+   в `Linear::forward` `y = xW^T + scale*(xB^T)A^T`, causal-саммари, тесты
+   градиентов/кэша; риск вырождения в обычное внимание.
+7. **Дифференцируемая регистровая машина:** регистры + мягкие операции
+   copy/add/compare/swap (Gumbel/STE). Код: `RegisterFile` в `model.cpp`/
+   `ops/register.*`, тесты причинности/градиентов, бенчмарк на copy/sort/
+   арифметике; риск хрупкости дискретных градиентов.
+
+Перед запуском каждой идеи: prior-art обзор (fast weights/TTT/Titans,
+VSA/HRR, NTM/DNC, MoE, MTP, adaptive compute, BLT уже существуют),
+минимальный прототип + gradcheck на синтетике, затем сравнение на равных
+параметрах/FLOPs/памяти; критерий — измеримое преимущество, а не «стало
+интересно».
+
+### Приоритетный план по перспективности (21.12.2026)
+
+**Уже сделано / не повторяем:** 1–32 (референс, бюджет, DeepSeek/Mistral,
+структурные). Чемпион по полной валидации — `28_budget_4l_wide_hd64`
+(3.50542 ± 0.01000); по 8-батчевой оценке — `31_budget_wide_hybrid`
+(3.38994 ± 0.01063, fullval 3.52436). Все новые механизмы — отдельные
+эксперименты с сохранением архива; 2 сида скрининг → 5 сидов + fullval
+только при пользе.
+
+**Быстрые тактические добивки (не новые механизмы; дёшево, можно до/рядом
+с Tier 1):**
+- `lr` 6e-4/8e-4 для `28_4l` и `31_hybrid` (по 2 сида; `lr=7e-4` подобран
+  на 6-слойной модели, у 4L/гибрида оптимум может отличаться);
+- sweep глубины 3L/2L (`ffn_hidden≈962/1571`, ~1.536M): тренд 8L→6L→4L
+  улучшался; продолжить, если 3L даст выигрыш, иначе зафиксировать `28_4l`.
+
+**Новые механизмы и подходы — порядок от самых перспективных:**
+
+*Tier 1 — делать первыми (низкая цена, прямая проверка на нашем бюджете):*
+1. **`34_mistral_tied`** — tied-эмбеддинги для `mistral_dense` + `ffn_hidden=353`
+   (ровно 1 535 872 параметра). Только новый пресет, без изменения ядра;
+   2 сида. Ожидание: небольшой эффект ±0.01–0.02, но почти бесплатно.
+2. **`35_lowrank_emb_r64_4l` / `36_lowrank_emb_r32_4l`** — факторизованные
+   tied-эмбеддинги `E_low(vocab×r) @ V(r×d)` на базе `28_4l`, с компенсацией
+   бюджета в FFN (`ffn_hidden≈694` при `r=64`, `≈718` при `r=32`, оба
+   ~1 535 620). Экономия 57k/94k параметров и ускорение выходной головы
+   (`d·r + r·V` вместо `V·d`); нужен чекпоинт v15, тесты forward/backward/
+   cache, затем 2 сида. Главный архитектурный кандидат из «эмбеддингов».
+3. **`37_cross_layer_memory_bus`** — самый дешёвый из творческих механизмов:
+   ранние слои пишут сжатый банк rank r, поздние читают cross-attention;
+   переиспользует `matmul`/`masked_softmax`/`KvCache`. Прототип + тесты
+   причинности и full-vs-cache, затем 2 сида против `28_4l`.
+
+*Tier 2 — после Tier 1 (средняя цена/риск, польза скорее для длинного
+контекста/памяти):*
+4. **`38_event_memory`** — surprise-gated event memory: сначала синтетический
+   recall/needle-in-haystack, затем LM при появлении длинного контекста.
+5. **`39_hierarchical_segmentation`** — динамические split/merge-сегменты:
+   сначала тесты причинности/длины/шума, потом LM.
+6. **`40_quantized_embeddings`** — int8/int4-хранение таблицы эмбеддингов для
+   inference/export (per-row scale): практичная память/чекпоинт, не quality.
+   Делать после фиксации архитектуры.
+
+*Tier 3 — позже (нишевые/рискованные/дорогие):*
+7. **`41_phasor_attention`** — фазовое/интерференционное внимание: нужен
+   отдельный ops + backward, сначала synthetic binding/recall.
+8. **`42_context_to_weights`** — гиперсеть «контекст → low-rank веса»:
+   ниша адаптации к документу, риск вырождения/нестабильности.
+9. **`43_latent_branching`** — K латентных ветвей: compute ×K, риск коллапса.
+10. **`44_register_file`** — soft register file: алгоритмическая синтетика
+    (copy/sort/арифметика), не приоритет для TinyShakespeare.
+
+*Tier 4 — отложено/заморожено:*
+- hash-эмбеддинги, VQ/PQ, byte-level/tokenizer-free, PKM — ниша больших
+  словарей/памяти, для `vocab=1024` проигрывают по ожидаемой пользе;
+- adaptive/hierarchical/sampled softmax — только для `vocab` 100k+;
+- `33_gemma_align_wide_hd64`, `mixtral_moe`, `deepseek_moe`,
+  `deepseek_v3_2_sparse`, V4 — низкий приоритет/опционально;
+- long-context `seq 256/512/1024`, chunked WY-скан GDN, блочный/IO-aware
+  attention (FlashAttention-подобный) — отдельный протокол; если цель
+  смещается в длинный контекст, поднять в Tier 2.
+
+### Предложение 21.12.2026 (обсуждается): расширенный референс Mistral/DeepSeek
+
+Завести отдельный замороженный набор `results/reference_extended_5seeds/`
+(основной протокол 2000 шагов, 5 сидов), не трогая `results/reference_5seeds/`:
+`mistral_dense` (SWA+GQA+SwiGLU+RMSNorm+RoPE; масштабы ~0.26/0.87/1.54M),
+`mixtral_moe` (top-2), `deepseek_mla` (латентный K/V, ~0.26M и ~1.54M),
+`deepseek_moe` (fine-grained + shared expert), опционально `deepseek_v3_lite`
+(MLA+MoE) и MTP как aux-loss. Порядок: Mistral dense → MLA → MoE → MTP →
+заморозка extended reference. Это маленькие синтетические пресеты, не
+реальные веса Mistral/DeepSeek; детали и код-заметки — в `IDEAS.md` (§6).
+**Проверка реальных весов Mistral выполнена (21.12.2026):** `Ministral 3B`
+в Q4_K_M GGUF (`out/models/Ministral-3b-instruct.Q4_K_M.gguf`, ~1.997 ГБ,
+SHA-256 совпал) запущен через `gguf_generate --raw` **без f32 и без `.llmw`**
+(mmap + деквант на лету): форма `vocab=32000 d_model=4096 layers=14
+heads=32/8 head_dim=128 ffn=14336`, KV-кэш 28 МБ; ответ на `"The capital of
+France is"` — связный текст, но медленно (2339 мс/ток, скалярный `matvec`).
+Подробности и логи — `results/tessera_progress/mistral_q4/README.md`.
+
+**Бюджет/lr (21.12.2026):** `17_budget_lr4e4_wide_hd64` (`lr=4e-4`,
+`grad_clip=5.0`, 2000 шагов, 5 сидов) завершён: **3.49549 ± 0.00708** против
+**3.58885 ± 0.00234** у `13` (Δ **−0.0934**, 5/5 сидов; ppl 32.97, acc
+29.36%, top-5 49.53%, BPB 2.1339, ctx gain 0.1856; clip ~0%, best_step=2000
+у всех). `18_budget_lr5e4_wide_hd64` (`lr=5e-4`, `grad_clip=5.0`, 2000
+шагов, 5 сидов 1234–1238) завершён: **3.44972 ± 0.00903** против
+**3.49549 ± 0.00708** у `17` (Δ **−0.0458**, 5/5 сидов лучше; ppl 31.49,
+acc 29.58%, top-5 50.05%, MRR 0.3970, BPB 2.1060, ctx gain 0.1785; clip
+~0.02%, `best_step=2000` у всех) — новый лучший результат на 2000 шагах.
+Полный Debug `ctest` после GGUF/Mistral/MTP правок — 34/34; после
+добавления `Train.DeepSeekPresetsTrainAndCheckpoint` группа `Train` —
+35/35. Release `train.exe` пересобирается с DeepSeek-пресетами.
+
+**DeepSeek MLA (21.12.2026):** первый пресет DeepSeek реализован и покрыт
+тестами: `ModelConfig::deepseek_mla()` (~1 535 968 параметров: d_model=128,
+6 слоёв, 4 головы, head_dim=64, ffn=385, `mla_kv_rank=16`,
+`mla_rope_dim=16`). В `Attention` добавлена ветка `forward_mla` (Q
+content+rope, латент K/V → RMSNorm → up K/V, общий decoupled K rope,
+scores = content+rope, scale `1/sqrt(head_dim+rope_dim)`); `KvCache`
+хранит только латент и k_rope (`append_mla`, 49 152 байта на 6 слоёв при
+ctx=64); формат чекпоинта v11 (старые v1–v10 читаются). Тесты:
+`Model.DeepSeekMlaPresetAndKvCacheMatches`, `DeepSeekMlaBackwardIsFinite`,
+`DeepSeekMlaValidationRejectsBadConfigs`, `Infer.CacheAllocatesOnlyNeededKvBuffers`;
+Debug `ctest` — 34/34. Детали — `IDEAS.md` (§7),
+`results/tessera_progress/deepseek/README.md`.
+
+**DeepSeekMoE, V2/V3 и MTP (21.12.2026):** добавлены `MoEFeedForward`
+(router top-k, routed SwiGLU-эксперты + shared, softmax/sigmoid, aux-loss
+V2), поля конфига (`n_routed_experts`, `top_k_experts`, `n_shared_experts`,
+`moe_ffn_hidden`, `moe_sigmoid_score`, `moe_aux_loss_coef`,
+`moe_routed_scale`), пресеты `deepseek_v2` (MLA+MoE 8 routed top-2 + 2
+shared, h=38, **1 530 592** параметра) и `deepseek_v3` (MLA+MoE 8 routed
+top-2 + 1 shared, h=41, sigmoid/routed_scale=2.5, aux-loss-free bias,
+MTP — **1 538 320** параметров). MTP (`mtp_depth=1`, `mtp_loss_weight=0.3`):
+`RMSNorm(hidden_t) + RMSNorm(Emb(t+1)) → Linear(2d→d) → общая голова`,
+aux-CE на `t+2` в `Model::loss`.
+
+**Aux-loss-free bias V3 и Mistral dense (21.12.2026):** добавлено поле
+`moe_balance_bias_gamma` (V3: 0.001), non-trainable буфер
+`block.i.moe.balance_bias` на MoE-слой (выбор top-k по
+`sigmoid + bias`, обновление после `optimizer.step()` через
+`Model::update_moe_balance_bias()`); чекпоинт **v14** (v11 MLA, v12 MoE,
+v13 MTP, v14 gamma). Добавлен пресет `mistral_dense` (Mistral 7B-style:
+SwiGLU, RMSNorm, RoPE theta=10000, GQA 4/2, head_dim=64, ffn=296, untied
+embeddings, без bias/QK-нормы) — **1 535 616 параметров**. Тесты:
+`Model.DeepSeekMoePresetsWork` (с обновлением bias),
+`Model.MistralDensePresetAndKvCacheMatches`,
+`Train.MistralPresetTrainsAndCheckpoints`, `Train.ReadsOlderCheckpointFormat`
+(v14); Model — 34/34, Train — 36/36. Упрощения/отклонения: плотный проход по всем
+экспертам с нулевыми гейтами; MTP — один Linear без полного блока;
+aux-loss-free bias — знаковый шаг ±gamma по среднему за батч, в resume-снимке
+trainer не сохраняется. Детали —
+`results/tessera_progress/deepseek/README.md`,
+`results/tessera_progress/mistral/README.md`.
+
+**Правило сравнения DeepSeek/Mistral (21.12.2026):** все модели DeepSeek и
+Mistral сравниваются на **5 сидах** `1234–1238` (как `gemma`/`qwen`/
+`tessera`: 11 пресетов × 5 = 55 прогонов в `reference_5seeds`). 2 сида —
+только ранний скрининг (проверка обучаемости/стабильности), не финальная
+аналитика. `19_deepseek_mla` после скрининга 1234–1235 добирается до
+1236–1238; `20_deepseek_v2` и `21_deepseek_v3` — сразу 5 сидов;
+`22_mistral_dense` — 5 сидов для Mistral 7B-style dense (1 535 616
+параметров). Реальный Ministral 3B Q4 — отдельная проверка весов, не
+5-сидовый бенчмарк. `mixtral_moe` (top-2 MoE) — опционально позже.
+
+**Структурные эксперименты и новый чемпион (21.12.2026):** `32_geglu` —
+ничья с SwiGLU (Δ −0.0047 на 2 сидах), `29_gqa4` — ничья (Δ −0.0002),
+`28_8l` — хуже (+0.0204), `30_wide_shared` — хуже (+0.0167). Прошли:
+`28_budget_4l_wide_hd64` (4 слоя, ffn=657, 1 536 132) — **3.39715 ± 0.00741**
+на 5 сидах (Δ −0.0161 к `26`, 4/5 сидов), fullval **3.50542 ± 0.01000** —
+новый чемпион по полной валидации (5/5 сидов лучше `26`); и
+`31_budget_wide_hybrid` (GDN 3:1, 8 слоёв, 1 534 712) — **3.38994 ± 0.01063**
+(Δ −0.0234 к `26`, 5/5 сидов, лучший по 8-батчевой оценке), fullval
+**3.52436 ± 0.00602** (второй, лучше `26` на −0.0110, хуже 4L на +0.0189;
+медленнее ~660 с против ~550 с).
+
+**Результаты 5-сидовых DeepSeek/Mistral (21.12.2026, завершено):**
+`19_deepseek_mla` — **3.71915 ± 0.01928** (ppl 41.24, acc 25.21%, BPB 2.2705,
+608.7 с); `20_deepseek_v2` — **3.82123 ± 0.02217** (ppl 45.67, acc 23.37%,
+BPB 2.3328, 671.1 с); `21_deepseek_v3` — **3.83068 ± 0.01713** (ppl 46.10,
+acc 23.46%, BPB 2.3385, 680.5 с); `22_mistral_dense` — **3.60041 ± 0.01718**
+(ppl 36.62, acc 26.80%, BPB 2.1980, 429.4 с). Всего 22 эксперимента, 110
+прогонов; сводное сравнение — `results/tessera_progress/family_comparison.md`.
+Вывод: `mistral_dense` — лучшая из новых (в пределах +0.012 ната от `gemma3`
+3.58861 и +0.009 от `tessera_wide_hd64` 3.59115) и быстрее; `deepseek_mla`
+хуже dense-лидеров на +0.119…+0.131 ната; DeepSeekMoE на tiny-бюджете хуже
+чистой MLA (V2 +0.1021, V3 +0.1115), V3 с bias+MTP не лучше V2 (+0.0094 в
+пределах разброса).
+
+### Новые идеи механизмов (22.12.2026, до prior-art проверки)
+
+После прохождения Tier 1–3 (34–44) все механизмы дали ≤ базы на TinyShakespeare
+2000/seq64; ниже — свежие идеи, которые стоит проверить в первую очередь.
+Полные карточки (суть, почему может сработать, код, тест, риски) — в
+`IDEAS.md` §9. Перед любой реализацией — обязательный prior-art обзор и
+минимальный synthetic/unit-тест.
+
+**Быстрые кандидаты на текущем 2000-шаговом протоколе:**
+1. `45_cpc_aux` — contrastive predictive coding (InfoNCE) между hidden_t и
+   hidden_{t+k}/слоями; не меняет инференс и число параметров.
+2. `46_kwta_ffn` — sparse dictionary FFN: overcomplete словарь + top-k
+   k-WTA без router; прямой конкурент dense FFN при равном бюджете.
+3. `47_signed_event_memory` — возбуждающие + тормозящие слоты event memory;
+   сначала synthetic recall/needle, затем LM.
+4. `48_predictive_error_residual` — «delta-слои»: передавать инновацию
+   `h − P_l(h)` с дешёвым low-rank предиктором.
+
+**Средний приоритет / длинный контекст:**
+5. `49_ortho_frames` — обучаемые Householder/Cayley фреймы между слоями.
+6. `50_multiscale_ema` — per-channel адаптивные multi-timescale EMA-часы
+   (основной смысл — seq 256/512/1024, после chunked GDN/блочного attention).
+7. `51_adaptive_latent_lookahead` — латентные шаги только для неуверенных
+   токенов; сначала синтетика на алгоритмику.
+
+**Позже / выше риск:**
+8. `52_write_protect_scratchpad` — scratchpad с write-protect и
+   read-before-write (модернизированный NTM/DNC).
+9. `53_anti_experts` — отрицательные эксперты/анти-эксперты в FFN/MoE.
+
+Оценка: `45` и `46` — самые дешёвые и вероятные для 2000 шагов; `47/48` —
+следом; `50/51` — только после перехода к длинному контексту/синтетике.
+
+### Протокол выполнения механизмов 45–53 (согласовано 22.12.2026)
+
+- **Последовательно, по одному:** реализовать → протестировать → clean
+  Debug/Release → smoke → скрининг → вывод → следующий механизм. Не
+  реализовывать все девять сразу и не смешивать механизмы в одном прогоне.
+- **Делегирование агентам:** каждая из задач 45–53 поручается отдельному
+  субагенту (как при создании Gemma/Qwen): агент получает ТЗ и baseline-ветку,
+  сам пишет код, unit/synthetic/Train-тесты, делает clean Debug/Release,
+  smoke-тест, обучение/скрининг, проверяет аналитику и оформляет
+  `results/tessera_progress/<эксперимент>/experiment.md`; в ответ возвращает
+  полный отчёт (результаты, метрики, логи, файлы, вывод/negative result).
+  Главный агент ставит задачу, проверяет отчёт и обновляет сводные
+  `PLAN.md`/`README.md`/`summary.md`, не засоряя основное окно деталями.
+  Агенты работают по одному (или в отдельных worktree) из-за общих файлов
+  `config.*`, `model.*`, `kv_cache.*`, `checkpoint.cpp`, `tests`; параллельная
+  запись в один и тот же файл запрещена.
+- **Git:** сначала зафиксировать текущее проверенное состояние (`28_4l`,
+  механизмы 34–44, документация) как baseline-коммит на `main`; каждый
+  механизм — отдельная ветка от этого baseline (`mech/45-cpc-aux`,
+  `mech/46-kwta-ffn`, …). Механизм не прошёл — ветка/negative result
+  сохраняются, `main`/baseline не меняется; при пользе — merge/кандидат.
+- **Изоляция и бюджет:** каждый механизм включается отдельно поверх
+  неизменной базы `28_budget_4l_wide_hd64`; целевой бюджет ~1.536M
+  параметров (компенсация через `ffn_hidden` или явный расчёт), по
+  умолчанию механизмы выключены (`0`/`-1`) и не меняют baseline-пресеты.
+- **До LM-прогона обязательно:**
+  1. prior-art check по идее;
+  2. unit/synthetic-тесты: forward, backward (конечные и ненулевые
+     градиенты), причинность, `full forward == пошаговый KvCache` и
+     `kv_bytes` (если есть состояние/кэш), детерминизм; для дискретных/
+     синтетических механизмов — отдельный synthetic-тест (copy/recall/
+     needle/сортировка/причинность);
+  3. Train-тест: overfit батча, save/load чекпоинта с инкрементом версии
+     формата, совпадение логитов; тесты `Model` и `Train` зелёные;
+  4. clean Debug-сборка и тесты → clean Release AVX2-сборка → smoke-тест
+     (2 шага).
+- **Скрининг:** TinyShakespeare, `data/shakespeare-1024.bpe`, 2000 шагов,
+  batch 16, seq 64, dropout 0, `eval_batches=8`, Release AVX2, 4 потока,
+  `lr=7e-4`, `grad_clip=5.0`, `weight_decay=0.1`, сиды `1234–1235`.
+  Сравнение с **неизменной** базой `28_budget_4l_wide_hd64` на тех же
+  сидах (при необходимости вторая точка — `31_budget_wide_hybrid`).
+- **Расширение:** 2-сидовый скрининг — только ранний отсев. Если механизм
+  устойчиво лучше на обоих сидах / выше шума — добор до **5 сидов
+  `1234–1238`** и **полной валидации** (`eval_batches=-1`); затем итоговое
+  сравнение на 5 сидах с Gemma, Qwen, DeepSeek, Mistral и Tessera
+  (замороженные `results/reference_5seeds/` не изменять). Если ничья/хуже —
+  negative result фиксируется, в 5 сидов не добираем.
+- **Документация:** на механизм — `results/tessera_progress/<эксперимент>/`
+  (`experiment.md`, `experiment.json`, чекпоинты, метрики, логи); обновлять
+  `PLAN.md`, `IDEAS.md`, `results/tessera_progress/README.md`,
+  `summary.md`; все отрицательные результаты сохранять.
+- **Порядок:** `45_cpc_aux` → `46_kwta_ffn` → `47_signed_event_memory` →
+  `48_predictive_error_residual` → `49_ortho_frames` → `50_multiscale_ema`
+  → `51_adaptive_latent_lookahead` → `52_write_protect_scratchpad` →
+  `53_anti_experts`. Для `50/51` основной смысл раскрывается на длинном
+  контексте (`seq 256/512/1024`) / синтетике; на 2000/seq64 они тоже
+  проверяются, но длинный контекст — отдельный этап.
+
+

@@ -88,7 +88,24 @@ Pre-norm, RMSNorm, RoPE, GQA, SwiGLU, без bias, tied embeddings.
 - [x] **M11. Дропаут.** Первый приём, который на нашем масштабе измеримо помогает, — и объяснение, почему в больших моделях от него отказались.
 - [x] **M12. Возобновление обучения.** Снимок с моментами Адама и переигрыванием порядка батчей: прерванный прогон продолжается побитово так же, как шёл бы непрерывный.
 - [x] **M13. Производительность.** Векторные микроядра с выбором во время работы, пул потоков, блочный обход видов, деление поэлементных операций, своя экспонента, векторное транспонирование при упаковке и умножение без упаковки для мелких матриц — шаг обучения в 7.7 раза быстрее, и результат по-прежнему не зависит ни от числа ядер, ни от набора инструкций.
-- [ ] Необязательный хвост: квантизация int8/q4, чтение GGUF, многофайловые модели.
+- [x] **M14. GGUF (llama.cpp / Ollama).** Заголовок, метаданные, описания
+  тензоров и деквантование распространённых типов GGML (Q4_0, Q5_0, Q8_0,
+  K-кванты, F16/BF16/F32) в float32; импорт GGUF семейств Gemma (1–4),
+  Qwen2/Qwen2.5, Qwen3 dense и Qwen3.5 (гибрид Gated DeltaNet + full
+  attention) в `.llmw`, чекпоинт v9 (Gemma 4 — PLE, shared KV,
+  per-layer head_dim/FFN, частичный RoPE, V-норма без веса,
+  layer_output_scale; Qwen3 — SwiGLU, QK-норма, head_dim; Qwen2/Qwen2.5 —
+  SwiGLU, bias у q/k/v, скользящее окно, `mlp_bias` и `rope_scaling`
+  linear/yarn/llama3; Qwen3.5 — Gated DeltaNet, partial RoPE, output gate),
+  экспорт обученной модели и словаря `.bpe` обратно в GGUF (F32, F16, Q8_0,
+  Q4_0), токенизатор из метаданных `tokenizer.ggml.*` (Gemma SentencePiece,
+  `gemma4`, байтовый BPE с правилами GPT-2/Qwen2), шаблон чата из
+  `tokenizer.chat_template` (Gemma 1–4 и ChatML/Qwen) и квантованный инференс
+  прямо по GGUF (mmap, K-кванты, Q8-активации, KV-кэш, Gemma 1–4,
+  Qwen2/Qwen2.5, Qwen3 dense и Qwen3.5); утилиты `gguf_info`, `import_gguf`,
+  `export_gguf`, `gguf_generate`.
+- [ ] Необязательный хвост: квантизация int8/q4, хранение весов модели в
+  квантованном виде, многофайловые модели.
 
 ## Структура
 
@@ -104,7 +121,7 @@ src/nn/       конфигурация с развилками, слои, мод
 src/tokenizer/byte-level BPE, токенизатор HuggingFace, предтокенизация
 src/train/    AdamW, расписание скорости, цикл обучения
 src/data/     корпус в токенах, выборка батчей
-src/serialize/чекпоинты, JSON, safetensors, раскладка HuggingFace
+src/serialize/чекпоинты, JSON, safetensors, GGUF (чтение и импорт), раскладка HuggingFace
 src/infer/    сэмплирование и генерация
 tests/        тесты, по одному набору ctest на компонент
 apps/         исполняемые файлы
@@ -134,8 +151,12 @@ tools/        генератор таблиц Unicode (запускается в
 | `bpe_train` | текст, размер словаря | учит словарь, пишет `.bpe` |
 | `train` | текст, словарь, пресет, шаги, батч | учит модель, пишет `.llmw` |
 | `generate` | чекпоинт, словарь, затравка | продолжает текст |
-| `finetune` | чекпоинт, словарь, новый корпус | дообучает: адаптерами против полного |
+| `finetune` | чекпоинт, словарь, новый корпус | дообучает LoRA (с сохранением `.llmw`/`.gguf`) и сравнивает с полным |
 | `ablate` | текст, словарь | таблица абляций с разбросом по зёрнам |
+| `gguf_info` | файл `.gguf` | метаданные, список тензоров, чтение/деквантование тензора, конфигурация и проверка токенизатора |
+| `import_gguf` | файл `.gguf`, окно | переносит Gemma 1–4, Qwen2/Qwen2.5 и Qwen3 из GGUF в `.llmw` (реальная Gemma 4 ограничена памятью float32) |
+| `export_gguf` | `.llmw`, `.bpe`, квантование | экспортирует обученную Gemma 1–4, Qwen2/Qwen2.5 или Qwen3 и словарь в GGUF |
+| `gguf_generate` | файл `.gguf`, затравка | генерация Gemma 1–4, Qwen2/Qwen2.5 и Qwen3 прямо по квантованному GGUF (mmap, K-кванты, PLE/shared KV, QK-норма, bias, шаблон чата из `tokenizer.chat_template`) |
 | `bench_gemm` | — | производительность перемножения матриц |
 | `bench_model` | пресет, батч | скорость прямого и обратного прохода |
 | `llm_tests` | имя набора | тесты |
@@ -363,6 +384,56 @@ Well him, in their sistering stra
 реальная беда — экспонента теряет точность, — и лечится Z-loss, который
 штрафует ровно эту величину. Смотреть на неё надо относительно log(vocab):
 при логитах около нуля log Z равен именно ему (для словаря 1024 это 6.93).
+
+### Расширенная аналитика
+
+Помимо печати в консоль, `train` пишет рядом с чекпоинтом четыре файла:
+
+- `<чекпоинт>.metrics.json` — полная сводка: конфиг, параметры по группам,
+  слои, память архитектуры, runtime, loss/quality/dynamics, происхождение
+  прогона (`run_info`: команда, время, компилятор, флаги, CPU, потоки, git
+  commit/dirty, FNV-1a хеши корпуса/словаря/конфига, пиковый RSS);
+- `<чекпоинт>.history.csv` — траектория по шагам: `train_loss`, `learning_rate`,
+  `grad_norm`, `grad_clipped`, `grad_cosine`, `update_ratio`, тайминги
+  forward/backward/optimizer и нормы градиента по 15 группам параметров;
+- `<чекпоинт>.validation.csv` — история замеров на проверочной выборке: loss,
+  accuracy/top-5/top-10, MRR, mean rank, энтропия, log Z, ECE, Brier, BPB,
+  разброс и bootstrap 95% CI по батчам, потери по частотам токенов, четвертям
+  и позициям окна;
+- `<чекпоинт>.layers.csv` — послойная сводка на конце прогона: число
+  параметров, grad/weight нормы, относительное изменение весов, update ratio,
+  RMS/max abs/kurtosis остатка, энтропия внимания по головам и доля мёртвых
+  голов, позиционная дистанция, sink/previous-token масса, open/saturated
+  вентили, норма shared-KV адаптера, статистика GDN (`state_rms`, `alpha`,
+  `beta`, `decay`, output gate).
+
+В `metrics.json` дополнительно входят: разброс по батчам и bootstrap-интервал,
+потери по позициям `0..seq-2`, разрез по 10/100 самым частым токенам и хвосту,
+top-5/top-10/MRR/mean rank/ECE/Brier/BPB, перцентили grad norm и update ratio,
+косинус градиентов соседних шагов, статистика loss-скачков, тайминги
+forward/backward/optimizer/validation/checkpoint, аналитическая оценка FLOPs по
+компонентам (линейные слои, внимание, GDN), признаки насыщения вентилей,
+параметры и состояние GDN по слоям, а также полная история валидации.
+Значения NaN (например, статистика внимания у linear-слоя гибрида) пишутся как
+JSON `null`.
+
+### Референсные прогоны (5 сидов)
+
+Результаты 55 референсных прогонов (11 моделей × сиды 1234–1238) на
+TinyShakespeare собраны в `results/reference_5seeds/`, и вся сводная
+информация продублирована в md-файлах, чтобы не зависеть от контекста чата:
+
+- `results/reference_5seeds/README.md` — канонический документ: протокол,
+  таблица архитектуры/памяти, mean ± std, per-seed val loss, проверка полноты
+  (55 metrics, 0 пропусков, 2000 строк истории, 10 замеров валидации,
+  совпадение seed 1234 со старыми прогонами), наблюдения и команды
+  воспроизведения;
+- `results/reference_5seeds/summary.md` — генерируемая сводка (mean ± std,
+  per-seed val loss, архитектура/память, verification, seed-1234 match);
+- `PLAN.md` — раздел «Референсные 5 сидов: Gemma / Qwen / Tessera».
+
+Сырые данные: `summary.csv`, `summary_by_model.csv` и
+`<preset>/seed_<seed>/` (метрики, CSV-истории, чекпоинты, `train.log`).
 
 ### Что видно за прогон
 
@@ -828,6 +899,36 @@ But that we have heard a fellow to my wife?
 **Предельный сдвиг домена адаптерам не по силам.** Они меняют то, как модель
 смотрит на контекст, а не то, какими токенами она оперирует.
 
+### Ключи `finetune` и сохранение результата
+
+```sh
+finetune model.llmw мой.bpe новые_примеры.txt 300 \
+  --rank 8 --alpha 16 --targets q,v,ffn \
+  --out model_lora.llmw --gguf model_lora.gguf --quant q4_0 \
+  --prompt "привет" --lora-only
+```
+
+- `--steps N` (или прежний позиционный `[шагов]`) — число шагов LoRA (по
+  умолчанию 500);
+- `--rank R`, `--alpha A` — ранг и масштаб адаптера (по умолчанию 8 и 16);
+- `--targets q,k,v,o,ffn|all` — к каким проекциям цеплять адаптеры (по
+  умолчанию `q,v`);
+- `--out файл.llmw` — после обучения адаптеры вплавляются (`merge_lora`), и
+  модель сохраняется в чекпоинт (исходный чекпоинт не перезаписывается);
+- `--gguf файл.gguf` — дополнительно экспортировать вплавленную модель в GGUF
+  (`--quant f32|f16|q8_0|q4_0`, по умолчанию `q8_0`; поддержаны архитектуры
+  Gemma 1–4, Qwen2/Qwen2.5 и Qwen3 — для обычных Llama-подобных пресетов
+  будет понятный отказ);
+- `--prompt "текст"` — затравка для демонстрационного примера (раньше было
+  жёстко `"void "`);
+- `--lora-only` — не запускать сравнение с полным дообучением;
+- без `--out`/`--gguf` программа, как и раньше, только печатает метрики и
+  пример.
+
+Ограничение: это дообучение наших `.llmw`-моделей с `.bpe`-словарём; скачанные
+GGUF (Gemma 1–4, Qwen2/Qwen2.5, Qwen3) квантованным раннером только
+генерируются, обучения/LoRA в нём нет.
+
 ## Чтение чужих моделей
 
 Всё предыдущее — про модель, обученную нами. Этот раздел про обратное: взять
@@ -906,10 +1007,412 @@ RoPE и GQA совпадают с общепринятыми до последн
 добавил бы модели свободные члены, которых мы не считаем, а `rope_scaling` —
 растяжение позиций; веса при этом остались бы правильными, а ответы нет.
 
-По той же причине отвергаются: не-Llama архитектуры (у Gemma нормировка
-умножает на `1 + вес`, у Qwen2 есть свободные члены у проекций внимания),
-квантованные типы весов, `dropout` в токенизаторе, незнакомый образец
-разбиения и модель, разложенная по нескольким файлам.
+По той же причине отвергаются: посторонние архитектуры (например, MoE-варианты
+Qwen), неизвестные виды `rope_scaling` (поддержаны `linear`, `yarn`, `llama3`),
+квантованные типы весов, `dropout` в токенизаторе, незнакомый образец разбиения
+и модель, разложенная по нескольким файлам. `attention_bias` поддержан только
+для Qwen2/Qwen2.5 (bias у q/k/v), `mlp_bias` — для Llama/Qwen2/Qwen3.
+
+### Gemma 1, 2 и 3
+
+Поддерживаются текстовые архитектуры `gemma`, `gemma2`, `gemma3_text`
+(и текстовая часть мультимодальной `gemma3`, где `text_config` вложен в
+`config.json`). Отличия семейства заведены отдельными полями `ModelConfig`
+и работают как при импорте чужих весов, так и при обучении с нуля:
+
+- **RMSNorm Gemma** (`NormKind::kGemmaRmsNorm`) умножает на `(1 + w)`, а не
+  на `w`; вектор веса стартует с нуля. Та же нормировка используется для
+  QK-нормы Gemma 3.
+- **GeGLU** (`FfnKind::kGeGlu`) — три матрицы с вентилем и активацией GELU
+  в tanh-приближении (`gelu_pytorch_tanh`).
+- **Масштаб эмбеддингов** `sqrt(hidden_size)` после таблицы токенов.
+- **Сэндвич-нормировка** Gemma 2/3: нормируются вход и выход внимания и
+  FFN (четыре нормировки на слой).
+- **Мягкие ограничения** логитов внимания и выхода через `tanh`
+  (`attn_logit_softcapping`, `final_logit_softcapping`, у Gemma 2 — 50 и 30).
+- **Скользящее окно** внимания для локальных слоёв
+  (`sliding_window`, `sliding_window_pattern`: у Gemma 2 — каждый второй
+  слой, у Gemma 3 — пять локальных и один глобальный) и **две частоты
+  RoPE** у Gemma 3 (`rope_theta` для глобальных, `rope_local_base_freq` для
+  локальных).
+- **Размерность головы** `head_dim` отдельно от `d_model / n_heads` и
+  масштаб оценок внимания `query_pre_attn_scalar`.
+
+Токенизатор Gemma (`tokenizer.json`) читается `HfTokenizer` в режиме
+SentencePiece BPE: нормализатор заменяет пробел на `▁`, словарь хранит
+куски с `▁`, слияния применяются по рангу, неизвестный символ раскладывается
+в байтовые токены `<0xXX>` (`byte_fallback`), декодер возвращает `▁` в
+пробел. Для импорта:
+
+```sh
+./build/import_hf каталог_модели  gemma.llmw  512
+./build/generate  gemma.llmw tokenizer.json "Hello" 64 0.8
+```
+
+Для обучения **с нуля на своих текстах** те же архитектуры доступны
+пресетами `gemma1`, `gemma2`, `gemma3`, `gemma4`, `qwen3`, `qwen2` в `train`
+(свой словарь `.bpe`):
+
+```sh
+./build/bpe_train мои_тексты.txt мой.bpe 1024
+./build/train     мои_тексты.txt мой.bpe gemma1 1000 16
+./build/train     мои_тексты.txt мой.bpe gemma2 1000 16
+./build/train     мои_тексты.txt мой.bpe gemma3 1000 16
+./build/train     мои_тексты.txt мой.bpe gemma4 1000 16
+./build/train     мои_тексты.txt мой.bpe qwen3 1000 16
+./build/train     мои_тексты.txt мой.bpe qwen2 1000 16
+./build/train     мои_тексты.txt мой.bpe tessera 1000 16
+```
+
+### Tessera (собственная архитектура)
+
+Пресеты: `tessera` (чистая dense-база; после `01_vnorm_off` совпадает с
+`qwen3`), `tessera_long` (5 локальных + 1 глобальный слой,
+`layer_rope_theta` 10k/1M, частичный RoPE у глобального слоя,
+`layer_output_scale`, `sandwich_norm`), `tessera_hybrid` (Gated DeltaNet 3:1 +
+полное внимание, partial RoPE, output gate), `tessera_shared` (явная карта
+`layer_kv_sources`, low-rank поправки `shared_kv_rank`, `sandwich_norm`),
+`tessera_wide` (wide-версия long+sandwich: `d_model=128`, `ffn_hidden=352`,
+1 240 582 параметра) и `tessera_wide_hd64` (то же с `head_dim=64`,
+1 535 878 параметров — паритет с `gemma3`).
+База: pre-norm RMSNorm, SwiGLU/GeGLU, RoPE `theta=1e6`, GQA, QK-норма, явный
+`head_dim`, tied embeddings; без bias и softcap. V-норма была включена в
+первых референсных прогонах, но после `01_vnorm_off` (4.3201 против 4.4135 у
+старой базы, побитовое совпадение с `qwen3`) отключена по умолчанию;
+включается override-ом `v_norm=true`. `sandwich_norm` в `long`/`shared`
+закреплён по итогам `08_long_sandwich`/`09_shared_sandwich`; wide-пресеты —
+чемпионы `11_wide_long_sandwich` (3.6288) и `12_wide_long_hd64` (3.5912,
+статистическая ничья с `gemma3`). Референсные 5-сидовые прогоны заморожены в
+`results/reference_5seeds/` и отражают конфигурации до этих изменений;
+подробности и промежуточные результаты — в `results/tessera_progress/`.
+Чекпоинт v10 хранит новые поля Tessera и читает старые v1–v9.
+`KvCache` теперь реально не выделяет K/V для shared-KV и `linear_attention`
+слоёв и хранит локальные слои кольцом на `sliding_window` (с `key_offset` в
+маске); Gated DeltaNet считается fused-ядром `ops/gdn.cpp` (forward/backward
+без per-token autograd-цикла), а causal depthwise conv1d + SiLU — fused-ядром
+`ops/conv1d.cpp` (`autograd::causal_conv1d_silu`; `tessera_hybrid` benchmark
+200 шагов: 15.39 с, 66.7 мс/шаг p50, 13 307 ток/с — 1.8× быстрее версии с
+fused GDN без fused conv и ~3× быстрее старого референса по шагу).
+Banded-attention для обучения/prefill,
+chunked-параллельный GDN и длинный контекст `seq 256/512/1024` — следующие
+шаги; факторизованная PLE/MoE, MTP и мультимодальность остаются отдельными
+этапами. Протокольные overrides для проверок устойчивости задаются env
+`LLM_GRAD_CLIP`, `LLM_LR`, `LLM_EVAL_BATCHES`, `LLM_WARMUP_STEPS` (см.
+`results/tessera_progress/run_stage.ps1`).
+
+Пресеты небольшие по размерам (как `nano`), но включают все перечисленные
+черты семейства. `gemma4` дополнительно включает PLE, shared KV (5 из 10
+слоёв), разные `head_dim`/FFN у SWA и глобальных слоёв, V-норму без веса,
+`layer_output_scale` и частичный RoPE. `qwen3` включает SwiGLU, QK-норму по
+`head_dim` и явную размерность головы (`head_dim_override`). `qwen2` (он же
+`qwen2.5`) включает SwiGLU и bias у q/k/v проекций. Чекпоинт версии 8 хранит
+`attention_bias`, `mlp_bias` и параметры `rope_scaling` (`linear`/`yarn`/
+`llama3`), старые чекпоинты версий 1–7 читаются с прежними значениями по
+умолчанию. Включённое скользящее окно Qwen2 (`use_sliding_window=true`)
+поддержано в HF-конфиге/модели (локальные слои — суффикс
+`[max_window_layers, n_layers)`), но не экспортируется в GGUF.
+Ограничения: `rope_scaling` видов `dynamic`/`longrope`/`mrope`/`su`, а также
+не-текстовые части мультимодальных моделей (веса `vision_tower`/
+`multi_modal_projector` при импорте остаются в списке неиспользованных) не
+реализуются; шардированные `model-*.safetensors` по-прежнему не читаются.
+
+### GGUF (Ollama / llama.cpp)
+
+`serialize/gguf.*` читает формат GGUF версий 2 и 3: заголовок, метаданные всех
+типов (числа, `bool`, строки, массивы), описания тензоров и выравнивание
+`general.alignment`. `GgufFile::read_tensor` читает и деквантует тензор в
+float32-`Tensor`; размерности переворачиваются из порядка GGML (`ne[0]` —
+непрерывная ось) в форму нашего `Tensor`, поэтому двумерный вес линейного слоя
+получается сразу в раскладке HuggingFace `(выход, вход)`.
+
+Поддержаны типы F32, F16, BF16, F64, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1,
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K. Незнакомый или неподдержанный тип —
+отказ с именем тензора и номером типа, а не чтение мусора.
+
+Просмотр файла, проверка деквантования, конфигурации и токенизатора:
+
+```sh
+./build/gguf_info модель.gguf
+./build/gguf_info модель.gguf --tensor blk.0.attn_norm.weight
+./build/gguf_info модель.gguf --config 2048
+./build/gguf_info модель.gguf --encode "Hello world!"
+./build/gguf_info модель.gguf --encode-file строки.txt
+```
+
+Импорт GGUF семейств Gemma (`general.architecture` = `gemma`, `gemma2`,
+`gemma3`, `gemma4`), Qwen2/Qwen2.5 (`qwen2`) и Qwen3 dense (`qwen3`) в наш
+чекпоинт и генерация с токенизатором прямо из GGUF-файла:
+
+```sh
+./build/import_gguf gemma.gguf gemma.llmw 512
+./build/generate gemma.llmw gemma.gguf "Hello" 64 0.8
+```
+
+`serialize/gguf_import.*` разбирает метаданные в `ModelConfig` (параметры
+`<arch>.block_count`, `embedding_length`, `feed_forward_length`,
+`attention.head_count/kv/key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`,
+`attn_logit_softcapping`, `final_logit_softcapping`, `attention.sliding_window`,
+`rope.freq_base_swa`; особый масштаб внимания 27B-моделей — как в llama.cpp).
+Для Gemma 4 дополнительно читаются массивы `feed_forward_length` и
+`attention.sliding_window_pattern`, `key_length_swa`/`value_length_swa`,
+`shared_kv_layers`, `embedding_length_per_layer_input`, `rope_freqs.weight`,
+`layer_output_scale`; V-норма без веса задаётся архитектурой. Для Qwen3
+читаются `attention.key_length`/`value_length` (или head_dim берётся из формы
+`attn_q.weight`), `qk_norm` и SwiGLU задаются архитектурой; для Qwen2/Qwen2.5
+`attention_bias` определяется наличием `blk.0.attn_q.bias`, QK-нормы нет,
+`tie_embeddings` — отсутствием `output.weight`. Переносятся веса `token_embd`,
+`output_norm`, `blk.N.attn_{norm,q,k,v,output}`, `attn_q_norm`/`attn_k_norm`
+(Gemma 3/4 и Qwen3), `attn_q.bias`/`attn_k.bias`/`attn_v.bias`
+(Qwen2/Qwen2.5), `ffn_{norm,gate,up,down}`,
+`post_attention_norm`/`post_ffw_norm` (Gemma 2/3/4), `output` при несвязанных
+эмбеддингах, а у Gemma 4 ещё `per_layer_token_embd`, `per_layer_model_proj`,
+`per_layer_proj_norm`, `inp_gate`/`proj`/`post_norm` и `layer_output_scale`.
+Матрицы транспонируются из GGML-раскладки `(выход, вход)` в нашу
+`(вход, выход)`; Q/K (и их нормы у Gemma 3/4 и Qwen3, а также bias q/k по
+головам у Qwen2/Qwen2.5) переставляются из половинок в соседние пары, как при
+импорте HuggingFace: на реальных `Qwen3-0.6B` и `Qwen2.5-0.5B` GGUF-веса Q/K
+и bias совпадают с HF напрямую, а не с переставленными парами; `q_norm`/`k_norm`
+и `attn_v.bias` не переставляются. У Gemma 1–3 из всех весов нормировок
+вычитается 1, потому что GGUF хранит их уже сдвинутыми на `+1` для
+`(1+w)`-нормировки; у Gemma 4, Qwen2/Qwen2.5 и Qwen3 нормы обычные, без сдвига.
+Неиспользуемые веса K/V у shared-KV слоёв Gemma 4 (в файле E2B они есть)
+помечаются использованными и не переносятся.
+
+Токенизатор Gemma строится из `tokenizer.ggml.{tokens,scores,token_type}` без
+`tokenizer.json`: порядок BPE-слияний восстанавливается по `scores` (больше
+оценка — раньше слияние, при равенстве — левая пара), как в SPM-токенизаторе
+llama.cpp. У Qwen2/Qwen2.5/Qwen3 `tokenizer.ggml.model="gpt2"` и
+`tokenizer.ggml.pre="qwen2"` (или `"qwen3"`): токены/слияния читаются как
+байтовый BPE, но предтокенизация идёт по правилу Qwen (`\p{N}` — каждая цифра
+отдельным куском), а не по GPT-2.
+Служебные токены (`UNKNOWN`/`CONTROL`/`USER_DEFINED`, а также
+`added_tokens` Gemma до первого байтового токена `<0xXX>` — у старых GGUF вроде
+ollama `gemma:2b` они размечены как обычные) вырезаются до нормализации; байтовый
+откат идёт через `<0xXX>`.
+
+### Квантованный запуск Gemma и Qwen по GGUF (`gguf_generate`)
+
+`import_gguf` переводит веса в float32, и полная `gemma:2b` (2.5 млрд
+параметров) занимает около 10 ГБ — на машине с 7.4 ГБ ОЗУ не помещается. Для
+таких моделей есть отдельный лёгкий проход `infer/gguf_runner.*` и программа
+`gguf_generate`: файл GGUF отображается в память (mmap) и не копируется в
+float32, а умножение вектора на матрицу считается прямо по квантованным блокам
+Q4_0/Q8_0 и K-квантам (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K). Вектор-активация
+на время умножения квантуется в Q8_0 (int8 + масштаб на блок из 32 значений),
+затем считается целочисленное скалярное произведение с блоком веса (K-кванты —
+float-произведением с деквантом суперблока 256 на лету); нормировки, RoPE (в
+раскладке половинок, как в GGUF), softmax и GELU/SiLU остаются в float32.
+Поддержаны Gemma 1/2/3 (сэндвич-нормировки, softcap, скользящее окно,
+QK-норма, две частоты RoPE), текстовый Gemma 4 E2B (PLE per-layer embeddings,
+shared KV 20 слоёв, разные head_dim у SWA/global, частичный RoPE по
+`rope_freqs`, `layer_output_scale`, V-норма без веса, softcap 30), Qwen2/Qwen2.5
+dense (SwiGLU/silu, bias у q/k/v, RoPE по половинкам, без QK-нормы) и Qwen3
+dense (SwiGLU/silu, QK-норма по head_dim, `head_dim_override`, RoPE по
+половинкам, BF16-эмбеддинги); типы весов включая BF16; KV-кэш занимает
+единицы-десятки мегабайт.
+
+```sh
+# жадный ответ по шаблону чата из метаданных GGUF (Gemma 1–4, ChatML/Qwen),
+# окно 256, до 24 новых токенов
+./build-release/gguf_generate модель.gguf "привет" 24 0 256
+# системное сообщение (Gemma 4 и ChatML/Qwen; Gemma 3 приклеивает его к
+# первому вопросу)
+./build-release/gguf_generate модель.gguf "привет" 24 0 256 --system "Отвечай по-русски"
+# без шаблона чата (затравка как есть) и с температурой 0.8
+./build-release/gguf_generate модель.gguf "The capital of France is" 40 0.8 512 --raw
+```
+
+Шаблон чата берётся из метаданных `tokenizer.chat_template` в GGUF. В проекте
+нет интерпретатора Jinja2: распознаются канонические шаблоны Gemma 1/2/3
+(`<start_of_turn>…<end_of_turn>`), Gemma 4 (маркеры ходов `<|turn>`/`<turn|>`)
+и ChatML/Qwen (`<|im_start|>…<|im_end|>`), и для них собирается ровно та строка,
+что даёт шаблон: обрезка пробелов (Gemma), перенос `assistant → model` (Gemma),
+системное сообщение, ход модели в конце. Если ключа нет, используется формат
+Gemma 1/2/3, а для архитектуры `qwen2`/`qwen3` — канонический ChatML;
+незнакомый шаблон — ошибка с подсказкой `--raw` (инструменты и thinking-каналы
+Gemma 4 и Qwen не интерпретируются). Стоп-токены: Gemma (`<eos>`,
+`<end_of_turn>`, `<turn|>` и т.п.) и Qwen (`<|im_end|>`, `<|endoftext|>`).
+
+На скачанной ollama `gemma:2b` (`gemma-2b-it`, файл 1.68 ГБ) запрос `привет`
+дал ответ «Привет вам! Как вы можете помочь?»: затравка из 11 токенов
+обработана за 15.2 с (первый проход читает 1.68 ГБ файла в кэш ОС), затем
+10 токенов ответа сгенерированы за 1.6 с (~160 мс/токен, 6.25 ток/с) на
+четырёх ядрах, остановка по `<eos>`. Точность квантованного прохода сверена
+тестом `GgufRunner` с обычной float32-`nn::Model` на синтетических Gemma 1/2/3
+(в вариантах F32 и Q4_0/Q8_0).
+
+На скачанной ollama `gemma2:2b` (`Gemma 2.0 2b It`, файл 1.63 ГБ: 26 слоёв,
+d_model=2304, головы 8/4, head_dim=256, ffn=9216, softcap 50/30, окно 4096;
+эмбеддинги Q6_K, слои Q4_0, нормы F32) запрос `привет` дал ответ
+«Привет! 😊 Чем могу помочь?»: затравка из 11 токенов обработана за 13.4 с
+(первый проход читает 1.63 ГБ в кэш ОС), 10 токенов ответа сгенерированы за
+4.0 с (~398 мс/токен, 2.52 ток/с), остановка по `<end_of_turn>`. Пиковый
+рабочий набор — 1572 МБ, частная память процесса — 227 МБ (окно 256, KV-кэш
+52 МБ). Токенизатор из GGUF совпал с HF-токенизатором `gemma-2-2b` на 17/17
+проверочных строках.
+
+На скачанной ollama `gemma3:270m` (файл 291 МБ: 18 слоёв, d_model=640, головы
+4/1, head_dim=256, ffn=2048, QK-норма, сэндвич-нормировки, скользящее окно
+512/6, две частоты RoPE; веса Q8_0 и F32) запрос `привет` дал ответ
+«Здравствуйте! Чем я могу вам помочь?»: затравка из 11 токенов обработана за
+0.235 с, 9 токенов ответа сгенерированы за 0.189 с (~21 мс/токен, 47.7
+ток/с), всего 0.423 с, остановка по `<end_of_turn>`. Пиковый рабочий набор —
+448 МБ, частная память процесса — 198 МБ (окно 256). Токенизатор из GGUF
+совпал с HF-токенизатором `gemma-3-270m` на 17/17 проверочных строках.
+
+На скачанной ollama `gemma4:e2b` (файл 3.5 ГБ: 35 слоёв, d_model=1536, головы
+8/1, SWA/global head_dim 256/512, FFN 6144/12288, PLE 256, shared KV 20 слоёв,
+частичный RoPE, softcap 30; веса Q4_K/Q6_K/BF16/F32) с шаблоном чата из GGUF
+(`tokenizer.chat_template`, окно 128, release) запрос `привет` дал ответ
+«Привет! Чем я могу тебе помочь сегодня? 😊»: затравка из 11 токенов обработана
+за 15.992 с, 10 токенов ответа сгенерированы за 8.454 с (~845 мс/токен,
+1.18 ток/с), всего 24.447 с, остановка по `<turn|>`; пиковый рабочий набор
+1605.4 МБ, частная память 235.2 МБ. Без шаблона (raw prompt) та же модель
+отвечала по-арабски: 3 токена затравки за 5.776 с, 16 токенов ответа за
+12.547 с. Токенизатор `tokenizer.ggml.model="gemma4"` совпал с
+HF-токенизатором `gemma-4-E2B` на 17/17 проверочных строках; шаблон чата
+Gemma 4 разобран и реализован в `tokenizer/chat_template.*` (тесты
+`ChatTemplate`, `GgufImport`, `GgufRunner`). `gguf_info --config` на реальном
+файле показывает `per_layer_head_dim per_layer_ffn shared_kv=20 ple=256
+v_norm layer_scale rope_freqs=256`.
+
+Gemma 4 поддержана и в `nn::Model`: PLE, shared KV (обучение и KV-кэш),
+per-layer `head_dim`/FFN, V-норма без веса, `layer_output_scale`, частичный
+RoPE, softcap 30; чекпоинт v6 хранит новые поля, GGUF-импорт/экспорт и пресет
+`gemma4` работают. Синтетические тесты гоняют `GgufGemmaRunner` против
+float32-`nn::Model` для F32/F16/Q8_0/Q4_0, проверяют KV-кэш, обучение с нуля
+и чекпоинт. Полный импорт реальной `gemma4:e2b` в float32 `.llmw` на этой
+машине не помещается в память: 4.63 млрд параметров (~18.5 ГБ float32, одна
+PLE-таблица ~9.4 ГБ), поэтому реальная E2B запускается квантованным раннером.
+
+На скачанном `Qwen/Qwen3-0.6B-GGUF` `Qwen3-0.6B-Q8_0.gguf` (639 МБ,
+`general.architecture="qwen3"`, 28 слоёв, d_model=1024, головы 16/8,
+head_dim=128, ffn=3072, `tokenizer.ggml.pre="qwen2"`) с шаблоном ChatML из
+GGUF (окно 512, release) запрос `привет` дал ответ
+`<think>Okay, the user just said "привет"...</think>\n\nПривет! Как можно
+помочь? 😊`: затравка из 11 токенов обработана за 0.935 с (11.77 ток/с),
+122 токена сгенерированы за 7.808 с (64.0 мс/токен, 15.62 ток/с), всего
+8.743 с, остановка по `<|im_end|>` (id 151645); пиковый рабочий набор
+802.9 МБ, частная память 198.9 МБ. `gguf_info --config 128` показывает
+`norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=128 qk_norm tied
+params=596049920`. Раскладка Q/K и `q_norm`/`k_norm` сверена с HF
+`model.safetensors` (GGUF хранит их в половинках, как Gemma), а токенизатор
+из GGUF совпал с HF `tokenizer.json` (`tokenizers 0.23.3`) на 13/13
+однострочных примерах, строке с переводом строки и ChatML-промпте. В
+`nn::Model` Qwen3 поддержан (пресет `qwen3`: SwiGLU, QK-норма,
+`head_dim_override`), чекпоинт v7 и HF/GGUF-импорт/экспорт проверены
+синтетическими тестами; реальный Qwen3 запускается квантованным раннером.
+
+На скачанном `Qwen/Qwen2.5-0.5B-Instruct-GGUF`
+`qwen2.5-0.5b-instruct-q8_0.gguf` (644 МБ, `general.architecture="qwen2"`,
+24 слоя, d_model=896, головы 14/2, head_dim=64, ffn=4864, bias у q/k/v,
+`output.weight` записан отдельно хотя HF-конфиг объявляет tied,
+`tokenizer.ggml.pre="qwen2"`) с шаблоном ChatML из GGUF (окно 512, release)
+запрос `привет` дал ответ «Привет! Как я могу помочь вам сегодня?»: затравка
+из 11 токенов обработана за 0.699 с (15.74 ток/с), 13 токенов сгенерированы
+за 0.419 с (32.2 мс/токен, 31.01 ток/с), всего 1.118 с, остановка по
+`<|im_end|>` (id 151645); пиковый рабочий набор 599.4 МБ, частная память
+98.7 МБ. `gguf_info --config 128`: `norm=rms/pre pos=rope ffn_kind=swiglu
+attn_bias untied params=630167424`. Раскладка Q/K и bias сверена с HF
+`model.safetensors`: `attn_q/k/v.bias` совпадают с HF напрямую (`max_err=0`),
+Q/K-веса — в половинках (`direct_mae=0.0158` против `0.0518` у перестановки).
+В `nn::Model` Qwen2/Qwen2.5 поддержаны (пресет `qwen2`: SwiGLU и bias у q/k/v,
+чекпоинт v7), HF/GGUF-импорт/экспорт проверены синтетическими тестами.
+
+### Экспорт обученной модели в GGUF (`export_gguf`)
+
+Цепочка «свои тексты → своя модель → GGUF» замыкается экспортом:
+
+```sh
+./build/bpe_train мои_примеры.txt мой.bpe 300
+./build/train     мои_примеры.txt мой.bpe gemma1 200 8 0 1 model.llmw
+./build/export_gguf model.llmw мой.bpe model.gguf --quant q4_0
+./build/gguf_info   model.gguf --config
+./build/gguf_generate model.gguf "мой вопрос" 40 0 256 --raw
+```
+
+`serialize/gguf_writer.*` пишет GGUF v3 (заголовок, метаданные, описания
+тензоров, выравнивание 32) с типами хранения F32, F16, Q8_0 и Q4_0.
+`serialize/gguf_export.*` раскладывает Gemma 1/2/3/4, Qwen2/Qwen2.5 и Qwen3
+обратно импорту: матрицы транспонируются в GGML-раскладку `(выход, вход)`, Q/K
+и QK-нормы Gemma 3/4 и Qwen3 переводятся из соседних пар в половинки
+(`pairs_to_halves`), bias q/k у Qwen2/Qwen2.5 — по головам
+(`pairs_to_halves_heads`), v bias пишется как есть. У Gemma 1–3 к весам
+нормировок прибавляется 1 (`w → 1+w`), у Gemma 4, Qwen2/Qwen2.5 и Qwen3 нормы
+пишутся как есть; `token_embd` пишется как есть. Для Gemma 4 дополнительно
+пишутся `per_layer_token_embd`, `per_layer_model_proj`, `per_layer_proj_norm`,
+`rope_freqs`, `inp_gate`/`proj`/`post_norm`, `layer_output_scale`, массивы FFN
+и шаблона окна, `key_length_swa`/`value_length_swa`, `shared_kv_layers` и
+`ple_dim`; shared-KV слои не пишут собственные K/V. У Qwen2/Qwen2.5
+дополнительно пишутся `attn_q.bias`/`attn_k.bias`/`attn_v.bias`. Квантование
+выбирается ключом `--quant`: `f32`, `f16`, `q8_0` (по умолчанию) или `q4_0`
+(слои Q4_0, эмбеддинги и выход Q8_0); для `q8_0`/`q4_0` длина строки тензора
+обязана делиться на 32, иначе — отказ с предложением `f32`/`f16`.
+
+Наш словарь `.bpe` — байтовый BPE, поэтому в GGUF он пишется как
+`tokenizer.ggml.model = "gpt2"`: токены в байтовом алфавите GPT-2, слияния
+строками `"левое правое"`, типы токенов (`CONTROL` для `<bos>`/`<eos>`/
+`<pad>`), id служебных токенов. Для llama.cpp пишется стандартное поле
+`tokenizer.ggml.pre = "gpt-2"`, а точное правило нашего Bpe помечается
+отдельным ключом `llm.bpe_pre = "llm-bpe"`: наш `tokenizer_from_gguf` читает
+его и режет текст ровно как обучение, llama.cpp использует свой GPT-2 regex
+(на пунктуации и юникоде разбиение может немного отличаться). Экспорт
+поддержан для Gemma 1–4, Qwen2/Qwen2.5 и Qwen3; у Gemma 1–3
+`attn_scale_scalar` допускается нулевой, равный `head_dim` (как в пресетах
+Gemma 2/3) или по правилу 27B-моделей, у Gemma 4 — только 1.0 (масштаб
+внимания Gemma 4 фиксирован), у Qwen2/Qwen2.5 и Qwen3 — только 0.
+
+Ограничения: импорт GGUF в `.llmw`, экспорт и обучение поддержаны для Gemma
+1–4, Qwen2/Qwen2.5, Qwen3 dense и Qwen3.5 text (HF-импорт/экспорт — для Llama,
+Gemma 1–3, Qwen2/Qwen2.5, Qwen3 dense и Qwen3.5 text, только safetensors;
+Gemma 4 в HF не импортируется). Для Qwen3.5 поддержан полный текстовый цикл:
+`nn::Model` (Gated DeltaNet + full attention, partial RoPE, output gate,
+QK-норма), чекпоинт v9, HF/GGUF-импорт и экспорт, пресет `qwen35` в `train`,
+LoRA/заморозка и рекуррентный кэш GDN. Для Gemma 4 поддержаны
+квантованный инференс, токенизатор `"gemma4"`, чтение метаданных и шаблон
+чата, `nn::Model`, чекпоинт v8, GGUF-импорт/экспорт и пресет обучения с нуля;
+полный импорт реальной E2B в float32 ограничен памятью (~18.5 ГБ). Для
+Qwen2/Qwen2.5 поддержаны квантованный инференс, bias у q/k/v, `mlp_bias`,
+`rope_scaling` (`linear`/`yarn`/`llama3` в HF/чекпоинте/GGUF), скользящее
+окно (`use_sliding_window=true`, суффикс слоёв) в HF/модели/GGUF, ChatML,
+`nn::Model`, чекпоинт v8, HF/GGUF-импорт/экспорт и пресет `qwen2` (он же
+`qwen2.5`). Для Qwen3 поддержаны квантованный инференс, токенизатор
+(`tokenizer.ggml.pre="qwen2"`), ChatML, `nn::Model`, чекпоинт v8,
+HF/GGUF-импорт/экспорт и пресет `qwen3`. MoE, Qwen3-Next и мультимодальные
+Qwen не поддержаны. Для Qwen3.5 поддержан текстовый квантованный инференс
+GGUF (`general.architecture="qwen35"`): Gated DeltaNet в linear-слоях
+(`full_attention_interval=4`), full attention с QK-нормой, output gate и
+partial RoPE 64 из 256, токенизатор `qwen35` (`\p{M}` в буквенном куске);
+`gguf_generate` распознаёт шаблон ChatML из GGUF. Реальная
+`Qwen3.5-0.8B-Q8_0` проверена: `--raw` «привет» дал связное продолжение
+(15.28 ток/с), с ChatML — ответ в `<think>`-режиме. Также реализованы
+`nn::Model`/`ModelConfig::qwen35()`, чекпоинт v9, HF-конфиг/импорт/экспорт
+(`qwen3_5`/`qwen3_5_text`), импорт/экспорт GGUF, обучение с нуля, LoRA и
+рекуррентный GDN-кэш; круговые тесты HF/GGUF сверяют float32-модель с
+квантованным раннером. Ограничения Qwen3.5: MTP, vision (`mmproj`) и
+мультимодальный mRoPE не реализованы; повторный реальный прогон 0.8B после
+последних правок раннера не делался, отдельного BF16-теста `ssm_conv1d` нет
+(BF16 поддержан кодом, F16 проверен); проверена только 0.8B Q8_0.
+`sliding_window` при `use_sliding_window=false` игнорируется. Qwen1.5
+поддержан как архитектура GGUF `qwen2` (bias q/k/v, отдельный `output.weight`,
+старый словарь без `tokenizer.ggml.pre` — правило `kQwen2` выбирается по
+архитектуре) и проверен на `Qwen1.5-0.5B-Chat-Q8_0`: ChatML «привет» →
+«Привет! Как я могу помочь вам сегодня?» (13 токенов, 18.03 ток/с, стоп
+151645); HF-импорт реальной Qwen1.5 не проверялся.
+NFC-нормализатор Qwen `tokenizer.json` реализован полностью
+(`tokenizer/unicode_nfc.*`: разложение, канонический порядок меток, композиция
+и хангыль; таблицы из Unicode 13.0.0). Произвольный
+непериодический шаблон скользящего окна поддержан в `ModelConfig`
+(`layer_sliding`). Чтение GGUF понимает токенизаторы `"llama"` (SentencePiece
+Gemma), `"gpt2"` (байтовый BPE; правило Qwen2/Qwen3/Qwen3.5 берётся из
+`tokenizer.ggml.pre`, а при его отсутствии у `qwen2`/`qwen3`/`qwen35` — по
+архитектуре) и `"gemma4"`; `gguf_generate` применяет канонические
+шаблоны чата Gemma 1–4 и ChatML (Qwen) из `tokenizer.chat_template`
+(произвольный Jinja2 и инструменты/thinking-каналы не интерпретируются — для
+незнакомого шаблона нужен `--raw`). Квантованный проход принимает типы весов
+F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K
+(Q4_1/Q5_0/Q5_1/Q8_1 и прочие читаются и деквантуются только при импорте в
+float32); `import_hf` по-прежнему работает с safetensors.
 
 ## Производительность
 

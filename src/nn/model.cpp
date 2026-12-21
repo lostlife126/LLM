@@ -1,6 +1,7 @@
 #include "nn/model.h"
 
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 #include "autograd/nn.h"
@@ -27,6 +28,35 @@ Tensor normal_tensor(const Shape& shape, float stddev, Rng* rng) {
   return tensor;
 }
 
+// Сумма квадратов элементов плотного тензора — для отношения норм адаптера.
+double tensor_sum_squares(const Tensor& tensor) {
+  const Tensor dense = tensor.contiguous();
+  const float* data = dense.data();
+  double total = 0.0;
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    total += static_cast<double>(data[i]) * data[i];
+  }
+  return total;
+}
+
+// Среднее exp(x) по элементам — средний коэффициент затухания GDN.
+float mean_exp_value(const Tensor& tensor) {
+  if (tensor.numel() == 0) {
+    return 0.0f;
+  }
+  const Tensor dense = tensor.contiguous();
+  const float* data = dense.data();
+  double total = 0.0;
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    total += std::exp(static_cast<double>(data[i]));
+  }
+  return static_cast<float>(total / static_cast<double>(dense.numel()));
+}
+
+float quiet_nan() {
+  return std::numeric_limits<float>::quiet_NaN();
+}
+
 // Веса выходных проекций инициализируются меньшими, чем остальные.
 //
 // Каждый слой добавляет в остаточный поток два вклада — от внимания и от FFN.
@@ -46,8 +76,12 @@ Norm::Norm(const ModelConfig& config, Rng* rng)
   // преобразования, а не со случайных весов. Аргумент оставлен ради
   // единообразия с остальными слоями.
   (void)rng;
-  weight_ = Var::leaf(Tensor::full(Shape({config.d_model}), 1.0f), true,
-                      "norm.weight");
+  // У Gemma нормировка умножает на (1 + w), поэтому её вектор стартует с нуля:
+  // так эффективный масштаб на старте равен единице, как у обычной RMSNorm с
+  // единичным весом.
+  const float initial_weight = kind_ == NormKind::kGemmaRmsNorm ? 0.0f : 1.0f;
+  weight_ = Var::leaf(Tensor::full(Shape({config.d_model}), initial_weight),
+                      true, "norm.weight");
   if (kind_ == NormKind::kLayerNorm) {
     bias_ =
         Var::leaf(Tensor::zeros(Shape({config.d_model})), true, "norm.bias");
@@ -57,6 +91,11 @@ Norm::Norm(const ModelConfig& config, Rng* rng)
 Var Norm::forward(const Var& input) const {
   if (kind_ == NormKind::kLayerNorm) {
     return autograd::layer_norm(input, weight_, bias_, eps_);
+  }
+  if (kind_ == NormKind::kGemmaRmsNorm) {
+    // (1 + w) собирается из того же сложения, что и в автограде: градиент по
+    // весу тогда течёт через него без отдельного ядра.
+    return autograd::rms_norm(input, autograd::add_scalar(weight_, 1.0f), eps_);
   }
   return autograd::rms_norm(input, weight_, eps_);
 }
@@ -83,13 +122,26 @@ void Norm::collect(const std::string& prefix,
 }
 
 Linear::Linear(int64_t in_features, int64_t out_features, float init_std,
-               Rng* rng)
+               Rng* rng, bool use_bias)
     : weight_(Var::leaf(
           normal_tensor(Shape({in_features, out_features}), init_std, rng),
-          true, "linear.weight")) {}
+          true, "linear.weight")) {
+  if (use_bias) {
+    // Bias стартует с нуля: при обучении с нуля модель на старте совпадает с
+    // моделью без bias, а готовые веса Qwen2 приходят из файла.
+    bias_ =
+        Var::leaf(Tensor::zeros(Shape({out_features})), true, "linear.bias");
+    has_bias_ = true;
+  }
+}
 
 Var Linear::forward(const Var& input) const {
-  const Var base = autograd::matmul(input, weight_);
+  Var base = autograd::matmul(input, weight_);
+  if (has_bias_) {
+    // ops::add растягивает bias (out) до (batch, seq, out), а обратный проход
+    // суммирует градиент обратно к форме bias (reduce_to_shape).
+    base = autograd::add(base, bias_);
+  }
   if (!has_lora_) {
     return base;
   }
@@ -106,6 +158,9 @@ void Linear::freeze() {
   // Значение остаётся, узел графа исчезает: градиент до веса больше не
   // доходит, и оптимизатор его не увидит.
   weight_ = Var::constant(weight_.value());
+  if (has_bias_) {
+    bias_ = Var::constant(bias_.value());
+  }
 }
 
 void Linear::enable_lora(int64_t rank, float alpha, Rng* rng) {
@@ -152,6 +207,13 @@ void Linear::collect(const std::string& prefix,
   parameter.value = &weight_;
   out->push_back(parameter);
 
+  if (has_bias_) {
+    NamedParameter bias;
+    bias.name = prefix + ".bias";
+    bias.value = &bias_;
+    out->push_back(bias);
+  }
+
   if (has_lora_) {
     NamedParameter a;
     a.name = prefix + ".lora_a";
@@ -165,33 +227,108 @@ void Linear::collect(const std::string& prefix,
   }
 }
 
-Attention::Attention(const ModelConfig& config, Rng* rng) : config_(config) {
+Attention::Attention(const ModelConfig& config, Rng* rng)
+    : Attention(config, 0, rng) {}
+
+Attention::Attention(const ModelConfig& config, int64_t layer, Rng* rng)
+    : config_(config),
+      layer_(layer),
+      has_kv_(config.layer_has_kv(layer)) {
   const int64_t d_model = config.d_model;
-  query_ =
-      Linear(d_model, config.n_heads * config.head_dim(), config.init_std, rng);
-  key_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
-  value_ = Linear(d_model, config.kv_dim(), config.init_std, rng);
-  output_ = Linear(d_model, d_model, residual_init_std(config), rng);
+  const int64_t head_dim = config.layer_head_dim_at(layer);
+  const int64_t query_out = config.n_heads * head_dim *
+                            (config.attn_output_gate ? 2 : 1);
+  query_ = Linear(d_model, query_out, config.init_std, rng,
+                  config.attention_bias);
+  if (has_kv_ && !config.uses_mla()) {
+    key_ = Linear(d_model, config.n_kv_heads * head_dim, config.init_std, rng,
+                  config.attention_bias);
+    value_ = Linear(d_model, config.n_kv_heads * head_dim, config.init_std, rng,
+                    config.attention_bias);
+  }
+  output_ = Linear(config.n_heads * head_dim, d_model,
+                   residual_init_std(config), rng);
+  if (config.uses_mla()) {
+    // DeepSeek MLA: сжатие KV в латент, восстановление K/V и отдельные
+    // RoPE-проекции для Q (по головам) и K (общая на токен).
+    mla_kv_down_ = Linear(d_model, config.mla_kv_rank, config.init_std, rng,
+                          false);
+    mla_k_up_ = Linear(config.mla_kv_rank, config.n_heads * head_dim,
+                       config.init_std, rng, false);
+    mla_v_up_ = Linear(config.mla_kv_rank, config.n_heads * head_dim,
+                       config.init_std, rng, false);
+    mla_q_rope_ = Linear(d_model, config.n_heads * config.mla_rope_dim,
+                         config.init_std, rng, false);
+    mla_k_rope_ = Linear(d_model, config.mla_rope_dim, config.init_std, rng,
+                         false);
+    mla_kv_norm_ = Var::leaf(
+        Tensor::full(Shape({config.mla_kv_rank}), 1.0f), true, "mla_kv_norm");
+  }
 
   if (config.qk_norm) {
     // Масштабы начинаются с единицы: на старте нормировка только делит на
-    // длину и ничего больше не меняет.
-    query_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), 1.0f),
-                            true, "query_norm");
-    key_norm_ = Var::leaf(Tensor::full(Shape({config.head_dim()}), 1.0f), true,
-                          "key_norm");
+    // длину и ничего больше не меняет. У Gemma 3 нормировка та же (1 + w), и
+    // вес стартует с нуля; у Gemma 4 — обычный RMSNorm с единичным весом.
+    const float initial_weight =
+        config.norm == NormKind::kGemmaRmsNorm ? 0.0f : 1.0f;
+    query_norm_ = Var::leaf(
+        Tensor::full(Shape({head_dim}), initial_weight), true, "query_norm");
+    if (has_kv_) {
+      key_norm_ = Var::leaf(
+          Tensor::full(Shape({head_dim}), initial_weight), true, "key_norm");
+    }
+  }
+  if (config.v_norm) {
+    // RMSNorm без веса на значениях Gemma 4: множитель единичный и не
+    // обучается, но идёт через тот же autograd::rms_norm, чтобы градиент
+    // проходил через нормировку.
+    value_norm_ = Var::constant(Tensor::full(Shape({head_dim}), 1.0f));
+  }
+  if (config_.uses_rope_scaling()) {
+    rope_divisors_ = config_.rope_scaling_divisors();
+  }
+  const int64_t partial_dim = config_.partial_rope_dim_at(layer);
+  if (partial_dim > 0) {
+    const int64_t pairs = head_dim / 2;
+    const int64_t rotated_pairs = partial_dim / 2;
+    partial_rope_factors_.assign(static_cast<std::size_t>(pairs), 1.0e30f);
+    for (int64_t pair = 0; pair < rotated_pairs; ++pair) {
+      // rope.cpp считает частоту как theta^(-2p/head_dim) / factor.
+      // Чтобы получить theta^(-2p/partial_dim), нужен
+      // factor = theta^(2p * (1/partial_dim - 1/head_dim)).
+      const double exponent =
+          2.0 * static_cast<double>(pair) *
+          (1.0 / static_cast<double>(partial_dim) -
+           1.0 / static_cast<double>(head_dim));
+      partial_rope_factors_[static_cast<std::size_t>(pair)] =
+          static_cast<float>(std::pow(static_cast<double>(config_.rope_theta),
+                                      exponent));
+    }
+  }
+  if (!has_kv_ && config_.shared_kv_rank > 0) {
+    const int64_t rank = config_.shared_kv_rank;
+    shared_key_a_ = Var::leaf(
+        normal_tensor(Shape({head_dim, rank}), 0.02f, rng), true,
+        "shared_key_a");
+    shared_key_b_ =
+        Var::leaf(Tensor::zeros(Shape({rank, head_dim})), true, "shared_key_b");
+    shared_value_a_ = Var::leaf(
+        normal_tensor(Shape({head_dim, rank}), 0.02f, rng), true,
+        "shared_value_a");
+    shared_value_b_ = Var::leaf(Tensor::zeros(Shape({rank, head_dim})), true,
+                                "shared_value_b");
   }
 }
 
 Var Attention::split_heads(const Var& input, int64_t batch, int64_t seq,
-                           int64_t heads) const {
+                           int64_t heads, int64_t head_dim) const {
   // (b, t, heads * hd) -> (b, heads, t, hd).
   //
   // Головы — это просто разбиение выходной размерности одной проекции, а не
   // отдельные матрицы. Перестановка нужна, чтобы позиция оказалась
   // предпоследней осью: этого требуют и RoPE, и умножение запросов на ключи.
   const Var reshaped =
-      autograd::reshape(input, Shape({batch, seq, heads, config_.head_dim()}));
+      autograd::reshape(input, Shape({batch, seq, heads, head_dim}));
   return autograd::permute(reshaped, {0, 2, 1, 3});
 }
 
@@ -213,56 +350,165 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 
 Var Attention::forward(const Var& input, int64_t position_offset,
                        KvCache* cache, int64_t layer,
-                       ForwardStats* stats) const {
+                       ForwardStats* stats,
+                       std::vector<SharedKvState>* kv_states) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
+  if (config_.uses_mla()) {
+    return forward_mla(input, position_offset, cache, layer, stats, kv_states);
+  }
   const int64_t batch = input.shape().dim(0);
   const int64_t seq = input.shape().dim(1);
   const int64_t heads = config_.n_heads;
-  const int64_t head_dim = config_.head_dim();
+  const int64_t head_dim = config_.layer_head_dim_at(layer_);
 
-  Var queries = split_heads(query_.forward(input), batch, seq, heads);
-  Var keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads);
-  Var values =
-      split_heads(value_.forward(input), batch, seq, config_.n_kv_heads);
-
+  Var queries;
+  Var output_gate;
+  if (config_.attn_output_gate) {
+    // Qwen3.5: q_proj выдаёт на голову [query (head_dim), gate (head_dim)].
+    const Var raw = query_.forward(input);
+    const Var viewed = autograd::reshape(
+        raw, Shape({batch, seq, heads, 2 * head_dim}));
+    queries = autograd::permute(autograd::slice(viewed, 3, 0, head_dim),
+                               {0, 2, 1, 3});
+    const Var gate = autograd::slice(viewed, 3, head_dim, head_dim);
+    output_gate =
+        autograd::reshape(gate, Shape({batch, seq, heads * head_dim}));
+  } else {
+    queries = split_heads(query_.forward(input), batch, seq, heads, head_dim);
+  }
+  const auto apply_qk_norm = [&](const Var& tensor, const Var& weight) {
+    if (config_.norm == NormKind::kGemmaRmsNorm) {
+      return autograd::rms_norm(tensor, autograd::add_scalar(weight, 1.0f),
+                                config_.norm_eps);
+    }
+    return autograd::rms_norm(tensor, weight, config_.norm_eps);
+  };
   if (config_.qk_norm) {
-    // Нормировка идёт по размерности головы и до поворота. Порядок важен:
-    // поворот сохраняет длину, а масштаб нормировки — нет, и переставив их
-    // местами, мы получили бы другое преобразование.
-    //
-    // Смысл в том, что после нормировки длина запроса и ключа ограничена, и
-    // скалярное произведение не может уехать настолько, чтобы softmax
-    // насытился, а градиент через него исчез.
-    queries = autograd::rms_norm(queries, query_norm_, config_.norm_eps);
-    keys = autograd::rms_norm(keys, key_norm_, config_.norm_eps);
+    queries = apply_qk_norm(queries, query_norm_);
   }
 
   // Поворот применяется к запросам и ключам, но не к значениям: позиция должна
   // влиять на то, куда смотреть, а не на то, что оттуда взять.
   //
-  // При других способах кодирования позиции внимание остаётся полностью
-  // симметричным по позициям, и порядок задаётся только каузальной маской.
+  // Частота RoPE берётся по слою (таблица Tessera, затем локальная частота
+  // скользящих слоёв, затем общая rope_theta). У глобальных слоёв Gemma 4
+  // дополнительно применяются множители rope_freqs.
+  const float rope_theta = config_.rope_theta_at(layer_);
+  const std::vector<float>* rope_factors = nullptr;
+  if (config_.layer_uses_rope_freqs(layer_)) {
+    rope_factors = &config_.rope_freqs;
+  } else if (!rope_divisors_.empty()) {
+    rope_factors = &rope_divisors_;
+  } else if (!partial_rope_factors_.empty()) {
+    rope_factors = &partial_rope_factors_;
+  }
   if (config_.position == PositionKind::kRope) {
-    queries = autograd::rope(queries, position_offset, config_.rope_theta);
-    keys = autograd::rope(keys, position_offset, config_.rope_theta);
+    queries = autograd::rope(queries, position_offset, rope_theta, rope_factors);
   }
 
   // Ключей и значений может быть больше, чем запросов: при генерации запрос
   // один, а ключи накоплены за весь предыдущий текст.
   int64_t key_length = seq;
-  if (cache != nullptr) {
-    LLM_CHECK_MSG(!autograd::grad_enabled(),
-                  "KV-кэш несовместим с построением ленты: градиент через "
-                  "сохранённые ключи не идёт");
-    Tensor cached_keys;
-    Tensor cached_values;
-    cache->append(layer, keys.value(), values.value(), &cached_keys,
-                  &cached_values);
-    keys = Var::constant(cached_keys);
-    values = Var::constant(cached_values);
-    key_length = cached_keys.shape().dim(2);
+  // Абсолютная позиция первого ключа в key_length-виде. Для глобального кэша
+  // всегда 0; у локальных слоёв с кольцевым буфером растёт по мере вытеснения
+  // старых позиций, поэтому маске нужна поправка position_offset - key_base.
+  int64_t key_base = 0;
+  Var keys;
+  Var values;
+  if (has_kv_) {
+    keys = split_heads(key_.forward(input), batch, seq, config_.n_kv_heads,
+                       head_dim);
+    values = split_heads(value_.forward(input), batch, seq, config_.n_kv_heads,
+                         head_dim);
+    if (config_.qk_norm) {
+      keys = apply_qk_norm(keys, key_norm_);
+    }
+    if (config_.v_norm) {
+      // Gemma 4 нормирует V по размерности головы без обучаемого веса.
+      values = autograd::rms_norm(values, value_norm_, config_.norm_eps);
+    }
+    if (config_.position == PositionKind::kRope) {
+      keys = autograd::rope(keys, position_offset, rope_theta, rope_factors);
+    }
+    if (cache != nullptr) {
+      LLM_CHECK_MSG(!autograd::grad_enabled(),
+                    "KV-кэш несовместим с построением ленты: градиент через "
+                    "сохранённые ключи не идёт");
+      Tensor cached_keys;
+      Tensor cached_values;
+      cache->append(layer, keys.value(), values.value(), &cached_keys,
+                    &cached_values);
+      keys = Var::constant(cached_keys);
+      values = Var::constant(cached_values);
+      key_length = cached_keys.shape().dim(2);
+      key_base = cache->key_offset(layer);
+    } else if (kv_states != nullptr) {
+      LLM_CHECK_MSG(layer >= 0 &&
+                        static_cast<std::size_t>(layer) < kv_states->size(),
+                    "слой " << layer << " вне массива shared-KV состояний");
+      SharedKvState& state = (*kv_states)[static_cast<std::size_t>(layer)];
+      state.ready = true;
+      state.keys = keys;
+      state.values = values;
+    }
+  } else {
+    // Shared-KV слой Gemma 4: своими K/V не пользуется, читает источник.
+    const int64_t source = config_.layer_kv_source(layer_);
+    if (cache != nullptr) {
+      LLM_CHECK_MSG(!autograd::grad_enabled(),
+                    "KV-кэш несовместим с построением ленты: градиент через "
+                    "сохранённые ключи не идёт");
+      Tensor cached_keys;
+      Tensor cached_values;
+      cache->read(source, seq, &cached_keys, &cached_values);
+      keys = Var::constant(cached_keys);
+      values = Var::constant(cached_values);
+      key_length = cached_keys.shape().dim(2);
+      key_base = cache->key_offset(source);
+    } else {
+      LLM_CHECK_MSG(kv_states != nullptr && source >= 0 &&
+                        static_cast<std::size_t>(source) < kv_states->size() &&
+                        (*kv_states)[static_cast<std::size_t>(source)].ready,
+                    "shared-KV слою " << layer << " нужны ключи слоя "
+                                      << source);
+      keys = (*kv_states)[static_cast<std::size_t>(source)].keys;
+      values = (*kv_states)[static_cast<std::size_t>(source)].values;
+      key_length = keys.shape().dim(2);
+    }
+  }
+
+  // Tessera: у shared-KV слоёв заимствованные K/V можно скорректировать
+  // маленькой low-rank поправкой, чтобы поздние слои не теряли специализацию.
+  float shared_kv_delta_ratio = 0.0f;
+  if (!has_kv_ && config_.shared_kv_rank > 0) {
+    const int64_t rank = config_.shared_kv_rank;
+    const int64_t rows = batch * config_.n_kv_heads * key_length;
+    double base_squares = 0.0;
+    double delta_squares = 0.0;
+    const auto apply_adapter = [&](const Var& tensor, const Var& a,
+                                   const Var& b) -> Var {
+      const Var flat = autograd::reshape(tensor, Shape({rows, head_dim}));
+      const Var delta = autograd::matmul(autograd::matmul(flat, a), b);
+      if (stats != nullptr) {
+        base_squares += tensor_sum_squares(flat.value());
+        delta_squares += tensor_sum_squares(delta.value());
+      }
+      const Var corrected = autograd::add(
+          flat, autograd::mul_scalar(
+                    delta, 1.0f / static_cast<float>(rank)));
+      return autograd::reshape(
+          corrected,
+          Shape({batch, config_.n_kv_heads, key_length, head_dim}));
+    };
+    keys = apply_adapter(keys, shared_key_a_, shared_key_b_);
+    values = apply_adapter(values, shared_value_a_, shared_value_b_);
+    if (stats != nullptr && base_squares > 0.0) {
+      const double scale = 1.0 / static_cast<double>(rank);
+      shared_kv_delta_ratio = static_cast<float>(
+          std::sqrt(delta_squares * scale * scale / base_squares));
+    }
   }
 
   keys = repeat_kv(keys, batch, config_.n_kv_heads, config_.heads_per_kv(),
@@ -281,21 +527,167 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // Деление на корень из размерности головы удерживает дисперсию оценок
   // около единицы. Без него при большой размерности softmax насыщается,
   // превращаясь в почти детерминированный выбор, и градиент исчезает.
-  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  // У Gemma 2/3 масштаб задаётся отдельно (query_pre_attn_scalar).
+  float scale = config_.attn_scale_scalar > 0.0f
+                    ? 1.0f / std::sqrt(config_.attn_scale_scalar)
+                    : 1.0f / std::sqrt(static_cast<float>(head_dim));
+  if (config_.rope_attention_factor != 1.0f) {
+    // YaRN масштабирует cos/sin, то есть и Q, и K; вклад в логиты — квадрат.
+    scale *= config_.rope_attention_factor * config_.rope_attention_factor;
+  }
 
-  // Масштаб, маска и softmax — одной операцией. Порознь это шесть проходов по
-  // тензору оценок, слитно четыре и только по видимой половине строки.
-  // Результат совпадает с раздельной цепочкой побитово, и это проверяется
-  // тестом: иначе замена потребовала бы пересчитать все числа обучения.
+  // Скользящее окно — только у локальных слоёв Gemma 2/3/Tessera long.
+  const int64_t window =
+      config_.layer_is_sliding(layer) ? config_.sliding_window : 0;
+  const int64_t attention_offset = position_offset - key_base;
+  LLM_CHECK_MSG(attention_offset >= 0,
+                "отрицательный сдвиг маски: position_offset=" << position_offset
+                                                              << ", key_base="
+                                                              << key_base);
+
+  // Масштаб, мягкое ограничение, маска и softmax — одной операцией. Порознь
+  // это шесть проходов по тензору оценок, слитно четыре и только по видимой
+  // половине строки. При выключенных окне и softcap результат совпадает с
+  // раздельной цепочкой побитово, и это проверяется тестом.
+  //
+  // Пробовали заменить эту цепочку fused-ядром banded-attention (QK^T ->
+  // softmax -> AV только по видимому отрезку ключей): на seq=64 оно
+  // оказалось медленнее (wide_hd64 58.7 с против 55.1 с на 200 шагов,
+  // hybrid 18.3 с против 15.4 с), потому что оптимизированные GEMM и
+  // fast_exp быстрее скалярного fused-цикла. Оставлено быстрым путём;
+  // подробности и замеры — в results/tessera_progress/README.md.
   const Var weights = autograd::masked_softmax(
       autograd::matmul(queries, autograd::transpose(keys, -2, -1)), scale,
-      position_offset);
+      attention_offset, window, config_.attn_logit_softcapping);
   if (stats != nullptr) {
-    stats->attention_entropy.push_back(
-        ops::attention_entropy(weights.value(), position_offset));
+    const ops::AttentionDiagnostics diag = ops::attention_diagnostics(
+        weights.value(), attention_offset, window, heads);
+    stats->attention_entropy.push_back(diag.entropy_mean);
+    stats->attention_entropy_head_min.push_back(diag.entropy_min);
+    stats->attention_entropy_head_max.push_back(diag.entropy_max);
+    stats->attention_entropy_head_median.push_back(diag.entropy_median);
+    stats->attention_dead_head_fraction.push_back(diag.dead_head_fraction);
+    stats->attention_distance.push_back(diag.distance_mean);
+    stats->attention_sink_mass.push_back(diag.sink_mass);
+    stats->attention_prev_token_mass.push_back(diag.prev_token_mass);
+    stats->shared_kv_delta_ratio.push_back(shared_kv_delta_ratio);
   }
   Var result = autograd::matmul(weights, values);
 
+  result = autograd::reshape(result, Shape({batch, heads, seq, head_dim}));
+  result = autograd::permute(result, {0, 2, 1, 3});
+  result = autograd::reshape(result, Shape({batch, seq, heads * head_dim}));
+  if (config_.attn_output_gate) {
+    result = autograd::mul(result, autograd::sigmoid(output_gate));
+  }
+  return output_.forward(result);
+}
+
+Var Attention::forward_mla(const Var& input, int64_t position_offset,
+                           KvCache* cache, int64_t layer,
+                           ForwardStats* stats,
+                           std::vector<SharedKvState>* kv_states) const {
+  (void)kv_states;
+  LLM_CHECK_MSG(
+      input.shape().rank() == 3,
+      "MLA ждёт (батч, позиция, канал), получено " << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t heads = config_.n_heads;
+  const int64_t head_dim = config_.layer_head_dim_at(layer_);
+  const int64_t rope_dim = config_.mla_rope_dim;
+
+  // Q: содержательная (nope) часть по головам + decoupled RoPE-часть.
+  Var q_nope = split_heads(query_.forward(input), batch, seq, heads, head_dim);
+  Var q_rope = split_heads(
+      mla_q_rope_.forward(input), batch, seq, heads, rope_dim);
+  const float rope_theta = config_.rope_theta_at(layer_);
+  if (config_.position == PositionKind::kRope) {
+    q_rope = autograd::rope(q_rope, position_offset, rope_theta, nullptr);
+  }
+
+  // KV-латент: down-projection + RMSNorm; из него же восстанавливаются K/V.
+  const Var latent_raw = mla_kv_down_.forward(input);
+  const Var latent =
+      autograd::rms_norm(latent_raw, mla_kv_norm_, config_.norm_eps);
+
+  // Общий для голов decoupled RoPE-ключ: (batch, seq, rope_dim).
+  Var k_rope_raw = mla_k_rope_.forward(input);
+  if (config_.position == PositionKind::kRope) {
+    k_rope_raw = autograd::rope(k_rope_raw, position_offset, rope_theta,
+                                nullptr);
+  }
+
+  int64_t key_length = seq;
+  int64_t key_base = 0;
+  Var latent_use = latent;
+  Var k_rope_use = k_rope_raw;
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "MLA KV-кэш несовместим с построением ленты");
+    Tensor cached_latent;
+    Tensor cached_rope;
+    cache->append_mla(layer, latent.value().contiguous(),
+                      k_rope_raw.value().contiguous(), &cached_latent,
+                      &cached_rope);
+    latent_use = Var::constant(cached_latent);
+    k_rope_use = Var::constant(cached_rope);
+    key_length = cached_latent.shape().dim(1);
+    key_base = cache->key_offset(layer);
+  }
+
+  // K/V восстанавливаются из латента по всем головам.
+  Var k_nope = split_heads(mla_k_up_.forward(latent_use), batch, key_length,
+                           heads, head_dim);
+  Var values = split_heads(mla_v_up_.forward(latent_use), batch, key_length,
+                           heads, head_dim);
+
+  // k_rope общий на токен; размножаем по головам запросов.
+  Var k_rope = autograd::reshape(k_rope_use,
+                                 Shape({batch, 1, key_length, rope_dim}));
+  k_rope = autograd::expand(k_rope,
+                            Shape({batch, heads, key_length, rope_dim}));
+
+  q_nope = autograd::reshape(q_nope, Shape({batch * heads, seq, head_dim}));
+  q_rope = autograd::reshape(q_rope, Shape({batch * heads, seq, rope_dim}));
+  k_nope =
+      autograd::reshape(k_nope, Shape({batch * heads, key_length, head_dim}));
+  values = autograd::reshape(values,
+                             Shape({batch * heads, key_length, head_dim}));
+  k_rope = autograd::reshape(
+      k_rope, Shape({batch * heads, key_length, rope_dim}));
+
+  const Var scores = autograd::add(
+      autograd::matmul(q_nope, autograd::transpose(k_nope, -2, -1)),
+      autograd::matmul(q_rope, autograd::transpose(k_rope, -2, -1)));
+  float scale = config_.attn_scale_scalar > 0.0f
+                    ? 1.0f / std::sqrt(config_.attn_scale_scalar)
+                    : 1.0f / std::sqrt(static_cast<float>(head_dim + rope_dim));
+  if (config_.rope_attention_factor != 1.0f) {
+    scale *= config_.rope_attention_factor * config_.rope_attention_factor;
+  }
+  const int64_t window =
+      config_.layer_is_sliding(layer_) ? config_.sliding_window : 0;
+  const int64_t attention_offset = position_offset - key_base;
+  LLM_CHECK_MSG(attention_offset >= 0,
+                "MLA: отрицательный сдвиг маски: position_offset="
+                    << position_offset << ", key_base=" << key_base);
+  const Var weights = autograd::masked_softmax(
+      scores, scale, attention_offset, window, config_.attn_logit_softcapping);
+  if (stats != nullptr) {
+    const ops::AttentionDiagnostics diag = ops::attention_diagnostics(
+        weights.value(), attention_offset, window, heads);
+    stats->attention_entropy.push_back(diag.entropy_mean);
+    stats->attention_entropy_head_min.push_back(diag.entropy_min);
+    stats->attention_entropy_head_max.push_back(diag.entropy_max);
+    stats->attention_entropy_head_median.push_back(diag.entropy_median);
+    stats->attention_dead_head_fraction.push_back(diag.dead_head_fraction);
+    stats->attention_distance.push_back(diag.distance_mean);
+    stats->attention_sink_mass.push_back(diag.sink_mass);
+    stats->attention_prev_token_mass.push_back(diag.prev_token_mass);
+    stats->shared_kv_delta_ratio.push_back(0.0f);
+  }
+  Var result = autograd::matmul(weights, values);
   result = autograd::reshape(result, Shape({batch, heads, seq, head_dim}));
   result = autograd::permute(result, {0, 2, 1, 3});
   result = autograd::reshape(result, Shape({batch, seq, heads * head_dim}));
@@ -306,10 +698,10 @@ void Attention::enable_lora(const LoraConfig& config, Rng* rng) {
   if (config.attention_query) {
     query_.enable_lora(config.rank, config.alpha, rng);
   }
-  if (config.attention_key) {
+  if (config.attention_key && has_kv_ && !config_.uses_mla()) {
     key_.enable_lora(config.rank, config.alpha, rng);
   }
-  if (config.attention_value) {
+  if (config.attention_value && has_kv_ && !config_.uses_mla()) {
     value_.enable_lora(config.rank, config.alpha, rng);
   }
   if (config.attention_output) {
@@ -319,19 +711,39 @@ void Attention::enable_lora(const LoraConfig& config, Rng* rng) {
 
 void Attention::merge_lora() {
   query_.merge_lora();
-  key_.merge_lora();
-  value_.merge_lora();
+  if (has_kv_ && !config_.uses_mla()) {
+    key_.merge_lora();
+    value_.merge_lora();
+  }
   output_.merge_lora();
 }
 
 void Attention::freeze() {
   if (config_.qk_norm) {
     query_norm_ = Var::constant(query_norm_.value());
-    key_norm_ = Var::constant(key_norm_.value());
+    if (has_kv_) {
+      key_norm_ = Var::constant(key_norm_.value());
+    }
   }
   query_.freeze();
-  key_.freeze();
-  value_.freeze();
+  if (has_kv_ && !config_.uses_mla()) {
+    key_.freeze();
+    value_.freeze();
+  }
+  if (config_.uses_mla()) {
+    mla_kv_down_.freeze();
+    mla_k_up_.freeze();
+    mla_v_up_.freeze();
+    mla_q_rope_.freeze();
+    mla_k_rope_.freeze();
+    mla_kv_norm_ = Var::constant(mla_kv_norm_.value());
+  }
+  if (!has_kv_ && config_.shared_kv_rank > 0) {
+    shared_key_a_ = Var::constant(shared_key_a_.value());
+    shared_key_b_ = Var::constant(shared_key_b_.value());
+    shared_value_a_ = Var::constant(shared_value_a_.value());
+    shared_value_b_ = Var::constant(shared_value_b_.value());
+  }
   output_.freeze();
 }
 
@@ -342,32 +754,268 @@ void Attention::collect(const std::string& prefix,
     query_norm.name = prefix + ".query_norm";
     query_norm.value = &query_norm_;
     out->push_back(query_norm);
-
-    NamedParameter key_norm;
-    key_norm.name = prefix + ".key_norm";
-    key_norm.value = &key_norm_;
-    out->push_back(key_norm);
+    if (has_kv_) {
+      NamedParameter key_norm;
+      key_norm.name = prefix + ".key_norm";
+      key_norm.value = &key_norm_;
+      out->push_back(key_norm);
+    }
   }
   query_.collect(prefix + ".query", out);
-  key_.collect(prefix + ".key", out);
-  value_.collect(prefix + ".value", out);
+  if (has_kv_ && !config_.uses_mla()) {
+    key_.collect(prefix + ".key", out);
+    value_.collect(prefix + ".value", out);
+  }
+  if (config_.uses_mla()) {
+    mla_kv_down_.collect(prefix + ".mla_kv_down", out);
+    NamedParameter latent_norm;
+    latent_norm.name = prefix + ".mla_kv_norm";
+    latent_norm.value = &mla_kv_norm_;
+    out->push_back(latent_norm);
+    mla_k_up_.collect(prefix + ".mla_k_up", out);
+    mla_v_up_.collect(prefix + ".mla_v_up", out);
+    mla_q_rope_.collect(prefix + ".mla_q_rope", out);
+    mla_k_rope_.collect(prefix + ".mla_k_rope", out);
+  }
+  if (!has_kv_ && config_.shared_kv_rank > 0) {
+    NamedParameter key_a;
+    key_a.name = prefix + ".shared_key_a";
+    key_a.value = &shared_key_a_;
+    out->push_back(key_a);
+    NamedParameter key_b;
+    key_b.name = prefix + ".shared_key_b";
+    key_b.value = &shared_key_b_;
+    out->push_back(key_b);
+    NamedParameter value_a;
+    value_a.name = prefix + ".shared_value_a";
+    value_a.value = &shared_value_a_;
+    out->push_back(value_a);
+    NamedParameter value_b;
+    value_b.name = prefix + ".shared_value_b";
+    value_b.value = &shared_value_b_;
+    out->push_back(value_b);
+  }
   output_.collect(prefix + ".output", out);
 }
 
-Mlp::Mlp(const ModelConfig& config, Rng* rng) : kind_(config.ffn) {
-  if (kind_ == FfnKind::kSwiGlu) {
-    gate_ = Linear(config.d_model, config.ffn_hidden, config.init_std, rng);
+LinearAttention::LinearAttention(const ModelConfig& config, int64_t layer,
+                                 Rng* rng)
+    : config_(config), layer_(layer) {
+  const int64_t d_model = config.d_model;
+  const int64_t conv_dim = config.linear_conv_dim();
+  const int64_t value_dim = config.linear_value_dim();
+  const int64_t n_v = config.linear_num_value_heads;
+  const int64_t vd = config.linear_value_head_dim;
+  qkv_ = Linear(d_model, conv_dim, config.init_std, rng, false);
+  z_ = Linear(d_model, value_dim, config.init_std, rng, false);
+  alpha_ = Linear(d_model, n_v, config.init_std, rng, false);
+  beta_ = Linear(d_model, n_v, config.init_std, rng, false);
+  out_ = Linear(value_dim, d_model, residual_init_std(config), rng, false);
+  conv_weight_ = Var::leaf(
+      normal_tensor(Shape({conv_dim, config.linear_conv_kernel}),
+                    config.init_std, rng),
+      true, "conv1d.weight");
+  dt_bias_ = Var::leaf(Tensor::full(Shape({n_v}), 1.0f), true, "dt_bias");
+  Tensor a_values = Tensor::uninitialized(Shape({n_v}));
+  for (int64_t i = 0; i < n_v; ++i) {
+    a_values(i) = std::log(rng->uniform(0.01f, 16.0f));
   }
-  up_ = Linear(config.d_model, config.ffn_hidden, config.init_std, rng);
-  down_ =
-      Linear(config.ffn_hidden, config.d_model, residual_init_std(config), rng);
+  a_log_ = Var::leaf(a_values, true, "a_log");
+  norm_weight_ =
+      Var::leaf(Tensor::full(Shape({vd}), 1.0f), true, "norm.weight");
+}
+
+Var LinearAttention::forward(const Var& input, KvCache* cache,
+                             int64_t layer, ForwardStats* stats) const {
+  LLM_CHECK_MSG(input.shape().rank() == 3,
+                "linear attention ждёт (батч, позиция, канал), получено "
+                    << input.shape());
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "состояние GDN-кэша несовместимо с построением ленты: "
+                  "градиент через сохранённое состояние не идёт");
+  }
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  (void)d_model;
+  const int64_t conv_kernel = config_.linear_conv_kernel;
+  const int64_t hist = conv_kernel - 1;
+  const int64_t conv_dim = config_.linear_conv_dim();
+  const int64_t key_dim = config_.linear_key_dim();
+  const int64_t value_dim = config_.linear_value_dim();
+  const int64_t n_k = config_.linear_num_key_heads;
+  const int64_t n_v = config_.linear_num_value_heads;
+  const int64_t kd = config_.linear_key_head_dim;
+  const int64_t vd = config_.linear_value_head_dim;
+
+  const Var raw_qkv = qkv_.forward(input);
+  const Var z = z_.forward(input);
+  const Var alpha_pre = alpha_.forward(input);
+  const Var beta_pre = beta_.forward(input);
+
+  // Causal depthwise conv1d (kernel=4) + SiLU одним fused-узлом: раньше на
+  // каждый токен строились slice/mul/add/silu/cat, теперь весь блок — один
+  // узел ленты. initial_state — история из KvCache (при генерации) или нули.
+  Tensor initial_conv;
+  if (hist > 0) {
+    initial_conv = cache != nullptr
+                       ? cache->linear_conv_state(layer_)
+                       : Tensor::zeros(Shape({batch, hist, conv_dim}));
+  }
+  const autograd::CausalConv1dSiluResult conv =
+      autograd::causal_conv1d_silu(raw_qkv, conv_weight_, initial_conv);
+  const Var& conv_out = conv.output;
+
+  const Var q_pre = autograd::slice(conv_out, 2, 0, key_dim);
+  const Var k_pre = autograd::slice(conv_out, 2, key_dim, key_dim);
+  const Var v_pre = autograd::slice(conv_out, 2, 2 * key_dim, value_dim);
+
+  const Var q_heads_raw = autograd::permute(
+      autograd::reshape(q_pre, Shape({batch, seq, n_k, kd})), {0, 2, 1, 3});
+  const Var k_heads_raw = autograd::permute(
+      autograd::reshape(k_pre, Shape({batch, seq, n_k, kd})), {0, 2, 1, 3});
+  const Var v_heads = autograd::permute(
+      autograd::reshape(v_pre, Shape({batch, seq, n_v, vd})), {0, 2, 1, 3});
+
+  const auto l2norm = [this](const Var& x) {
+    const Var sq = autograd::mul(x, x);
+    const Var sum = autograd::sum(sq, {-1}, true);
+    return autograd::div(
+        x, autograd::sqrt(autograd::add_scalar(sum, config_.norm_eps)));
+  };
+  const Var q_heads_l2 = l2norm(q_heads_raw);
+  const Var k_heads_l2 = l2norm(k_heads_raw);
+  const int64_t group = n_v / n_k;
+  const auto expand_heads = [&](const Var& x) {
+    if (group == 1) {
+      return x;
+    }
+    const Var wide = autograd::reshape(
+        x, Shape({batch, n_k, 1, seq, kd}));
+    const Var repeated = autograd::expand(
+        wide, Shape({batch, n_k, group, seq, kd}));
+    return autograd::reshape(repeated, Shape({batch, n_v, seq, kd}));
+  };
+  const Var q_heads = expand_heads(q_heads_l2);
+  const Var k_heads = expand_heads(k_heads_l2);
+
+  const Var beta = autograd::permute(autograd::sigmoid(beta_pre), {0, 2, 1});
+  const Var alpha = autograd::softplus(autograd::add(alpha_pre, dt_bias_));
+  const Var g = autograd::permute(
+      autograd::mul(alpha, autograd::neg(autograd::exp(a_log_))), {0, 2, 1});
+
+  const Shape state_shape({batch, n_v, kd, vd});
+  const Var initial_state =
+      cache != nullptr
+          ? Var::constant(cache->linear_recurrent_state(layer_))
+          : Var::constant(Tensor::zeros(state_shape));
+  const float gdn_scale = 1.0f / std::sqrt(static_cast<float>(kd));
+  // Один fused-узел на всю последовательность: рекуррентный проход внутри
+  // ops/gdn.cpp без тысяч мелких операций autograd на каждый токен.
+  const autograd::GatedDeltaNetResult gdn = autograd::gated_delta_net(
+      q_heads, k_heads, v_heads, beta, g, initial_state, gdn_scale);
+  const Var& gdn_out = gdn.output;
+
+  if (stats != nullptr) {
+    stats->linear_state_rms.push_back(
+        ops::root_mean_square(gdn.final_state));
+    stats->linear_alpha_mean.push_back(ops::mean_value(alpha.value()));
+    stats->linear_beta_mean.push_back(ops::mean_value(beta.value()));
+    stats->linear_decay_mean.push_back(mean_exp_value(g.value()));
+    stats->linear_output_gate_fraction.push_back(
+        ops::positive_fraction(z.value()));
+  }
+
+  if (cache != nullptr) {
+    cache->write_linear_state(layer_, conv.final_state, gdn.final_state);
+  }
+
+  const Var out_heads =
+      autograd::reshape(gdn_out, Shape({batch, seq, n_v, vd}));
+  const Var z_heads = autograd::reshape(z, Shape({batch, seq, n_v, vd}));
+  const Var normed =
+      autograd::rms_norm(out_heads, norm_weight_, config_.norm_eps);
+  const Var gated = autograd::mul(normed, autograd::silu(z_heads));
+  const Var flat = autograd::reshape(gated, Shape({batch, seq, value_dim}));
+  return out_.forward(flat);
+}
+
+void LinearAttention::collect(const std::string& prefix,
+                              std::vector<NamedParameter>* out) {
+  qkv_.collect(prefix + ".qkv", out);
+  z_.collect(prefix + ".z", out);
+  alpha_.collect(prefix + ".alpha", out);
+  beta_.collect(prefix + ".beta", out);
+  out_.collect(prefix + ".out", out);
+  NamedParameter conv;
+  conv.name = prefix + ".conv1d.weight";
+  conv.value = &conv_weight_;
+  out->push_back(conv);
+  NamedParameter dt;
+  dt.name = prefix + ".dt_bias";
+  dt.value = &dt_bias_;
+  out->push_back(dt);
+  NamedParameter a;
+  a.name = prefix + ".a_log";
+  a.value = &a_log_;
+  out->push_back(a);
+  NamedParameter norm;
+  norm.name = prefix + ".norm.weight";
+  norm.value = &norm_weight_;
+  out->push_back(norm);
+}
+
+void LinearAttention::enable_lora(const LoraConfig& config, Rng* rng) {
+  if (config.attention_query) {
+    qkv_.enable_lora(config.rank, config.alpha, rng);
+  }
+  if (config.attention_value) {
+    z_.enable_lora(config.rank, config.alpha, rng);
+  }
+  if (config.attention_output) {
+    out_.enable_lora(config.rank, config.alpha, rng);
+  }
+}
+
+void LinearAttention::merge_lora() {
+  qkv_.merge_lora();
+  z_.merge_lora();
+  out_.merge_lora();
+}
+
+void LinearAttention::freeze() {
+  qkv_.freeze();
+  z_.freeze();
+  alpha_.freeze();
+  beta_.freeze();
+  out_.freeze();
+  conv_weight_ = Var::constant(conv_weight_.value());
+  dt_bias_ = Var::constant(dt_bias_.value());
+  a_log_ = Var::constant(a_log_.value());
+  norm_weight_ = Var::constant(norm_weight_.value());
+}
+
+Mlp::Mlp(const ModelConfig& config, Rng* rng) : Mlp(config, 0, rng) {}
+
+Mlp::Mlp(const ModelConfig& config, int64_t layer, Rng* rng)
+    : kind_(config.ffn) {
+  const int64_t hidden = config.layer_ffn_hidden_at(layer);
+  if (config.ffn_has_gate()) {
+    gate_ = Linear(config.d_model, hidden, config.init_std, rng,
+                   config.mlp_bias);
+  }
+  up_ = Linear(config.d_model, hidden, config.init_std, rng, config.mlp_bias);
+  down_ = Linear(hidden, config.d_model, residual_init_std(config), rng,
+                 config.mlp_bias);
 }
 
 Var Mlp::forward(const Var& input, ForwardStats* stats) const {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (kind_ == FfnKind::kSwiGlu || kind_ == FfnKind::kGeGlu) {
     // Вентиль решает, какие каналы пропустить дальше, и решение зависит от
     // входа. У обычного FFN такого выбора нет: активация применяется к
-    // каждому каналу одинаково.
+    // каждому каналу одинаково. У SwiGLU активация вентиля — SiLU, у GeGLU
+    // (Gemma) — GELU в tanh-приближении.
     const Var raw_gate = gate_.forward(input);
     if (stats != nullptr) {
       // Доля каналов, которые вентиль пропускает дальше. Схлопывание к нулю
@@ -375,8 +1023,11 @@ Var Mlp::forward(const Var& input, ForwardStats* stats) const {
       // выродился в обычный.
       stats->gate_open_fraction.push_back(
           ops::positive_fraction(raw_gate.value()));
+      stats->gate_saturated_fraction.push_back(
+          ops::saturated_fraction(raw_gate.value(), 4.0f));
     }
-    const Var gate = autograd::silu(raw_gate);
+    const Var gate = kind_ == FfnKind::kSwiGlu ? autograd::silu(raw_gate)
+                                               : autograd::gelu(raw_gate);
     const Var up = up_.forward(input);
     return down_.forward(autograd::mul(gate, up));
   }
@@ -387,7 +1038,7 @@ void Mlp::enable_lora(const LoraConfig& config, Rng* rng) {
   if (!config.ffn) {
     return;
   }
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (kind_ != FfnKind::kGeluMlp) {
     gate_.enable_lora(config.rank, config.alpha, rng);
   }
   up_.enable_lora(config.rank, config.alpha, rng);
@@ -395,7 +1046,7 @@ void Mlp::enable_lora(const LoraConfig& config, Rng* rng) {
 }
 
 void Mlp::merge_lora() {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (kind_ != FfnKind::kGeluMlp) {
     gate_.merge_lora();
   }
   up_.merge_lora();
@@ -403,7 +1054,7 @@ void Mlp::merge_lora() {
 }
 
 void Mlp::freeze() {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (kind_ != FfnKind::kGeluMlp) {
     gate_.freeze();
   }
   up_.freeze();
@@ -411,33 +1062,322 @@ void Mlp::freeze() {
 }
 
 void Mlp::collect(const std::string& prefix, std::vector<NamedParameter>* out) {
-  if (kind_ == FfnKind::kSwiGlu) {
+  if (kind_ != FfnKind::kGeluMlp) {
     gate_.collect(prefix + ".gate", out);
   }
   up_.collect(prefix + ".up", out);
   down_.collect(prefix + ".down", out);
 }
 
+MoEFeedForward::MoEFeedForward(const ModelConfig& config, int64_t layer,
+                               Rng* rng)
+    : config_(config), layer_(layer) {
+  LLM_CHECK_MSG(config_.uses_moe(), "MoEFeedForward без n_routed_experts");
+  router_ = Linear(config_.d_model, config_.n_routed_experts, config_.init_std,
+                   rng, false);
+  ModelConfig expert_config = config_;
+  expert_config.ffn = FfnKind::kSwiGlu;
+  expert_config.ffn_hidden = config_.moe_ffn_hidden;
+  expert_config.layer_ffn_hidden.clear();
+  expert_config.mlp_bias = false;
+  experts_.reserve(static_cast<std::size_t>(config_.n_routed_experts));
+  for (int64_t e = 0; e < config_.n_routed_experts; ++e) {
+    experts_.push_back(Mlp(expert_config, rng));
+  }
+  if (config_.n_shared_experts > 0) {
+    ModelConfig shared_config = expert_config;
+    shared_config.ffn_hidden =
+        config_.moe_ffn_hidden * config_.n_shared_experts;
+    shared_ = Mlp(shared_config, rng);
+    has_shared_ = true;
+  }
+  if (config_.moe_balance_bias_gamma > 0.0f) {
+    balance_bias_ = Var::leaf(
+        Tensor::zeros(Shape({config_.n_routed_experts})), false,
+        "moe_balance_bias");
+  }
+}
+
+Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
+                            std::vector<Var>* aux_losses) const {
+  LLM_CHECK_MSG(input.shape().rank() == 3,
+                "MoE ждёт (batch, seq, d_model), получено " << input.shape());
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  const int64_t tokens = batch * seq;
+  const int64_t n_experts = config_.n_routed_experts;
+  const int64_t top_k = config_.top_k_experts;
+  const Var logits = router_.forward(input);
+  const Var scores = config_.moe_sigmoid_score ? autograd::sigmoid(logits)
+                                               : autograd::softmax(logits);
+  const Tensor scores_dense = scores.value().contiguous();
+  const bool use_balance_bias = config_.moe_balance_bias_gamma > 0.0f;
+  Tensor bias_dense;
+  const float* bias_data = nullptr;
+  if (use_balance_bias) {
+    LLM_CHECK_EQ(balance_bias_.value().numel(), n_experts);
+    bias_dense = balance_bias_.value().contiguous();
+    bias_data = bias_dense.data();
+  }
+  std::vector<float> mask_values(
+      static_cast<std::size_t>(tokens * n_experts), 0.0f);
+  std::vector<double> counts(static_cast<std::size_t>(n_experts), 0.0);
+  std::vector<int64_t> chosen(static_cast<std::size_t>(n_experts), 0);
+  for (int64_t t = 0; t < tokens; ++t) {
+    for (int64_t e = 0; e < n_experts; ++e) {
+      chosen[static_cast<std::size_t>(e)] = e;
+    }
+    const int64_t base = t * n_experts;
+    const auto selection_value = [&](int64_t expert) -> float {
+      // Aux-loss-free bias влияет только на выбор top-k, но не на гейт.
+      return scores_dense.data()[base + expert] +
+             (bias_data != nullptr ? bias_data[expert] : 0.0f);
+    };
+    for (int64_t k = 0; k < top_k; ++k) {
+      int64_t best = k;
+      for (int64_t j = k + 1; j < n_experts; ++j) {
+        const int64_t ea = chosen[static_cast<std::size_t>(j)];
+        const int64_t eb = chosen[static_cast<std::size_t>(best)];
+        if (selection_value(ea) > selection_value(eb)) {
+          best = j;
+        }
+      }
+      const int64_t tmp = chosen[static_cast<std::size_t>(k)];
+      chosen[static_cast<std::size_t>(k)] =
+          chosen[static_cast<std::size_t>(best)];
+      chosen[static_cast<std::size_t>(best)] = tmp;
+      const int64_t e = chosen[static_cast<std::size_t>(k)];
+      mask_values[static_cast<std::size_t>(t * n_experts + e)] = 1.0f;
+      counts[static_cast<std::size_t>(e)] += 1.0;
+    }
+  }
+  if (use_balance_bias) {
+    pending_counts_ = counts;
+    pending_tokens_ = tokens;
+  }
+  const Var mask = Var::constant(Tensor::from_values(
+      Shape({batch, seq, n_experts}), mask_values));
+  const Var masked = autograd::mul(scores, mask);
+  const Var denom = autograd::add_scalar(autograd::sum(masked, {2}, true), 1e-6f);
+  Var gates = autograd::div(
+      masked, autograd::expand(denom, Shape({batch, seq, n_experts})));
+  if (config_.moe_routed_scale != 1.0f) {
+    gates = autograd::mul_scalar(gates, config_.moe_routed_scale);
+  }
+  Var output;
+  bool first = true;
+  for (int64_t e = 0; e < n_experts; ++e) {
+    const Var gate_e = autograd::expand(
+        autograd::slice(gates, 2, e, 1), Shape({batch, seq, d_model}));
+    const Var expert_out =
+        experts_[static_cast<std::size_t>(e)].forward(input, nullptr);
+    const Var weighted = autograd::mul(expert_out, gate_e);
+    if (first) {
+      output = weighted;
+      first = false;
+    } else {
+      output = autograd::add(output, weighted);
+    }
+  }
+  if (has_shared_) {
+    output = autograd::add(output, shared_.forward(input, nullptr));
+  }
+  if (stats != nullptr) {
+    stats->gate_open_fraction.push_back(ops::positive_fraction(gates.value()));
+    stats->gate_saturated_fraction.push_back(0.0f);
+  }
+  if (aux_losses != nullptr && config_.moe_aux_loss_coef > 0.0f) {
+    Tensor f = Tensor::zeros(Shape({n_experts}));
+    for (int64_t e = 0; e < n_experts; ++e) {
+      f(e) = static_cast<float>(counts[static_cast<std::size_t>(e)] /
+                                static_cast<double>(tokens));
+    }
+    const Var mean_probs = autograd::mean(scores, {0, 1}, false);
+    const Var weighted_probs = autograd::mul(mean_probs, Var::constant(f));
+    const Var aux = autograd::mul_scalar(
+        autograd::mean(weighted_probs, {0}, false),
+        config_.moe_aux_loss_coef * static_cast<float>(n_experts));
+    aux_losses->push_back(aux);
+  }
+  return output;
+}
+
+void MoEFeedForward::update_balance_bias() {
+  const float gamma = config_.moe_balance_bias_gamma;
+  if (gamma <= 0.0f || pending_tokens_ <= 0) {
+    return;
+  }
+  const int64_t n_experts = config_.n_routed_experts;
+  const double average =
+      static_cast<double>(pending_tokens_) / static_cast<double>(n_experts);
+  Tensor& bias = balance_bias_.value();
+  LLM_CHECK_EQ(bias.numel(), n_experts);
+  float* values = bias.data();
+  for (int64_t e = 0; e < n_experts; ++e) {
+    const double count = pending_counts_[static_cast<std::size_t>(e)];
+    if (count > average) {
+      values[e] -= gamma;
+    } else if (count < average) {
+      values[e] += gamma;
+    }
+  }
+  pending_tokens_ = 0;
+  pending_counts_.clear();
+}
+
+void MoEFeedForward::collect(const std::string& prefix,
+                             std::vector<NamedParameter>* out) {
+  router_.collect(prefix + ".router", out);
+  if (config_.moe_balance_bias_gamma > 0.0f) {
+    NamedParameter balance_bias;
+    balance_bias.name = prefix + ".balance_bias";
+    balance_bias.value = &balance_bias_;
+    out->push_back(balance_bias);
+  }
+  for (std::size_t e = 0; e < experts_.size(); ++e) {
+    experts_[e].collect(prefix + ".experts." + std::to_string(e), out);
+  }
+  if (has_shared_) {
+    shared_.collect(prefix + ".shared", out);
+  }
+}
+
+void MoEFeedForward::enable_lora(const LoraConfig& config, Rng* rng) {
+  if (!config.ffn) {
+    return;
+  }
+  for (std::size_t e = 0; e < experts_.size(); ++e) {
+    experts_[e].enable_lora(config, rng);
+  }
+  if (has_shared_) {
+    shared_.enable_lora(config, rng);
+  }
+}
+
+void MoEFeedForward::merge_lora() {
+  for (std::size_t e = 0; e < experts_.size(); ++e) {
+    experts_[e].merge_lora();
+  }
+  if (has_shared_) {
+    shared_.merge_lora();
+  }
+}
+
+void MoEFeedForward::freeze() {
+  router_.freeze();
+  for (std::size_t e = 0; e < experts_.size(); ++e) {
+    experts_[e].freeze();
+  }
+  if (has_shared_) {
+    shared_.freeze();
+  }
+  if (config_.moe_balance_bias_gamma > 0.0f) {
+    balance_bias_ = Var::constant(balance_bias_.value());
+  }
+}
+
 Block::Block(const ModelConfig& config, Rng* rng)
+    : Block(config, 0, rng) {}
+
+Block::Block(const ModelConfig& config, int64_t layer, Rng* rng)
     : config_(config),
+      layer_(layer),
       attention_norm_(config, rng),
-      mlp_norm_(config, rng),
-      attention_(config, rng),
-      mlp_(config, rng) {}
+      mlp_norm_(config, rng) {
+  if (config.uses_moe()) {
+    moe_ = MoEFeedForward(config, layer, rng);
+  } else {
+    mlp_ = Mlp(config, layer, rng);
+  }
+  if (config.layer_is_linear_attention(layer)) {
+    linear_attention_ = LinearAttention(config, layer, rng);
+  } else {
+    attention_ = Attention(config, layer, rng);
+  }
+  if (config.sandwich_norm) {
+    post_attention_norm_ = Norm(config, rng);
+    post_mlp_norm_ = Norm(config, rng);
+  }
+  if (config.ple_dim > 0) {
+    ple_inp_gate_ =
+        Linear(config.d_model, config.ple_dim, config.init_std, rng);
+    ple_proj_ = Linear(config.ple_dim, config.d_model,
+                       residual_init_std(config), rng);
+    ple_post_norm_ = Norm(config, rng);
+  }
+  if (config.layer_output_scale) {
+    layer_output_scale_ = Var::leaf(
+        Tensor::full(Shape({1}), 1.0f), true, "layer_output_scale");
+  }
+}
 
 Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
-                   int64_t layer, ForwardStats* stats) const {
+                   int64_t layer, ForwardStats* stats,
+                   std::vector<SharedKvState>* kv_states,
+                   const Var* ple_input,
+                   std::vector<Var>* moe_aux_losses) const {
   Var output;
-  if (config_.post_norm) {
+  const bool is_linear_attention = config_.layer_is_linear_attention(layer);
+  if (stats != nullptr) {
+    // Массивы диагностики обязаны иметь по одной записи на слой. У слоёв
+    // внимания нет GDN-статистики, у linear-слоёв — статистики внимания,
+    // поэтому на неподходящих местах ставится NaN (для счётчиков адаптера —
+    // ноль), чтобы номер элемента совпадал с номером слоя.
+    if (is_linear_attention) {
+      const float nan = quiet_nan();
+      stats->attention_entropy.push_back(nan);
+      stats->attention_entropy_head_min.push_back(nan);
+      stats->attention_entropy_head_max.push_back(nan);
+      stats->attention_entropy_head_median.push_back(nan);
+      stats->attention_dead_head_fraction.push_back(nan);
+      stats->attention_distance.push_back(nan);
+      stats->attention_sink_mass.push_back(nan);
+      stats->attention_prev_token_mass.push_back(nan);
+      stats->shared_kv_delta_ratio.push_back(0.0f);
+    } else {
+      const float nan = quiet_nan();
+      stats->linear_state_rms.push_back(nan);
+      stats->linear_alpha_mean.push_back(nan);
+      stats->linear_beta_mean.push_back(nan);
+      stats->linear_decay_mean.push_back(nan);
+      stats->linear_output_gate_fraction.push_back(nan);
+    }
+  }
+  const auto run_attention = [&](const Var& value) -> Var {
+    if (is_linear_attention) {
+      return linear_attention_.forward(value, cache, layer, stats);
+    }
+    return attention_.forward(value, position_offset, cache, layer, stats,
+                              kv_states);
+  };
+  const auto run_mlp = [&](const Var& value) -> Var {
+    if (config_.uses_moe()) {
+      return moe_.forward(value, stats, moe_aux_losses);
+    }
+    return mlp_.forward(value, stats);
+  };
+  if (config_.sandwich_norm) {
+    // Gemma 2/3/4: вход внимания нормируется, затем нормируется его выход —
+    // до прибавления к остатку; то же для FFN. Нормировка стоит на обоих
+    // концах подслоя, а не только на входе.
+    const Var attended = run_attention(attention_norm_.forward(input));
+    const Var after_attention =
+        autograd::add(input,
+                      dropout(post_attention_norm_.forward(attended),
+                              config_.dropout));
+    const Var transformed = run_mlp(mlp_norm_.forward(after_attention));
+    output = autograd::add(after_attention,
+                           dropout(post_mlp_norm_.forward(transformed),
+                                   config_.dropout));
+  } else if (config_.post_norm) {
     // Нормируется уже сумма остатка и подслоя, то есть нормировка стоит на
     // пути остатка.
     const Var attended =
-        dropout(attention_.forward(input, position_offset, cache, layer, stats),
-                config_.dropout);
+        dropout(run_attention(input), config_.dropout);
     const Var after_attention =
         attention_norm_.forward(autograd::add(input, attended));
-    const Var transformed =
-        dropout(mlp_.forward(after_attention, stats), config_.dropout);
+    const Var transformed = dropout(run_mlp(after_attention), config_.dropout);
     output = mlp_norm_.forward(autograd::add(after_attention, transformed));
   } else {
     // Пре-нормировка: путь остатка от выхода к входу — чистое сложение.
@@ -445,14 +1385,28 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // общепринятое место: путь остатка остаётся чистым, а зануляется только
     // поправка, которую подслой к нему добавляет.
     const Var attended =
-        dropout(attention_.forward(attention_norm_.forward(input),
-                                   position_offset, cache, layer, stats),
+        dropout(run_attention(attention_norm_.forward(input)),
                 config_.dropout);
     const Var after_attention = autograd::add(input, attended);
     const Var transformed =
-        dropout(mlp_.forward(mlp_norm_.forward(after_attention), stats),
-                config_.dropout);
+        dropout(run_mlp(mlp_norm_.forward(after_attention)), config_.dropout);
     output = autograd::add(after_attention, transformed);
+  }
+
+  if (config_.ple_dim > 0) {
+    // Gemma 4: после FFN и остатка вентиль inp_gate смотрит на текущее
+    // скрытое состояние, умножается на per-layer embedding этого слоя и
+    // проецируется обратно в d_model; результат нормируется и прибавляется.
+    LLM_CHECK_MSG(ple_input != nullptr,
+                  "для PLE слоя " << layer << " не передан per-layer вход");
+    const Var pe_in = output;
+    const Var ple_gate = autograd::gelu(ple_inp_gate_.forward(output));
+    const Var ple = autograd::mul(ple_gate, *ple_input);
+    const Var ple_projected = ple_proj_.forward(ple);
+    output = autograd::add(pe_in, ple_post_norm_.forward(ple_projected));
+  }
+  if (config_.layer_output_scale) {
+    output = autograd::mul(output, layer_output_scale_);
   }
 
   if (stats != nullptr) {
@@ -460,43 +1414,130 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     // означает, что поправка на инициализацию выходных проекций не
     // справляется.
     stats->residual_rms.push_back(ops::root_mean_square(output.value()));
+    // Максимум модуля и эксцесс — выбросы и тяжёлые хвосты в остаточном
+    // потоке; полезны для контроля устойчивости и квантизации.
+    stats->residual_max_abs.push_back(ops::max_absolute(output.value()));
+    stats->residual_kurtosis.push_back(ops::kurtosis(output.value()));
   }
   return output;
 }
 
 void Block::enable_lora(const LoraConfig& config, Rng* rng) {
-  attention_.enable_lora(config, rng);
-  mlp_.enable_lora(config, rng);
+  if (config_.layer_is_linear_attention(layer_)) {
+    linear_attention_.enable_lora(config, rng);
+  } else {
+    attention_.enable_lora(config, rng);
+  }
+  if (config_.uses_moe()) {
+    moe_.enable_lora(config, rng);
+  } else {
+    mlp_.enable_lora(config, rng);
+  }
 }
 
 void Block::merge_lora() {
-  attention_.merge_lora();
-  mlp_.merge_lora();
+  if (config_.layer_is_linear_attention(layer_)) {
+    linear_attention_.merge_lora();
+  } else {
+    attention_.merge_lora();
+  }
+  if (config_.uses_moe()) {
+    moe_.merge_lora();
+  } else {
+    mlp_.merge_lora();
+  }
 }
 
 void Block::freeze() {
   attention_norm_.freeze();
   mlp_norm_.freeze();
-  attention_.freeze();
-  mlp_.freeze();
+  if (config_.sandwich_norm) {
+    post_attention_norm_.freeze();
+    post_mlp_norm_.freeze();
+  }
+  if (config_.layer_is_linear_attention(layer_)) {
+    linear_attention_.freeze();
+  } else {
+    attention_.freeze();
+  }
+  if (config_.uses_moe()) {
+    moe_.freeze();
+  } else {
+    mlp_.freeze();
+  }
+  if (config_.ple_dim > 0) {
+    ple_inp_gate_.freeze();
+    ple_proj_.freeze();
+    ple_post_norm_.freeze();
+  }
+  if (config_.layer_output_scale) {
+    layer_output_scale_ = Var::constant(layer_output_scale_.value());
+  }
+}
+
+void Block::update_moe_balance_bias() {
+  if (config_.uses_moe()) {
+    moe_.update_balance_bias();
+  }
 }
 
 void Block::collect(const std::string& prefix,
                     std::vector<NamedParameter>* out) {
   attention_norm_.collect(prefix + ".attention_norm", out);
-  attention_.collect(prefix + ".attention", out);
+  if (config_.sandwich_norm) {
+    post_attention_norm_.collect(prefix + ".post_attention_norm", out);
+  }
+  if (config_.layer_is_linear_attention(layer_)) {
+    linear_attention_.collect(prefix + ".linear_attention", out);
+  } else {
+    attention_.collect(prefix + ".attention", out);
+  }
   mlp_norm_.collect(prefix + ".mlp_norm", out);
-  mlp_.collect(prefix + ".mlp", out);
+  if (config_.sandwich_norm) {
+    post_mlp_norm_.collect(prefix + ".post_mlp_norm", out);
+  }
+  if (config_.uses_moe()) {
+    moe_.collect(prefix + ".moe", out);
+  } else {
+    mlp_.collect(prefix + ".mlp", out);
+  }
+  if (config_.ple_dim > 0) {
+    ple_inp_gate_.collect(prefix + ".ple_inp_gate", out);
+    ple_proj_.collect(prefix + ".ple_proj", out);
+    ple_post_norm_.collect(prefix + ".ple_post_norm", out);
+  }
+  if (config_.layer_output_scale) {
+    NamedParameter scale;
+    scale.name = prefix + ".layer_output_scale.weight";
+    scale.value = &layer_output_scale_;
+    out->push_back(scale);
+  }
 }
 
 Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
   config_.validate();
   Rng rng(seed);
 
-  token_embedding_ =
-      Var::leaf(normal_tensor(Shape({config.vocab_size, config.d_model}),
-                              config.init_std, &rng),
-                true, "token_embedding");
+  if (config.embedding_rank > 0) {
+    // Факторизованные tied-эмбеддинги: E_low(vocab×rank) и проекция
+    // V(d×rank). Масштаб V = 1/sqrt(rank), чтобы E_low @ V^T имела
+    // дисперсию обычной таблицы (init_std^2).
+    token_embedding_ = Var::leaf(
+        normal_tensor(Shape({config.vocab_size, config.embedding_rank}),
+                      config.init_std, &rng),
+        true, "token_embedding");
+    const float proj_std =
+        1.0f / std::sqrt(static_cast<float>(config.embedding_rank));
+    embedding_proj_ = Var::leaf(
+        normal_tensor(Shape({config.d_model, config.embedding_rank}),
+                      proj_std, &rng),
+        true, "token_embedding_proj");
+  } else {
+    token_embedding_ =
+        Var::leaf(normal_tensor(Shape({config.vocab_size, config.d_model}),
+                                config.init_std, &rng),
+                  true, "token_embedding");
+  }
 
   if (config.position == PositionKind::kLearned) {
     position_embedding_ =
@@ -505,20 +1546,589 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
                   true, "position_embedding");
   }
 
+  if (config.ple_dim > 0) {
+    // Gemma 4: таблица per-layer embeddings на все слои сразу
+    // (vocab, n_layers * ple_dim), проекция скрытого состояния в неё и общая
+    // нормировка проекции (вес обычного RMSNorm, старт с единицы).
+    const int64_t ple_width = config.n_layers * config.ple_dim;
+    per_layer_embedding_ = Var::leaf(
+        normal_tensor(Shape({config.vocab_size, ple_width}), config.init_std,
+                      &rng),
+        true, "per_layer_embedding");
+    per_layer_model_proj_ =
+        Linear(config.d_model, ple_width, config.init_std, &rng);
+    per_layer_proj_norm_ = Var::leaf(
+        Tensor::full(Shape({config.ple_dim}), 1.0f), true,
+        "per_layer_proj_norm");
+  }
+
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
-    blocks_.push_back(Block(config, &rng));
+    blocks_.push_back(Block(config, layer, &rng));
   }
 
   final_norm_ = Norm(config, &rng);
+
+  if (config.cross_memory_rank > 0) {
+    cross_memory_write_ =
+        Linear(config.d_model, config.cross_memory_rank, config.init_std,
+               &rng, false);
+    cross_memory_query_ =
+        Linear(config.d_model, config.cross_memory_rank, config.init_std,
+               &rng, false);
+    cross_memory_out_ =
+        Linear(config.cross_memory_rank, config.d_model,
+               residual_init_std(config), &rng, false);
+    cross_memory_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "cross_memory_gate");
+  }
+
+  if (config.event_memory_rank > 0) {
+    event_memory_key_ =
+        Linear(config.d_model, config.event_memory_rank, config.init_std,
+               &rng, false);
+    event_memory_value_ =
+        Linear(config.d_model, config.event_memory_rank, config.init_std,
+               &rng, false);
+    event_memory_query_ =
+        Linear(config.d_model, config.event_memory_rank, config.init_std,
+               &rng, false);
+    event_memory_out_ =
+        Linear(config.event_memory_rank, config.d_model,
+               residual_init_std(config), &rng, false);
+    event_memory_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "event_memory_read_gate");
+  }
+  if (config.segment_rank > 0) {
+    segment_fine_gate_ =
+        Linear(config.d_model, 1, config.init_std, &rng, true);
+    segment_coarse_gate_ =
+        Linear(config.d_model, 1, config.init_std, &rng, true);
+    segment_down_ =
+        Linear(config.d_model, config.segment_rank, config.init_std, &rng,
+               false);
+    segment_up_ =
+        Linear(config.segment_rank, config.d_model, residual_init_std(config),
+               &rng, false);
+    segment_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "segment_read_gate");
+  }
+  if (config.phasor_rank > 0) {
+    phasor_q_ = Linear(config.d_model, 2 * config.phasor_rank,
+                       config.init_std, &rng, false);
+    phasor_k_ = Linear(config.d_model, 2 * config.phasor_rank,
+                       config.init_std, &rng, false);
+    phasor_v_ = Linear(config.d_model, 2 * config.phasor_rank,
+                       config.init_std, &rng, false);
+    phasor_out_ = Linear(2 * config.phasor_rank, config.d_model,
+                         residual_init_std(config), &rng, false);
+    phasor_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "phasor_read_gate");
+  }
+  if (config.hyper_rank > 0) {
+    hyper_net_ = Linear(config.d_model, 2 * config.hyper_rank,
+                        config.init_std, &rng, false);
+    hyper_key_ = Linear(config.d_model, config.hyper_rank,
+                        config.init_std, &rng, false);
+    hyper_up_ = Linear(config.hyper_rank, config.d_model,
+                       residual_init_std(config), &rng, false);
+    hyper_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "hyper_read_gate");
+  }
+  if (config.branch_count > 0) {
+    branch_proj_ = Linear(config.d_model,
+                          config.branch_count * config.branch_rank,
+                          config.init_std, &rng, false);
+    branch_mix_ = Linear(config.branch_rank, config.branch_rank,
+                         config.init_std, &rng, false);
+    branch_arbiter_ =
+        Linear(config.branch_rank, 1, config.init_std, &rng, true);
+    branch_up_ = Linear(config.branch_rank, config.d_model,
+                        residual_init_std(config), &rng, false);
+    branch_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "branch_read_gate");
+  }
+  if (config.register_count > 0) {
+    register_in_ = Linear(config.d_model, config.register_rank,
+                          config.init_std, &rng, false);
+    register_gate_ = Linear(config.d_model, config.register_count,
+                            config.init_std, &rng, false);
+    register_out_ = Linear(config.register_rank, config.d_model,
+                           residual_init_std(config), &rng, false);
+    register_read_gate_ =
+        Var::leaf(Tensor::zeros(Shape({1})), true, "register_read_gate");
+  }
+
+  if (config.mtp_depth > 0) {
+    mtp_h_norm_ = Var::leaf(
+        Tensor::full(Shape({config.d_model}), 1.0f), true, "mtp_h_norm");
+    mtp_e_norm_ = Var::leaf(
+        Tensor::full(Shape({config.d_model}), 1.0f), true, "mtp_e_norm");
+    mtp_proj_ = Linear(2 * config.d_model, config.d_model, config.init_std,
+                       &rng, false);
+  }
 
   if (!config.tie_embeddings) {
     lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng);
   }
 }
 
+Var Model::token_embeddings(const std::vector<int32_t>& ids) const {
+  const Var table = autograd::embedding(token_embedding_, ids);
+  if (config_.embedding_rank > 0) {
+    return autograd::matmul(table,
+                            autograd::transpose(embedding_proj_, 0, 1));
+  }
+  return table;
+}
+
+Var Model::tied_output_logits(const Var& hidden) const {
+  if (config_.embedding_rank > 0) {
+    const Var low = autograd::matmul(hidden, embedding_proj_);
+    return autograd::matmul(low, autograd::transpose(token_embedding_, 0, 1));
+  }
+  return autograd::matmul(hidden, autograd::transpose(token_embedding_, 0, 1));
+}
+
+Var Model::event_memory_forward(const Var& hidden, int64_t position_offset,
+                                KvCache* cache) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t rank = config_.event_memory_rank;
+  const int64_t d_model = config_.d_model;
+  const Var keys = event_memory_key_.forward(hidden);
+  const Var values = event_memory_value_.forward(hidden);
+  const Var queries = event_memory_query_.forward(hidden);
+  const float log_eps = std::log(1e-6f);
+
+  // Гейт записи: surprise = RMS скрытого состояния (detach от графа).
+  // Фиксированные scale=1, threshold=1 — упрощение прототипа.
+  const Tensor hidden_dense = hidden.value().contiguous();
+  Tensor gate_logs = Tensor::uninitialized(Shape({batch, seq}));
+  float* gate_data = gate_logs.data();
+  const float* hidden_data = hidden_dense.data();
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t t = 0; t < seq; ++t) {
+      const float* row = hidden_data + (b * seq + t) * d_model;
+      double sum_sq = 0.0;
+      for (int64_t i = 0; i < d_model; ++i) {
+        sum_sq += static_cast<double>(row[i]) * row[i];
+      }
+      const float rms = static_cast<float>(
+          std::sqrt(sum_sq / static_cast<double>(d_model)));
+      const float gate = 1.0f / (1.0f + std::exp(-(rms - 1.0f)));
+      gate_data[b * seq + t] = std::log(gate + 1e-6f);
+    }
+  }
+
+  Var memory_out;
+  const bool cache_step = (cache != nullptr && seq == 1);
+  if (cache_step) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "event-memory KV-кэш несовместим с построением ленты");
+    Tensor past_keys;
+    Tensor past_values;
+    Tensor past_gates;
+    cache->event_memory_prefix(&past_keys, &past_values, &past_gates);
+    const int64_t past = past_keys.shape().dim(1);
+    const int64_t key_len = past + 1;
+    Tensor shifted_keys = Tensor::zeros(Shape({batch, key_len, rank}));
+    Tensor shifted_values = Tensor::zeros(Shape({batch, key_len, rank}));
+    if (past > 0) {
+      Tensor ks = shifted_keys.slice(1, 1, past);
+      Tensor vs = shifted_values.slice(1, 1, past);
+      ops::copy_into(past_keys.contiguous(), &ks);
+      ops::copy_into(past_values.contiguous(), &vs);
+    }
+    Tensor bias = Tensor::uninitialized(Shape({batch, 1, key_len}));
+    float* bp = bias.data();
+    const Tensor past_gates_dense = past_gates.contiguous();
+    for (int64_t b = 0; b < batch; ++b) {
+      bp[b * key_len] = log_eps;
+      for (int64_t j = 0; j < past; ++j) {
+        bp[b * key_len + 1 + j] = past_gates_dense.data()[b * past + j];
+      }
+    }
+    const Var keys_var = Var::constant(shifted_keys);
+    const Var values_var = Var::constant(shifted_values);
+    const Var scores = autograd::matmul(
+        queries, autograd::transpose(keys_var, 1, 2));
+    const Var scaled =
+        autograd::mul_scalar(scores, 1.0f / std::sqrt(static_cast<float>(rank)));
+    const Var biased = autograd::add(scaled, Var::constant(bias));
+    const Var weights =
+        autograd::masked_softmax(biased, 1.0f, position_offset, 0, 0.0f);
+    const Var context = autograd::matmul(weights, values_var);
+    memory_out = event_memory_out_.forward(context);
+    Tensor vk;
+    Tensor vv;
+    Tensor vg;
+    cache->append_event_memory(keys.value().contiguous(),
+                               values.value().contiguous(), gate_logs, &vk,
+                               &vv, &vg);
+  } else {
+    if (cache != nullptr) {
+      LLM_CHECK_MSG(!autograd::grad_enabled(),
+                    "event-memory KV-кэш несовместим с построением ленты");
+      LLM_CHECK_MSG(cache->length() == 0,
+                    "event-memory prefill требует length()==0");
+    }
+    const Var zero_kv = Var::constant(Tensor::zeros(Shape({batch, 1, rank})));
+    Var shifted_keys;
+    Var shifted_values;
+    if (seq > 1) {
+      std::vector<Var> kparts;
+      kparts.push_back(zero_kv);
+      kparts.push_back(autograd::slice(keys, 1, 0, seq - 1));
+      shifted_keys = autograd::cat(kparts, 1);
+      std::vector<Var> vparts;
+      vparts.push_back(zero_kv);
+      vparts.push_back(autograd::slice(values, 1, 0, seq - 1));
+      shifted_values = autograd::cat(vparts, 1);
+    } else {
+      shifted_keys = zero_kv;
+      shifted_values = zero_kv;
+    }
+    // Полная causal-маска: bias[b,q,k] = лог-гейт источника k-1
+    // (k=0 — пустышка с нулевым value); masked_softmax маскирует k > q.
+    Tensor bias = Tensor::uninitialized(Shape({batch, seq, seq}));
+    float* bp = bias.data();
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t q = 0; q < seq; ++q) {
+        for (int64_t k = 0; k < seq; ++k) {
+          bp[(b * seq + q) * seq + k] =
+              (k == 0) ? log_eps : gate_data[b * seq + (k - 1)];
+        }
+      }
+    }
+    const Var scores = autograd::matmul(
+        queries, autograd::transpose(shifted_keys, 1, 2));
+    const Var scaled =
+        autograd::mul_scalar(scores, 1.0f / std::sqrt(static_cast<float>(rank)));
+    const Var biased = autograd::add(scaled, Var::constant(bias));
+    const Var weights =
+        autograd::masked_softmax(biased, 1.0f, position_offset, 0, 0.0f);
+    const Var context = autograd::matmul(weights, shifted_values);
+    memory_out = event_memory_out_.forward(context);
+    if (cache != nullptr) {
+      Tensor vk;
+      Tensor vv;
+      Tensor vg;
+      cache->append_event_memory(keys.value().contiguous(),
+                                 values.value().contiguous(), gate_logs, &vk,
+                                 &vv, &vg);
+    }
+  }
+  const Var read_gate = autograd::sigmoid(event_memory_read_gate_);
+  return autograd::add(hidden, autograd::mul(memory_out, read_gate));
+}
+
+Var Model::segment_forward(const Var& hidden, KvCache* cache) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  const Var fine_gate =
+      autograd::sigmoid(segment_fine_gate_.forward(hidden));
+  const Var coarse_gate =
+      autograd::sigmoid(segment_coarse_gate_.forward(hidden));
+  Var fine_state =
+      Var::constant(Tensor::zeros(Shape({batch, 1, d_model})));
+  Var coarse_state =
+      Var::constant(Tensor::zeros(Shape({batch, 1, d_model})));
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "segment KV-кэш несовместим с построением ленты");
+    Tensor cached_fine;
+    Tensor cached_coarse;
+    cache->segment_states(&cached_fine, &cached_coarse);
+    fine_state = Var::constant(cached_fine);
+    coarse_state = Var::constant(cached_coarse);
+  }
+  std::vector<Var> outputs;
+  outputs.reserve(static_cast<std::size_t>(seq));
+  for (int64_t t = 0; t < seq; ++t) {
+    const Var h_t = autograd::slice(hidden, 1, t, 1);
+    const Var b1 = autograd::expand(autograd::slice(fine_gate, 1, t, 1),
+                                    Shape({batch, 1, d_model}));
+    const Var b2 = autograd::expand(autograd::slice(coarse_gate, 1, t, 1),
+                                    Shape({batch, 1, d_model}));
+    const Var keep1 = autograd::add_scalar(autograd::mul_scalar(b1, -1.0f), 1.0f);
+    const Var keep2 = autograd::add_scalar(autograd::mul_scalar(b2, -1.0f), 1.0f);
+    fine_state = autograd::add(autograd::mul(fine_state, keep1),
+                               autograd::mul(h_t, b1));
+    coarse_state = autograd::add(autograd::mul(coarse_state, keep2),
+                                 autograd::mul(fine_state, b2));
+    outputs.push_back(coarse_state);
+  }
+  const Var pooled =
+      (seq == 1) ? outputs[0] : autograd::cat(outputs, 1);
+  if (cache != nullptr) {
+    const Tensor final_fine = fine_state.value().contiguous();
+    const Tensor final_coarse = coarse_state.value().contiguous();
+    cache->set_segment_states(final_fine, final_coarse);
+  }
+  const Var memory = segment_up_.forward(segment_down_.forward(pooled));
+  const Var read_gate = autograd::sigmoid(segment_read_gate_);
+  return autograd::add(hidden, autograd::mul(memory, read_gate));
+}
+
+Var Model::phasor_forward(const Var& hidden, int64_t position_offset,
+                          KvCache* cache) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t rank = config_.phasor_rank;
+  const Var q_all = phasor_q_.forward(hidden);
+  const Var k_all = phasor_k_.forward(hidden);
+  const Var v_all = phasor_v_.forward(hidden);
+  const Shape viewed_shape({batch, seq, rank, 2});
+  const Shape complex_shape({batch, seq, rank});
+  const Var q_viewed = autograd::reshape(q_all, viewed_shape);
+  const Var k_viewed = autograd::reshape(k_all, viewed_shape);
+  const Var v_viewed = autograd::reshape(v_all, viewed_shape);
+  const Var q_re = autograd::reshape(
+      autograd::slice(q_viewed, 3, 0, 1), complex_shape);
+  const Var q_im = autograd::reshape(
+      autograd::slice(q_viewed, 3, 1, 1), complex_shape);
+  const Var k_re = autograd::reshape(
+      autograd::slice(k_viewed, 3, 0, 1), complex_shape);
+  const Var k_im = autograd::reshape(
+      autograd::slice(k_viewed, 3, 1, 1), complex_shape);
+  const Var v_re = autograd::reshape(
+      autograd::slice(v_viewed, 3, 0, 1), complex_shape);
+  const Var v_im = autograd::reshape(
+      autograd::slice(v_viewed, 3, 1, 1), complex_shape);
+
+  Var k_re_use = k_re;
+  Var k_im_use = k_im;
+  Var v_re_use = v_re;
+  Var v_im_use = v_im;
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "phasor KV-кэш несовместим с построением ленты");
+    Tensor past_k_re;
+    Tensor past_k_im;
+    Tensor past_v_re;
+    Tensor past_v_im;
+    cache->phasor_prefix(&past_k_re, &past_k_im, &past_v_re, &past_v_im);
+    const int64_t past = past_k_re.shape().dim(1);
+    const int64_t key_len = past + seq;
+    Tensor full_k_re = Tensor::zeros(Shape({batch, key_len, rank}));
+    Tensor full_k_im = Tensor::zeros(Shape({batch, key_len, rank}));
+    Tensor full_v_re = Tensor::zeros(Shape({batch, key_len, rank}));
+    Tensor full_v_im = Tensor::zeros(Shape({batch, key_len, rank}));
+    if (past > 0) {
+      Tensor s1 = full_k_re.slice(1, 0, past);
+      Tensor s2 = full_k_im.slice(1, 0, past);
+      Tensor s3 = full_v_re.slice(1, 0, past);
+      Tensor s4 = full_v_im.slice(1, 0, past);
+      ops::copy_into(past_k_re.contiguous(), &s1);
+      ops::copy_into(past_k_im.contiguous(), &s2);
+      ops::copy_into(past_v_re.contiguous(), &s3);
+      ops::copy_into(past_v_im.contiguous(), &s4);
+    }
+    const Tensor ck_re = k_re.value().contiguous();
+    const Tensor ck_im = k_im.value().contiguous();
+    const Tensor cv_re = v_re.value().contiguous();
+    const Tensor cv_im = v_im.value().contiguous();
+    Tensor c1 = full_k_re.slice(1, past, seq);
+    Tensor c2 = full_k_im.slice(1, past, seq);
+    Tensor c3 = full_v_re.slice(1, past, seq);
+    Tensor c4 = full_v_im.slice(1, past, seq);
+    ops::copy_into(ck_re, &c1);
+    ops::copy_into(ck_im, &c2);
+    ops::copy_into(cv_re, &c3);
+    ops::copy_into(cv_im, &c4);
+    k_re_use = Var::constant(full_k_re);
+    k_im_use = Var::constant(full_k_im);
+    v_re_use = Var::constant(full_v_re);
+    v_im_use = Var::constant(full_v_im);
+    Tensor vr1;
+    Tensor vr2;
+    Tensor vr3;
+    Tensor vr4;
+    cache->append_phasor(ck_re, ck_im, cv_re, cv_im, &vr1, &vr2, &vr3, &vr4);
+  }
+
+  const Var score_re = autograd::add(
+      autograd::matmul(q_re, autograd::transpose(k_re_use, 1, 2)),
+      autograd::matmul(q_im, autograd::transpose(k_im_use, 1, 2)));
+  const Var score_im = autograd::sub(
+      autograd::matmul(q_im, autograd::transpose(k_re_use, 1, 2)),
+      autograd::matmul(q_re, autograd::transpose(k_im_use, 1, 2)));
+  const Var sq_re = autograd::mul(score_re, score_re);
+  const Var sq_im = autograd::mul(score_im, score_im);
+  const Var abs_score = autograd::sqrt(
+      autograd::add_scalar(autograd::add(sq_re, sq_im), 1e-6f));
+  const Var weights = autograd::masked_softmax(
+      abs_score, 1.0f / std::sqrt(static_cast<float>(rank)),
+      position_offset, 0, 0.0f);
+  const Var denom = autograd::add_scalar(abs_score, 1e-6f);
+  const Var phasor_re = autograd::div(score_re, denom);
+  const Var phasor_im = autograd::div(score_im, denom);
+  const Var wr = autograd::mul(weights, phasor_re);
+  const Var wi = autograd::mul(weights, phasor_im);
+  const Var ctx_re = autograd::sub(
+      autograd::matmul(wr, v_re_use), autograd::matmul(wi, v_im_use));
+  const Var ctx_im = autograd::add(
+      autograd::matmul(wr, v_im_use), autograd::matmul(wi, v_re_use));
+  std::vector<Var> parts;
+  parts.push_back(ctx_re);
+  parts.push_back(ctx_im);
+  const Var context = autograd::cat(parts, 2);
+  const Var out = phasor_out_.forward(context);
+  const Var gate = autograd::sigmoid(phasor_read_gate_);
+  return autograd::add(hidden, autograd::mul(out, gate));
+}
+
+Var Model::hyper_forward(const Var& hidden, KvCache* cache) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  const int64_t rank = config_.hyper_rank;
+  Var summary = Var::constant(Tensor::zeros(Shape({batch, 1, d_model})));
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "hyper KV-кэш несовместим с построением ленты");
+    Tensor cached;
+    cache->hyper_summary(&cached);
+    summary = Var::constant(cached);
+  }
+  std::vector<Var> summaries;
+  summaries.reserve(static_cast<std::size_t>(seq));
+  for (int64_t t = 0; t < seq; ++t) {
+    const Var h_t = autograd::slice(hidden, 1, t, 1);
+    summary = autograd::add(autograd::mul_scalar(summary, 0.5f),
+                            autograd::mul_scalar(h_t, 0.5f));
+    summaries.push_back(summary);
+  }
+  const Var summary_seq =
+      (seq == 1) ? summaries[0] : autograd::cat(summaries, 1);
+  if (cache != nullptr) {
+    cache->set_hyper_summary(summary.value().contiguous());
+  }
+  const Var net = hyper_net_.forward(summary_seq);
+  const Var viewed = autograd::reshape(net, Shape({batch, seq, rank, 2}));
+  const Var u = autograd::reshape(
+      autograd::slice(viewed, 3, 0, 1), Shape({batch, seq, rank}));
+  const Var key = hyper_key_.forward(hidden);
+  const Var dot = autograd::sum(autograd::mul(u, key), {2}, true);
+  const Var delta_low = autograd::mul(
+      u, autograd::expand(dot, Shape({batch, seq, rank})));
+  const Var delta = hyper_up_.forward(delta_low);
+  const Var gate = autograd::sigmoid(hyper_read_gate_);
+  return autograd::add(hidden, autograd::mul(delta, gate));
+}
+
+Var Model::branch_forward(const Var& hidden) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  const int64_t branches_count = config_.branch_count;
+  const int64_t rank = config_.branch_rank;
+  const Var projected = branch_proj_.forward(hidden);
+  Var branches = autograd::reshape(
+      projected, Shape({batch * seq, branches_count, rank}));
+  const Var mixed = branch_mix_.forward(
+      autograd::reshape(branches, Shape({batch * seq * branches_count, rank})));
+  branches = autograd::reshape(
+      mixed, Shape({batch * seq, branches_count, rank}));
+  const Var scores =
+      autograd::matmul(branches, autograd::transpose(branches, 1, 2));
+  const Var scaled = autograd::mul_scalar(
+      scores, 1.0f / std::sqrt(static_cast<float>(rank)));
+  const Var weights = autograd::reshape(
+      autograd::softmax(
+          autograd::reshape(scaled,
+                            Shape({batch * seq * branches_count,
+                                   branches_count}))),
+      Shape({batch * seq, branches_count, branches_count}));
+  const Var context = autograd::matmul(weights, branches);
+  const Var arbiter_logits = autograd::reshape(
+      branch_arbiter_.forward(autograd::reshape(
+          context, Shape({batch * seq * branches_count, rank}))),
+      Shape({batch * seq, branches_count}));
+  const Var arbiter_weights = autograd::reshape(
+      autograd::softmax(arbiter_logits),
+      Shape({batch * seq, branches_count, 1}));
+  const Var weighted = autograd::mul(
+      context,
+      autograd::expand(arbiter_weights,
+                       Shape({batch * seq, branches_count, rank})));
+  const Var merged = autograd::reshape(
+      autograd::sum(weighted, {1}, false), Shape({batch, seq, rank}));
+  const Var delta = autograd::reshape(
+      branch_up_.forward(
+          autograd::reshape(merged, Shape({batch * seq, rank}))),
+      Shape({batch, seq, d_model}));
+  const Var gate = autograd::sigmoid(branch_read_gate_);
+  return autograd::add(hidden, autograd::mul(delta, gate));
+}
+
+Var Model::register_forward(const Var& hidden, KvCache* cache) const {
+  const int64_t batch = hidden.shape().dim(0);
+  const int64_t seq = hidden.shape().dim(1);
+  const int64_t d_model = config_.d_model;
+  const int64_t slots_count = config_.register_count;
+  const int64_t rank = config_.register_rank;
+  std::vector<Var> slots;
+  slots.reserve(static_cast<std::size_t>(slots_count));
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(!autograd::grad_enabled(),
+                  "register KV-кэш несовместим с построением ленты");
+    Tensor cached;
+    cache->register_state(&cached);
+    for (int64_t k = 0; k < slots_count; ++k) {
+      slots.push_back(Var::constant(cached.slice(1, k, 1)));
+    }
+  } else {
+    for (int64_t k = 0; k < slots_count; ++k) {
+      slots.push_back(
+          Var::constant(Tensor::zeros(Shape({batch, 1, rank}))));
+    }
+  }
+  std::vector<Var> outputs;
+  outputs.reserve(static_cast<std::size_t>(seq));
+  for (int64_t t = 0; t < seq; ++t) {
+    const Var h_t = autograd::slice(hidden, 1, t, 1);
+    const Var value = register_in_.forward(h_t);  // (b,1,r)
+    const Var gate = autograd::softmax(register_gate_.forward(h_t)); // (b,1,R)
+    Var read;
+    bool first = true;
+    for (int64_t k = 0; k < slots_count; ++k) {
+      const Var wk = autograd::expand(autograd::slice(gate, 2, k, 1),
+                                      Shape({batch, 1, rank}));
+      const Var keep = autograd::add_scalar(autograd::mul_scalar(wk, -1.0f), 1.0f);
+      slots[static_cast<std::size_t>(k)] = autograd::add(
+          autograd::mul(slots[static_cast<std::size_t>(k)], keep),
+          autograd::mul(value, wk));
+      const Var contrib =
+          autograd::mul(slots[static_cast<std::size_t>(k)], wk);
+      if (first) {
+        read = contrib;
+        first = false;
+      } else {
+        read = autograd::add(read, contrib);
+      }
+    }
+    outputs.push_back(register_out_.forward(read));
+  }
+  const Var pooled = (seq == 1) ? outputs[0] : autograd::cat(outputs, 1);
+  if (cache != nullptr) {
+    Tensor state = Tensor::zeros(Shape({batch, slots_count, rank}));
+    for (int64_t k = 0; k < slots_count; ++k) {
+      Tensor dst = state.slice(1, k, 1);
+      ops::copy_into(slots[static_cast<std::size_t>(k)].value().contiguous(),
+                     &dst);
+    }
+    cache->set_register_state(state);
+  }
+  const Var gate = autograd::sigmoid(register_read_gate_);
+  return autograd::add(hidden, autograd::mul(pooled, gate));
+}
+
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache,
-                   ForwardStats* stats) const {
+                   ForwardStats* stats,
+                   std::vector<Var>* moe_aux_losses) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -529,8 +2139,13 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
 
   // Эмбеддинги отдают (batch * seq, d_model) — форму с батчем восстанавливаем
   // сами, чтобы слой эмбеддингов не знал про батчи.
-  Var hidden = autograd::reshape(autograd::embedding(token_embedding_, ids),
+  Var hidden = autograd::reshape(token_embeddings(ids),
                                  Shape({batch, seq, config_.d_model}));
+  if (config_.scale_embeddings) {
+    // Gemma масштабирует эмбеддинги на sqrt(hidden_size) сразу после таблицы.
+    hidden = autograd::mul_scalar(
+        hidden, std::sqrt(static_cast<float>(config_.d_model)));
+  }
 
   if (config_.position == PositionKind::kLearned) {
     // Обучаемая позиция прибавляется к эмбеддингу токена один раз, на входе.
@@ -548,9 +2163,102 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
     hidden = autograd::add(hidden, encoded);
   }
 
+  // Gemma 4 PLE: на каждый слой заранее собирается вход
+  //   norm(proj(x0), eps * d_model) * (1/sqrt(2)) + token_emb_ple * sqrt(ple_dim)/sqrt(2)
+  // где x0 — масштабированный эмбеддинг токена. Нормировка проекции идёт с
+  // eps * d_model: в llama.cpp масштаб 1/sqrt(d_model) вложен в eps.
+  std::vector<Var> ple_inputs;
+  if (config_.ple_dim > 0) {
+    const int64_t n_layers = config_.n_layers;
+    const int64_t ple_dim = config_.ple_dim;
+    const int64_t ple_width = n_layers * ple_dim;
+    const Var projected = per_layer_model_proj_.forward(hidden);
+    Var token_ple = autograd::reshape(
+        autograd::embedding(per_layer_embedding_, ids),
+        Shape({batch, seq, ple_width}));
+    const float token_scale =
+        std::sqrt(static_cast<float>(ple_dim)) / std::sqrt(2.0f);
+    token_ple = autograd::mul_scalar(token_ple, token_scale);
+    const float input_scale = 1.0f / std::sqrt(2.0f);
+    const Var proj_norm_weight =
+        autograd::mul_scalar(per_layer_proj_norm_, input_scale);
+    const float proj_eps =
+        config_.norm_eps * static_cast<float>(config_.d_model);
+    ple_inputs.reserve(static_cast<std::size_t>(n_layers));
+    for (int64_t layer = 0; layer < n_layers; ++layer) {
+      const Var proj_slice =
+          autograd::slice(projected, 2, layer * ple_dim, ple_dim);
+      const Var normed =
+          autograd::rms_norm(proj_slice, proj_norm_weight, proj_eps);
+      const Var token_slice =
+          autograd::slice(token_ple, 2, layer * ple_dim, ple_dim);
+      ple_inputs.push_back(autograd::add(normed, token_slice));
+    }
+  }
+
+  // Состояния shared-KV: слой с собственным KV складывает сюда ключи и
+  // значения, следующие за ним shared-слои читают их (при обучении — граф
+  // целиком, при генерации — через KV-кэш).
+  std::vector<SharedKvState> kv_states(
+      static_cast<std::size_t>(config_.n_layers));
+  Var cross_memory_bank;
+  bool have_cross_memory_bank = false;
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
+    const int64_t layer_id = static_cast<int64_t>(layer);
+    if (config_.cross_memory_rank > 0 && have_cross_memory_bank &&
+        layer_id == config_.cross_memory_target_layer) {
+      const Var queries = cross_memory_query_.forward(hidden);
+      const Var bank_t = autograd::transpose(cross_memory_bank, 1, 2);
+      const Var scores = autograd::matmul(queries, bank_t);
+      const float scale =
+          1.0f / std::sqrt(static_cast<float>(config_.cross_memory_rank));
+      const Var weights =
+          autograd::masked_softmax(scores, scale, position_offset, 0, 0.0f);
+      const Var context = autograd::matmul(weights, cross_memory_bank);
+      const Var memory = cross_memory_out_.forward(context);
+      const Var gate = autograd::sigmoid(cross_memory_gate_);
+      hidden = autograd::add(hidden, autograd::mul(memory, gate));
+    }
+    const Var* ple_input =
+        config_.ple_dim > 0 ? &ple_inputs[layer] : nullptr;
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
-                                    static_cast<int64_t>(layer), stats);
+                                    layer_id, stats, &kv_states, ple_input,
+                                    moe_aux_losses);
+    if (config_.cross_memory_rank > 0 &&
+        layer_id == config_.cross_memory_source_layer) {
+      const Var bank = cross_memory_write_.forward(hidden);
+      if (cache != nullptr) {
+        LLM_CHECK_MSG(!autograd::grad_enabled(),
+                      "cross-memory KV-кэш несовместим с построением ленты");
+        const Tensor bank_dense = bank.value().contiguous();
+        Tensor cached_bank;
+        cache->append_cross_memory(bank_dense, &cached_bank);
+        cross_memory_bank = Var::constant(cached_bank);
+      } else {
+        cross_memory_bank = bank;
+      }
+      have_cross_memory_bank = true;
+    }
+    if (config_.event_memory_rank > 0 &&
+        layer_id == config_.event_memory_layer) {
+      hidden = event_memory_forward(hidden, position_offset, cache);
+    }
+    if (config_.segment_rank > 0 && layer_id == config_.segment_layer) {
+      hidden = segment_forward(hidden, cache);
+    }
+    if (config_.phasor_rank > 0 && layer_id == config_.phasor_layer) {
+      hidden = phasor_forward(hidden, position_offset, cache);
+    }
+    if (config_.hyper_rank > 0 && layer_id == config_.hyper_layer) {
+      hidden = hyper_forward(hidden, cache);
+    }
+    if (config_.branch_count > 0 && layer_id == config_.branch_layer) {
+      hidden = branch_forward(hidden);
+    }
+    if (config_.register_count > 0 &&
+        layer_id == config_.register_layer) {
+      hidden = register_forward(hidden, cache);
+    }
   }
   // Длина кэша сдвигается один раз, после всех слоёв: они дописывают один и
   // тот же блок позиций, и сдвиг внутри цикла сбил бы отсчёт для следующего
@@ -560,14 +2268,68 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   }
   hidden = final_norm_.forward(hidden);
 
+  Var logits;
   if (config_.tie_embeddings) {
     // Та же матрица, что и на входе, только транспонированная. Строка таблицы
     // задаёт и representation токена на входе, и направление, близость к
-    // которому даёт высокий логит на выходе.
-    return autograd::matmul(hidden,
-                            autograd::transpose(token_embedding_, 0, 1));
+    // которому даёт высокий логит на выходе. При embedding_rank > 0 используется
+    // факторизованная пара (token_embedding_, embedding_proj_).
+    logits = tied_output_logits(hidden);
+  } else {
+    logits = lm_head_.forward(hidden);
   }
-  return lm_head_.forward(hidden);
+  if (config_.final_logit_softcapping > 0.0f) {
+    // Gemma 2 ограничивает выходные логиты через tanh; это часть прямого
+    // прохода модели, поэтому затрагивает и потери, и генерацию.
+    logits =
+        autograd::tanh_softcap(logits, config_.final_logit_softcapping);
+  }
+  // DeepSeek-V3 MTP: aux-голова предсказывает токен t+2 по hidden_t и
+  // embedding(t+1). Считается только при обучении/потерях (когда передан
+  // приёмник aux-losses), чтобы не тратить время на инференсе.
+  if (config_.mtp_depth > 0 && moe_aux_losses != nullptr && seq >= 3) {
+    std::vector<int32_t> next_ids(static_cast<std::size_t>(batch * seq), 0);
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t t = 0; t + 1 < seq; ++t) {
+        next_ids[static_cast<std::size_t>(b * seq + t)] =
+            ids[static_cast<std::size_t>(b * seq + t + 1)];
+      }
+    }
+    const Var next_emb = autograd::reshape(
+        token_embeddings(next_ids), Shape({batch, seq, config_.d_model}));
+    const Var h_norm =
+        autograd::rms_norm(hidden, mtp_h_norm_, config_.norm_eps);
+    const Var e_norm =
+        autograd::rms_norm(next_emb, mtp_e_norm_, config_.norm_eps);
+    std::vector<Var> parts;
+    parts.push_back(h_norm);
+    parts.push_back(e_norm);
+    const Var concat = autograd::cat(parts, 2);
+    const Var projected = mtp_proj_.forward(concat);
+    Var mtp_logits;
+    if (config_.tie_embeddings) {
+      mtp_logits = tied_output_logits(projected);
+    } else {
+      mtp_logits = lm_head_.forward(projected);
+    }
+    const int64_t mtp_count = seq - 2;
+    const Var mtp_predictions = autograd::slice(mtp_logits, 1, 0, mtp_count);
+    const Var mtp_flat = autograd::reshape(
+        mtp_predictions,
+        Shape({batch * mtp_count, config_.vocab_size}));
+    std::vector<int32_t> mtp_targets;
+    mtp_targets.reserve(static_cast<std::size_t>(batch * mtp_count));
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t t = 0; t < mtp_count; ++t) {
+        mtp_targets.push_back(
+            ids[static_cast<std::size_t>(b * seq + t + 2)]);
+      }
+    }
+    const Var mtp_ce = autograd::cross_entropy(mtp_flat, mtp_targets);
+    moe_aux_losses->push_back(
+        autograd::mul_scalar(mtp_ce, config_.mtp_loss_weight));
+  }
+  return logits;
 }
 
 Var Model::forward_last(const std::vector<int32_t>& ids, int64_t batch,
@@ -585,7 +2347,9 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   LLM_CHECK_MSG(seq >= 2,
                 "для предсказания следующего токена нужно хотя бы два");
 
-  const Var logits = forward(ids, batch, seq, 0, nullptr, stats);
+  std::vector<Var> moe_aux_losses;
+  const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
+                             &moe_aux_losses);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
   const Var flat = autograd::reshape(
@@ -631,14 +2395,18 @@ Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   if (stats != nullptr) {
     stats->cross_entropy = *cross_entropy.value().data();
   }
-  if (config_.z_loss_coef <= 0.0f) {
-    return cross_entropy;
+  Var total_loss = cross_entropy;
+  for (std::size_t i = 0; i < moe_aux_losses.size(); ++i) {
+    total_loss = autograd::add(total_loss, moe_aux_losses[i]);
   }
-  // Оптимизируется сумма, а отчитываемся по чистой перекрёстной энтропии:
-  // сравнивать прогоны надо по одной и той же величине.
-  return autograd::add(
-      cross_entropy,
-      autograd::mul_scalar(autograd::z_loss(flat), config_.z_loss_coef));
+  if (config_.z_loss_coef > 0.0f) {
+    // Оптимизируется сумма, а отчитываемся по чистой перекрёстной энтропии:
+    // сравнивать прогоны надо по одной и той же величине.
+    total_loss = autograd::add(
+        total_loss,
+        autograd::mul_scalar(autograd::z_loss(flat), config_.z_loss_coef));
+  }
+  return total_loss;
 }
 
 std::vector<NamedParameter> Model::parameters() {
@@ -649,6 +2417,87 @@ std::vector<NamedParameter> Model::parameters() {
   embedding.value = &token_embedding_;
   result.push_back(embedding);
 
+  if (config_.embedding_rank > 0) {
+    NamedParameter embedding_proj;
+    embedding_proj.name = "token_embedding_proj";
+    embedding_proj.value = &embedding_proj_;
+    result.push_back(embedding_proj);
+  }
+
+  if (config_.cross_memory_rank > 0) {
+    cross_memory_write_.collect("cross_memory_write", &result);
+    cross_memory_query_.collect("cross_memory_query", &result);
+    cross_memory_out_.collect("cross_memory_out", &result);
+    NamedParameter gate;
+    gate.name = "cross_memory_gate";
+    gate.value = &cross_memory_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.event_memory_rank > 0) {
+    event_memory_key_.collect("event_memory_key", &result);
+    event_memory_value_.collect("event_memory_value", &result);
+    event_memory_query_.collect("event_memory_query", &result);
+    event_memory_out_.collect("event_memory_out", &result);
+    NamedParameter gate;
+    gate.name = "event_memory_read_gate";
+    gate.value = &event_memory_read_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.segment_rank > 0) {
+    segment_fine_gate_.collect("segment_fine_gate", &result);
+    segment_coarse_gate_.collect("segment_coarse_gate", &result);
+    segment_down_.collect("segment_down", &result);
+    segment_up_.collect("segment_up", &result);
+    NamedParameter gate;
+    gate.name = "segment_read_gate";
+    gate.value = &segment_read_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.phasor_rank > 0) {
+    phasor_q_.collect("phasor_q", &result);
+    phasor_k_.collect("phasor_k", &result);
+    phasor_v_.collect("phasor_v", &result);
+    phasor_out_.collect("phasor_out", &result);
+    NamedParameter gate;
+    gate.name = "phasor_read_gate";
+    gate.value = &phasor_read_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.hyper_rank > 0) {
+    hyper_net_.collect("hyper_net", &result);
+    hyper_key_.collect("hyper_key", &result);
+    hyper_up_.collect("hyper_up", &result);
+    NamedParameter gate;
+    gate.name = "hyper_read_gate";
+    gate.value = &hyper_read_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.branch_count > 0) {
+    branch_proj_.collect("branch_proj", &result);
+    branch_mix_.collect("branch_mix", &result);
+    branch_arbiter_.collect("branch_arbiter", &result);
+    branch_up_.collect("branch_up", &result);
+    NamedParameter gate;
+    gate.name = "branch_read_gate";
+    gate.value = &branch_read_gate_;
+    result.push_back(gate);
+  }
+
+  if (config_.register_count > 0) {
+    register_in_.collect("register_in", &result);
+    register_gate_.collect("register_gate", &result);
+    register_out_.collect("register_out", &result);
+    NamedParameter gate;
+    gate.name = "register_read_gate";
+    gate.value = &register_read_gate_;
+    result.push_back(gate);
+  }
+
   if (config_.position == PositionKind::kLearned) {
     NamedParameter positions;
     positions.name = "position_embedding";
@@ -656,10 +2505,36 @@ std::vector<NamedParameter> Model::parameters() {
     result.push_back(positions);
   }
 
+  if (config_.ple_dim > 0) {
+    NamedParameter ple_embedding;
+    ple_embedding.name = "per_layer_embedding";
+    ple_embedding.value = &per_layer_embedding_;
+    result.push_back(ple_embedding);
+
+    per_layer_model_proj_.collect("per_layer_model_proj", &result);
+
+    NamedParameter ple_norm;
+    ple_norm.name = "per_layer_proj_norm.weight";
+    ple_norm.value = &per_layer_proj_norm_;
+    result.push_back(ple_norm);
+  }
+
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     std::ostringstream prefix;
     prefix << "block." << layer;
     blocks_[layer].collect(prefix.str(), &result);
+  }
+
+  if (config_.mtp_depth > 0) {
+    NamedParameter h_norm;
+    h_norm.name = "mtp_h_norm.weight";
+    h_norm.value = &mtp_h_norm_;
+    result.push_back(h_norm);
+    NamedParameter e_norm;
+    e_norm.name = "mtp_e_norm.weight";
+    e_norm.value = &mtp_e_norm_;
+    result.push_back(e_norm);
+    mtp_proj_.collect("mtp_proj", &result);
   }
 
   final_norm_.collect("final_norm", &result);
@@ -676,13 +2551,72 @@ void Model::enable_lora(const LoraConfig& config) {
   // Сначала замораживается всё, потом навешиваются адаптеры. Порядок важен:
   // иначе заморозка накрыла бы и только что созданные матрицы адаптера.
   token_embedding_ = Var::constant(token_embedding_.value());
+  if (config_.embedding_rank > 0) {
+    embedding_proj_ = Var::constant(embedding_proj_.value());
+  }
   if (config_.position == PositionKind::kLearned) {
     position_embedding_ = Var::constant(position_embedding_.value());
+  }
+  if (config_.cross_memory_rank > 0) {
+    cross_memory_write_.freeze();
+    cross_memory_query_.freeze();
+    cross_memory_out_.freeze();
+    cross_memory_gate_ = Var::constant(cross_memory_gate_.value());
+  }
+  if (config_.event_memory_rank > 0) {
+    event_memory_key_.freeze();
+    event_memory_value_.freeze();
+    event_memory_query_.freeze();
+    event_memory_out_.freeze();
+    event_memory_read_gate_ = Var::constant(event_memory_read_gate_.value());
+  }
+  if (config_.segment_rank > 0) {
+    segment_fine_gate_.freeze();
+    segment_coarse_gate_.freeze();
+    segment_down_.freeze();
+    segment_up_.freeze();
+    segment_read_gate_ = Var::constant(segment_read_gate_.value());
+  }
+  if (config_.phasor_rank > 0) {
+    phasor_q_.freeze();
+    phasor_k_.freeze();
+    phasor_v_.freeze();
+    phasor_out_.freeze();
+    phasor_read_gate_ = Var::constant(phasor_read_gate_.value());
+  }
+  if (config_.hyper_rank > 0) {
+    hyper_net_.freeze();
+    hyper_key_.freeze();
+    hyper_up_.freeze();
+    hyper_read_gate_ = Var::constant(hyper_read_gate_.value());
+  }
+  if (config_.branch_count > 0) {
+    branch_proj_.freeze();
+    branch_mix_.freeze();
+    branch_arbiter_.freeze();
+    branch_up_.freeze();
+    branch_read_gate_ = Var::constant(branch_read_gate_.value());
+  }
+  if (config_.register_count > 0) {
+    register_in_.freeze();
+    register_gate_.freeze();
+    register_out_.freeze();
+    register_read_gate_ = Var::constant(register_read_gate_.value());
+  }
+  if (config_.ple_dim > 0) {
+    per_layer_embedding_ = Var::constant(per_layer_embedding_.value());
+    per_layer_model_proj_.freeze();
+    per_layer_proj_norm_ = Var::constant(per_layer_proj_norm_.value());
   }
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     blocks_[layer].freeze();
   }
   final_norm_.freeze();
+  if (config_.mtp_depth > 0) {
+    mtp_h_norm_ = Var::constant(mtp_h_norm_.value());
+    mtp_e_norm_ = Var::constant(mtp_e_norm_.value());
+    mtp_proj_.freeze();
+  }
   if (!config_.tie_embeddings) {
     lm_head_.freeze();
   }
@@ -695,6 +2629,12 @@ void Model::enable_lora(const LoraConfig& config) {
 void Model::merge_lora() {
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     blocks_[layer].merge_lora();
+  }
+}
+
+void Model::update_moe_balance_bias() {
+  for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
+    blocks_[layer].update_moe_balance_bias();
   }
 }
 

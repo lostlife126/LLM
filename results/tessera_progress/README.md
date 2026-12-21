@@ -1,0 +1,205 @@
+# Tessera progress
+
+Журнал экспериментов по развитию Tessera. Qwen/Gemma и старые Tessera-пресеты
+заморожены в `results/reference_5seeds/` (референс, 11 моделей × 5 сидов).
+Здесь хранятся только новые/changed варианты Tessera, каждый этап — отдельно,
+ничего не перезаписывается.
+
+## Правила
+
+- **Основные ворота:** тот же протокол, что у референса — TinyShakespeare,
+  `shakespeare-1024.bpe`, 2000 шагов, batch 16, seq 64, dropout 0,
+  `eval_batches=8`, `diagnostics_every=200`, Release AVX2, 4 потока, сиды
+  `1234–1238`. Каждый результат сравнивается с замороженной таблицей
+  `results/reference_5seeds/`.
+- **Число сидов:** приёмка — по 5 сидам; быстрый скрининг можно делать на
+  2–3 сидах, но в сводку как окончательный результат идёт только 5-сидовый.
+- **Хранение:** `results/tessera_progress/<exp_id>/seed_<seed>/`:
+  - `<exp_id>_s<seed>.llmw` и `.resume`;
+  - `<exp_id>_s<seed>.llmw.metrics.json`;
+  - `.history.csv`, `.validation.csv`, `.layers.csv`;
+  - `train.log`;
+  - в корне эксперимента — `experiment.md` (гипотеза, diff, результаты,
+    вывод) и `experiment.json` (метаданные запуска).
+- **Сводка прогресса:** `summary.md` / `summary.csv` /
+  `summary_by_experiment.csv` (генерируются `make_summary.ps1`). Таблица
+  показывает `val loss` mean ± std, Δ к базовому пресету референса, Δ к
+  `qwen3` и `gemma2`, а также ppl/acc/top-5/MRR/BPB/context gain/время/память.
+- **Критерий приёмки:** парное сравнение с родителем на тех же сидах и
+  сравнение с референсом; смотрим качество, KV-байты/токен, linear state,
+  peak RSS, sec/tok/s. Ухудшение качества — откат/архив (результат остаётся
+  как исторический).
+- **Протокольные изменения** (полная валидация, `grad_clip` 2–5, длинные
+  прогоны) — отдельная ветка после победы кандидата на основном протоколе;
+  reference-таблица не перезаписывается.
+
+## Запуск и сводка
+
+```powershell
+# запуск 5 сидов одного эксперимента (пример: 01_vnorm_off)
+& powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File 'results\tessera_progress\run_stage.ps1' `
+  -Experiment '01_vnorm_off' -Preset 'tessera:v_norm=false' -Base 'tessera'
+
+# пересборка сводки и проверки файлов
+& powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File 'results\tessera_progress\make_summary.ps1'
+```
+
+Производные конфиги задаются строкой `<пресет>:key=value[,key=value...]`
+(например, `tessera:v_norm=false` или
+`tessera:v_norm=false,sandwich_norm=true`); полный фактический конфиг
+сохраняется в `metrics.json` каждого прогона.
+
+## План (из `PLAN.md`)
+
+1. **1-я очередь:** инфраструктура + A/B `v_norm=false` для `tessera`,
+   перепрогон `long`/`shared` с `v_norm=false` при подтверждении; закрепить
+   `rope_theta=1e6` у гибрида.
+2. **2-я очередь:** механизмы Gemma 2 по одному на базе Tessera
+   (`sandwich_norm`, softcap и т.д.), честное сравнение `shared`/`long` с
+   6-слойным baseline, реальный shared/ring KV-кэш, кандидат ~0.87M под Gemma.
+3. **3-я очередь:** chunked-parallel GDN + fused-кернелы, длинный контекст
+   (256/512/1024), протокольная устойчивость (`grad_clip`, длинные прогоны,
+   полная валидация), затем крупные механизмы (MLA, sinks, MoE, PLE, MTP,
+   мультимодальность).
+
+## Закреплённые именованные пресеты (п. 2 плана)
+
+По итогам экспериментов лучшие рецепты закреплены в `ModelConfig`/`by_name`:
+
+| preset | параметров | что это | val loss (5 сидов) |
+|---|---:|---|---:|
+| `tessera` | 262 976 | чистая база (`v_norm=false`, без sandwich); совпадает с `qwen3` | 4.32008 ± 0.00657 (`01`) |
+| `tessera_long` | 362 438 | 6 слоёв long-пакет + `sandwich_norm` — компактный champion | 4.19064 ± 0.01414 (`08`) |
+| `tessera_shared` | 331 584 | 6 слоёв shared KV rank=4 + `sandwich_norm` | 4.25758 ± 0.00991 (`09`) |
+| `tessera_hybrid` | 229 948 | GDN 3:1 + attention, partial RoPE, output gate (без изменений) | 4.29267 ± 0.01130 (референс) |
+| `tessera_wide` | 1 240 582 | wide-версия long+sandwich (`d_model=128`, `ffn=352`, `head_dim=32`) | 3.62877 ± 0.01489 (`11`) |
+| `tessera_wide_hd64` | 1 535 878 | `tessera_wide` с `head_dim=64` — паритет с `gemma3` 1 535 872 | 3.59115 ± 0.01068 (`12`) |
+
+Важно: `results/reference_5seeds/` заморожен и содержит исторические
+конфигурации (например, `tessera` с `v_norm=true`, `tessera_long`/`shared` без
+`sandwich_norm`). Текущие именованные пресеты отражают лучшие найденные
+рецепты; старое поведение воспроизводится override-ами, например
+`tessera:v_norm=true` или `tessera_long:v_norm=true,sandwich_norm=false`.
+Статус плана: п. 1 (v_norm, softcap, window, sandwich, long/shared, wide,
+hd64), п. 2 (закрепление пресетов) и п. 4 (протокольная устойчивость
+чемпиона: grad_clip, полная валидация, lr, 4000 шагов, сверка с gemma3 на
+полной валидации) выполнены. Инженерный блок (п. 3) закрыт по реальным
+механизмам: KvCache, fused GDN, fused conv1d+SiLU; попытка fused
+banded-attention проверена и откачена (надёжного ускорения не дала);
+остались chunked WY-скан GDN и длинные контекстные прогоны seq 256/512/1024.
+
+Подробный план на 21.12.2026 (протокол 2000 шагов, бюджет ~1.54M, разбор
+Mistral/DeepSeek и других открытых моделей, творческие идеи и код-заметки) —
+в `IDEAS.md` (корень репозитория) и в конце `PLAN.md`.
+
+## Инженерный блок (п. 3)
+
+- **KvCache:** shared и `linear_attention` слои не занимают KV; локальные слои
+  — кольцо на `sliding_window` (`key_offset()` в маске). Фактическая память при
+  `max_seq_len=64`, batch=1: `tessera` 131 072 Б, `tessera_long` 73 728 Б
+  (было 196 608), `tessera_shared` 65 536 Б (было 196 608), `tessera_hybrid`
+  32 768 Б. В `metrics.json` — поля `kv_bytes_runtime_alloc` /
+  `kv_bytes_full_alloc_current` (реальные) и `kv_bytes_naive_full_alloc_legacy`
+  (старая оценка).
+- **Fused GDN:** `src/ops/gdn.h/.cpp` + `autograd::gated_delta_net`; forward и
+  backward по состоянию — сырые циклы, один узел ленты на всю
+  последовательность. Тест `Nn.GradGatedDeltaNet` (численная проверка
+  градиентов) проходит. Benchmark `tessera_hybrid`, seed 1234, 200 шагов:
+  27.7 с, step_p50 0.125 с, 7396 ток/с (у референса на 2000 шагах среднее
+  ~0.207 с/шаг и 4942 ток/с).
+- **Fused conv1d+SiLU:** `src/ops/conv1d.h/.cpp` + `autograd::causal_conv1d_silu`
+  — causal depthwise conv1d + SiLU для Gated DeltaNet одним узлом ленты
+  (вместо per-token цикла `slice/mul/add/silu`); тест
+  `Nn.CausalConv1dSiluMatchesComposition` (ручная формула, `final_state`,
+  gradcheck) проходит, Debug `ctest` 34/34. Benchmark `tessera_hybrid`, seed
+  1234, 200 шагов (Release AVX2), `engineering/perf_hybrid_200_conv1d.*`:
+  **15.39 с, step_p50 0.0667 с, 13 307 ток/с**, train/val loss совпали со
+  старым замером (5.81016 / 5.81603). Против fused-GDN-only версии
+  (`perf_hybrid_200`: 27.69 с, step_p50 0.1252 с, 7396 ток/с) — **в 1.80×
+  быстрее** (forward 1.37×, backward 2.07×); против старого референса
+  (~0.207 с/шаг, ~4942 ток/с) — ~3.1× по шагу и ~2.7× по tok/s.
+- **Banded-attention (попытка, откачено):** реализовано fused-ядро
+  QK^T→масштаб/softcap→softmax→AV только по видимому отрезку ключей
+  (`ops/attention.*` + `autograd::banded_attention`); корректность
+  подтверждена тестом совпадения с раздельной цепочкой и gradcheck. Но на
+  seq=64 надёжного ускорения не дало: `tessera_wide_hd64` 200 шагов —
+  55.10 с (GEMM-путь) против 56.49 с (первая версия) и 58.66 с
+  (оптимизированная); `tessera_hybrid` — 15.39 с против 17.44/18.28 с;
+  контрольный замер после отката — 58.62 с / 17.81 с (дрейф нагрузки
+  машины ~5–15%). Losses совпали (5.33755/5.38038, 5.81603/5.81016).
+  Вывод: скалярный fused-цикл не обходит AVX2 GEMM+fast_exp; код откачен,
+  модель использует быстрый путь. Артефакты: `engineering/perf_*_banded*`,
+  `engineering/perf_*_restored*`.
+- **Осталось по п. 3:** chunked-параллельный WY-скан GDN;
+  banded-attention только через векторизованный/блочный кернел (скалярная
+  fused-версия откачена); длинный контекст `seq 256/512/1024`.
+- **Протокольные overrides:** `run_stage.ps1 -GradClip/-Lr/-EvalBatches/`
+  `-WarmupSteps` → env `LLM_GRAD_CLIP`, `LLM_LR`, `LLM_EVAL_BATCHES`
+  (`-1` = полная проверочная выборка), `LLM_WARMUP_STEPS`.
+- **Оценка готовых чекпоинтов:** `apps/eval_checkpoint.cpp` (target
+  `eval_checkpoint`, Release: `out/build/msvc-release-avx2/eval_checkpoint.exe`)
+  — `eval_checkpoint <corpus> <vocab.bpe> <ckpt.llmw> [batch=16] [seq=64]
+  [eval_batches=-1] [out.json]`. Позволяет перемерить замороженные чекпоинты
+  на полной валидации без переобучения и без изменения
+  `results/reference_5seeds/`. Smoke-тест на `gemma3` seed 1234 (1 батч):
+  loss 3.481267 — совпал с первым батчем референса.
+  Скрипт `eval_fullval_reference.ps1 -Models gemma3,...` гоняет полную
+  валидацию по чекпоинтам референса и кладёт JSON/логи в
+  `results/tessera_progress/protocol_fullval_reference/<model>/seed_<seed>.json`
+  (исходный `results/reference_5seeds/` не затрагивается).
+
+## Текущие эксперименты
+
+| exp_id | гипотеза / diff | статус | подробности |
+|---|---|---|---|
+| `01_vnorm_off` | `tessera` с `v_norm=false`: **4.32008 ± 0.00657**, побитово совпала с `qwen3` на всех 5 сидах; Δ к старой `tessera` −0.0934 ната | **готово (5/5)** | `01_vnorm_off/experiment.md` |
+| `02_long_vnorm_off` | `tessera_long` с `v_norm=false`: **4.26181 ± 0.00745**, Δ к старому `tessera_long` −0.1046 ната; лучше `qwen3` и `qwen35` | **готово (5/5)** | `02_long_vnorm_off/experiment.md` |
+| `03_shared_vnorm_off` | `tessera_shared` с `v_norm=false`: **4.28562 ± 0.01054**, Δ к старому `tessera_shared` −0.0706 ната; лучше `qwen3`/`qwen35`/`hybrid`, но хуже `tessera_long:v_norm=false` (4.2618) | **готово (5/5)** | `03_shared_vnorm_off/experiment.md` |
+| `04_sandwich_norm` | `tessera:v_norm=false,sandwich_norm=true`: **4.26993 ± 0.01509**, Δ к родителю `01_vnorm_off` −0.0501 ната (5/5 сидов), +512 параметров; лучше `qwen3`/`qwen35` | **готово (5/5)** | `04_sandwich_norm/experiment.md` |
+| `05_softcap` | `tessera:v_norm=false,attn_logit_softcapping=50,final_logit_softcapping=30`: **4.32340 ± 0.00570**, Δ к родителю **+0.0033** (хуже на всех 5 сидах) — отклонено | **готово (5/5), отклонено** | `05_softcap/experiment.md` |
+| `06_local_window` | `tessera:v_norm=false,sliding_window=32,sliding_window_pattern=2`: **4.31979 ± 0.00318**, Δ к родителю −0.0003 (в пределах шума; 1 сид лучше / 4 хуже) — самостоятельного выигрыша нет, отложено до длинного контекста | **готово (5/5), нейтрально** | `06_local_window/experiment.md` |
+| `07_tessera_6l` | `tessera:v_norm=false,n_layers=6`: **4.27730 ± 0.01128**, Δ к родителю −0.0428; чистые 6 слоёв — база для сравнения `long` (−0.0155) и `shared` (+0.0083) | **готово (5/5)** | `07_tessera_6l/experiment.md` |
+| `08_long_sandwich` | `tessera_long:v_norm=false,sandwich_norm=true`: **4.19064 ± 0.01414**, Δ к родителю `02_long_vnorm_off` −0.0712 ната (5/5 сидов); лучший результат Tessera, лучше всех Qwen-референсов (qwen3 −0.1294, qwen35 −0.1073) | **готово (5/5)** | `08_long_sandwich/experiment.md` |
+| `09_shared_sandwich` | `tessera_shared:v_norm=false,sandwich_norm=true`: **4.25758 ± 0.00991**, Δ к родителю `03_shared_vnorm_off` −0.0280 (5/5); лучше Qwen-референсов, но хуже `08_long_sandwich` (4.1906) | **готово (5/5)** | `09_shared_sandwich/experiment.md` |
+| `10_wide_sandwich` | `tessera:v_norm=false,d_model=128,ffn_hidden=352,sandwich_norm=true` (870 784 параметров): **3.72303 ± 0.02796**, Δ к родителю `04_sandwich_norm` −0.5469; на равном бюджете совпал с `gemma2` (3.7304) и лучше `gemma1`/`gemma4`; хуже только `gemma3` (1.54M) | **готово (5/5)** | `10_wide_sandwich/experiment.md` |
+| `11_wide_long_sandwich` | `tessera_long:v_norm=false,d_model=128,ffn_hidden=352,sandwich_norm=true` (1 240 582 параметра): **3.62877 ± 0.01489**, Δ к родителю `10_wide_sandwich` −0.0943; лучше `gemma2` на 0.1017, почти `gemma3` (+0.0402 при −19% параметров) | **готово (5/5)** | `11_wide_long_sandwich/experiment.md` |
+| `12_wide_long_hd64` | `11` + `head_dim_override=64`: 1 535 878 параметров (как `gemma3` 1 535 872): **3.59115 ± 0.01068**, Δ к `gemma3` +0.0025 (статистическая ничья), Δ к `11` −0.0376; по acc/top-5/MRR чуть выше `gemma3` | **готово (5/5)** | `12_wide_long_hd64/experiment.md` |
+| `13_protocol_clip5_wide_hd64` | `tessera_wide_hd64` с `grad_clip=5.0` (прочий протокол как у референса); родитель `12_wide_long_hd64`: **3.58885 ± 0.00234** (Δ −0.0023, 3/5 лучше; std упал 0.0107 → 0.0023), обрезка 97% → 0% шагов (2 события на 10 000), редкие пики до 11.3 проходят; устойчивость чемпиона к порогу клипа подтверждена | **готово (5/5)** | `13_protocol_clip5_wide_hd64/experiment.md` |
+| `14_protocol_fullval_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0` + полная валидация (`eval_batches=-1`, 44 батча / 44 352 токена вместо 8 064); родитель `13`: **3.68477 ± 0.00413** против 3.58885 ± 0.00234 (Δ +0.0959). Обучение побитово совпало с `13`; вскрыто смещение 8-батчевой оценки: первые 8 из 44 батчей легче остальных | **готово (5/5)** | `14_protocol_fullval_wide_hd64/experiment.md` |
+| `15_protocol_lr2e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=2e-4` (остальное как в `13`, `eval_batches=8`); родитель `13`: **3.78802 ± 0.00712** (Δ **+0.1992**, все 5 сидов хуже; ppl 44.17, `best_step=2000` у всех) — уменьшение lr на 2000 шагах недосыщает модель; `lr=3e-4` подтверждён как рабочий | **готово (5/5)** | `15_protocol_lr2e4_wide_hd64/experiment.md` |
+| `16_protocol_steps4000_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=3e-4`, 4000 шагов, `eval_batches=8`; родитель `13`: **3.43367 ± 0.00664** (Δ **−0.1552**, 5/5 сидов; ppl 30.99, acc 30.97%, top-5 50.84%, BPB 2.0962; `best_step` 2600–3200, лёгкое переобучение к 4000). Полная валидация лучшего чекпоинта: **3.53987 ± 0.01452** против **3.68160 ± 0.01387** у `gemma3` (Δ −0.1417, 5/5 сидов) — чемпион уверенно превосходит `gemma3` | **готово (5/5)** | `16_protocol_steps4000_wide_hd64/experiment.md` |
+| `17_budget_lr4e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=4e-4` (остальное как в `13`, 2000 шагов, `eval_batches=8`); родитель `13`: **3.49549 ± 0.00708** (Δ **−0.0934**, 5/5 сидов; ppl 32.97, acc 29.36%, top-5 49.53%, BPB 2.1339, ctx gain 0.1856; clip ~0%, `best_step=2000` у всех) — крупный устойчивый выигрыш | **готово (5/5)** | `17_budget_lr4e4_wide_hd64/experiment.md` |
+| `18_budget_lr5e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=5e-4` (2000 шагов, `eval_batches=8`); родитель `17_budget_lr4e4_wide_hd64`: **3.44972 ± 0.00903** (Δ **−0.0458** к `17`, 5/5 сидов лучше; clip ~0.02%, `best_step=2000`, ppl 31.49, acc 29.58%, BPB 2.1060) — лучший результат на 2000 шагах; fullval **3.56012 ± 0.01283** (лучше gemma3 3.68160, но хуже 4000-шагового `16` 3.53987 на +0.0203) | 5/5 готов | `18_budget_lr5e4_wide_hd64/experiment.md` |
+| `19_deepseek_mla` | `deepseek_mla` (MLA: латент K/V ранга 16 + decoupled RoPE 16, 1 535 968 параметров), базовый протокол 2000 шагов, `eval_batches=8`; 5 сидов: **3.71915 ± 0.01928** (ppl 41.24, acc 25.21%, top-5 45.85%, MRR 0.3553, BPB 2.2705, ctx 0.1229; 608.7 с) — хуже `gemma3`/`tessera`/`mistral_dense` на +0.119…+0.131 ната, но KV-кэш 49 152 Б | готово (5/5) | `19_deepseek_mla/experiment.md` |
+| `20_deepseek_v2` | `deepseek_v2` (MLA + MoE 8 routed top-2 + 2 shared, softmax, aux-loss, 1 530 592 параметра), 5 сидов: **3.82123 ± 0.02217** (ppl 45.67, acc 23.37%, BPB 2.3328; 671.1 с) — MoE при tiny-бюджете хуже чистой MLA на +0.1021 ната | готово (5/5) | `20_deepseek_v2/experiment.md` |
+| `21_deepseek_v3` | `deepseek_v3` (MLA + MoE 8 routed top-2 + 1 shared, sigmoid, routed_scale=2.5, aux-loss-free bias, MTP, 1 538 320 параметров), 5 сидов: **3.83068 ± 0.01713** (ppl 46.10, acc 23.46%, BPB 2.3385; 680.5 с) — не лучше V2 (+0.0094 ната), хуже MLA на +0.1115 | готово (5/5) | `21_deepseek_v3/experiment.md` |
+| `22_mistral_dense` | `mistral_dense` (Mistral 7B-style dense, GQA 4/2, untied embeddings, 1 535 616 параметров), 5 сидов: **3.60041 ± 0.01718** (ppl 36.62, acc 26.80%, top-5 47.27%, MRR 0.3706, BPB 2.1980, ctx 0.1551; 429.4 с) — в пределах ~+0.01 ната от `gemma3`/`tessera_wide_hd64`, лучшая из новых архитектур | готово (5/5) | `22_mistral_dense/experiment.md` |
+| `23_budget_wd005_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=5e-4`, **`weight_decay=0.05`**; скрининг 1234–1235: **3.46534 ± 0.01327** (Δ +0.0165 к `18` на тех же сидах, оба сида хуже; clip 0) — `wd=0.1` лучше, в 5 сидов не добираем | скрининг 2/2 (не прошёл) | `23_budget_wd005_wide_hd64/experiment.md` |
+| `24_budget_wd02_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, `lr=5e-4`, **`weight_decay=0.2`**; скрининг 1234–1235: **3.46450 ± 0.00971** (Δ +0.0157 к `18`, оба сида хуже; clip 0) — `wd=0.1` лучше, в 5 сидов не добираем | скрининг 2/2 (не прошёл) | `24_budget_wd02_wide_hd64/experiment.md` |
+| `25_budget_lr6e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, **`lr=6e-4`**, weight_decay=0.1; 5 сидов: **3.42951 ± 0.01424** (Δ −0.0202 к `18`, 4/5 сидов лучше; ppl 30.86, acc 30.14%, BPB 2.0936; clip 0, grad_norm 1.88) | готово (5/5) | `25_budget_lr6e4_wide_hd64/experiment.md` |
+| `26_budget_lr7e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, **`lr=7e-4`**; 5 сидов: **3.41329 ± 0.00862** (Δ **−0.0364** к `18` и −0.0162 к `25`, 5/5 сидов лучше обоих; ppl 30.37, acc 29.91%, PBV 2.0837; clip 0, grad_norm 1.69); fullval **3.53535 ± 0.00758** — чуть лучше `16` (3.53987, Δ −0.0045) и `gemma3`/`14` (Δ −0.146…−0.149) | готово (5/5, новый чемпион на 2000 шагах) | `26_budget_lr7e4_wide_hd64/experiment.md` |
+| `27_budget_lr8e4_wide_hd64` | `tessera_wide_hd64`, `grad_clip=5.0`, **`lr=8e-4`**; 5 сидов: **3.41937 ± 0.00963** (Δ −0.0304 к `18`, но Δ **+0.0061** к `26`: 26 лучше на 4/5 сидов; clip 0.01%, grad_norm 1.55, update_ratio 0.00239) — оптимум подтверждён на `lr=7e-4` (`26`) | готово (5/5) | `27_budget_lr8e4_wide_hd64/experiment.md` |
+| `32_geglu_wide_hd64` | `tessera_wide_hd64:ffn=geglu` (GeGLU вместо SwiGLU, 1 535 878 параметров), `lr=7e-4`, clip5; скрининг 1234–1235: **3.41713 ± 0.00178** (Δ −0.0047 к `26` на тех же сидах — ничья/шум; clip 0) | скрининг 2/2 (ничья), в 5 не добираем | `32_geglu_wide_hd64/experiment.md` |
+| `29_gqa4_wide_hd64` | `tessera_wide_hd64:n_kv_heads=4,ffn_hidden=267` (GQA 4 KV-головы, 1 536 646 параметров, KV-кэш 786 КБ), `lr=7e-4`, clip5; скрининг 1234–1235: **3.42166 ± 0.00742** (Δ −0.0002 к `26` — ничья, один сид лучше, другой хуже) | скрининг 2/2 (ничья, не прошёл) | `29_gqa4_wide_hd64/experiment.md` |
+| `28_budget_4l_wide_hd64` | `tessera_4l_wide_hd64` (4 слоя, `ffn=657`, 1 536 132), `lr=7e-4`, clip5; 5 сидов: **3.39715 ± 0.00741** (Δ −0.0161 к `26`, 4/5 сидов лучше; ppl 29.88, acc 30.31%, BPB 2.0739, 549.7 с); fullval **3.50542 ± 0.01000** — новый чемпион (лучше `26` на −0.0299, `31` на −0.0189, `16` 3.53987, `gemma3` 3.68160; 5/5 сидов) | готово (5/5, чемпион на 2000 шагах по fullval) | `28_budget_4l_wide_hd64/experiment.md` |
+| `28_budget_8l_wide_hd64` | `tessera_8l_wide_hd64` (8 слоёв, `ffn=200`, 1 537 160); скрининг 1234–1235: **3.44222 ± 0.01805** (Δ +0.0204 к `26`, оба сида хуже) — глубина не окупила потерю ширины | скрининг 2/2 (не прошёл) | `28_budget_8l_wide_hd64/experiment.md` |
+| `30_budget_wide_shared` | `tessera_wide_shared` (1 534 918; 3 shared-слоя, rank4, ffn=393); скрининг 1234–1235: **3.43852 ± 0.02742** (Δ +0.0167 к `26`, разброс) | скрининг 2/2 (не прошёл) | `30_budget_wide_shared/experiment.md` |
+| `31_budget_wide_hybrid` | `tessera_wide_hybrid` (1 534 712; 8 слоёв, GDN 3:1, ffn=329); 5 сидов: **3.38994 ± 0.01063** (Δ **−0.0234** к `26`, 5/5 сидов лучше; ppl 29.66, acc 30.68%, top-5 50.85%, MRR 0.4070, BPB 2.0695; clip 0; 659.8 с); fullval **3.52436 ± 0.00602** (второй: лучше `26` на −0.0110, но хуже `28_4l` на +0.0189) — лучший по 8-батчевой оценке | готово (5/5) | `31_budget_wide_hybrid/experiment.md` |
+| `34_mistral_tied` | `mistral_dense_tied` (tied embeddings + `ffn_hidden=353`, 1 535 872 параметра), протокол как у `22`; скрининг 1234–1235: **3.67234 ± 0.01348** (Δ **+0.0738** к `22_mistral_dense` на тех же сидах, оба хуже; ppl ~39.3) — tied не окупается | скрининг 2/2 (не прошёл) | `34_mistral_tied/experiment.md` |
+| `35_lowrank_emb_r64_4l` | `tessera_4l_wide_hd64:embedding_rank=64,ffn_hidden=694` (1 535 620, факторизованные tied-эмбеддинги), `lr=7e-4`, clip5; скрининг 1234–1235: **3.46164 ± 0.01157** (Δ **+0.0702** к `28_4l`, оба хуже; ppl 31.87, update_ratio 0.00077) | скрининг 2/2 (не прошёл) | `35_lowrank_emb_r64_4l/experiment.md` |
+| `36_lowrank_emb_r32_4l` | `tessera_4l_wide_hd64:embedding_rank=32,ffn_hidden=718` (1 535 620, r=32), `lr=7e-4`, clip5; скрининг 1234–1235: **3.54660 ± 0.00147** (Δ **+0.1552** к `28_4l`, оба хуже; ppl 34.70, update_ratio 0.00062) | скрининг 2/2 (не прошёл) | `36_lowrank_emb_r32_4l/experiment.md` |
+| `37_cross_layer_memory_bus` | `tessera_4l_wide_hd64:ffn_hidden=649,cross_memory_rank=32,cross_memory_source_layer=1,cross_memory_target_layer=3` (1 536 133), `lr=7e-4`, clip5; скрининг 1234–1235: **3.39397 ± 0.02237** (Δ +0.0026 к `28_4l` — ничья/чуть хуже, один сид лучше, другой хуже; acc 30.52%, BPB 2.0719, update_ratio 0.00384) | скрининг 2/2 (ничья, не прошёл) | `37_cross_layer_memory_bus/experiment.md` |
+| `38_event_memory` | `tessera_4l_wide_hd64:ffn_hidden=652,event_memory_rank=16,event_memory_layer=1` (1 536 645), `lr=7e-4`, clip5; скрининг 1234–1235: **3.40194 ± 0.01289** (Δ +0.0105 к `28_4l`, оба сида хуже; ppl 30.02, BPB 2.0768, update_ratio 0.00369) | скрининг 2/2 (не прошёл) | `38_event_memory/experiment.md` |
+| `39_hierarchical_segmentation` | `tessera_4l_wide_hd64:ffn_hidden=654,segment_rank=16,segment_layer=1` (1 535 879), `lr=7e-4`, clip5; скрининг 1234–1235: **3.40726 ± 0.00103** (Δ +0.0159 к `28_4l`, оба сида хуже; ppl 30.18, BPB 2.0801, update_ratio 0.00306) | скрининг 2/2 (не прошёл) | `39_hierarchical_segmentation/experiment.md` |
+| `40_quantized_embeddings` | `QuantizedEmbedding` (int8/int4 per-row, `src/nn/quantized_embedding.*`): инженерное хранение таблицы для inference/export; для таблицы 1024×128 int8 135 168 Б / int4 69 632 Б против 524 288 Б fp32; 2000-шаговый прогон не требуется | готово (утилита + тесты, Model 40/40) | `40_quantized_embeddings/experiment.md` |
+| `41_phasor_attention` | `tessera_4l_wide_hd64:ffn_hidden=646,phasor_rank=16,phasor_layer=1` (1 535 621), `lr=7e-4`, clip5; скрининг 1234–1235: **3.39708 ± 0.02317** (Δ +0.0057 к `28_4l` — ничья/чуть хуже, высокий разброс; acc 30.57%, BPB 2.0739, update_ratio 0.00378) | скрининг 2/2 (не прошёл) | `41_phasor_attention/experiment.md` |
+| `42_context_to_weights` | `tessera_4l_wide_hd64:ffn_hidden=652,hyper_rank=16,hyper_layer=1` (1 536 645), `lr=7e-4`, clip5; скрининг 1234–1235: **3.40316 ± 0.01222** (Δ +0.0118 к `28_4l`, оба сида хуже; ppl 30.06, BPB 2.0776, update_ratio 0.00360) | скрининг 2/2 (не прошёл) | `42_context_to_weights/experiment.md` |
+| `43_latent_branching` | `tessera_4l_wide_hd64:ffn_hidden=654,branch_count=4,branch_rank=8,branch_layer=1` (1 536 718), `lr=7e-4`, clip5; скрининг 1234–1235: **3.40004 ± 0.00036** (Δ +0.0086 к `28_4l`, оба сида хуже; ppl 29.97, BPB 2.0757, update_ratio 0.00311) | скрининг 2/2 (не прошёл) | `43_latent_branching/experiment.md` |
+| `44_register_file` | `tessera_4l_wide_hd64:ffn_hidden=655,register_count=4,register_rank=8,register_layer=1` (1 535 621), `lr=7e-4`, clip5; скрининг 1234–1235: **3.39822 ± 0.01767** (Δ +0.0068 к `28_4l` — ничья/чуть хуже, высокий разброс; acc 30.28%, BPB 2.0745, update_ratio 0.00372) | скрининг 2/2 (не прошёл) | `44_register_file/experiment.md` |
+
+Полная таблица прогресса и per-seed значения — в `summary.md` (обновляется
+скриптом `make_summary.ps1`). Сводное сравнение всех семейств (Qwen / Gemma /
+Tessera / Mistral / DeepSeek) на 5 сидах в одном протоколе —
+`family_comparison.md` (скрипт `make_family_comparison.ps1`).

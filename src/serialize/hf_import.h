@@ -1,4 +1,4 @@
-// Перенос весов HuggingFace Llama в нашу модель.
+// Перенос весов HuggingFace (Llama, Gemma, Qwen2/Qwen2.5/Qwen3) в нашу модель.
 //
 // Архитектура та же, и именно поэтому опасно. Расхождения здесь не в том, что
 // чего-то нет, а в том, что одно и то же записано иначе, — и каждое из них
@@ -47,6 +47,31 @@ namespace serialize {
 // то есть до транспонирования: переставляются строки, они же выходные каналы.
 Tensor halves_to_pairs(const Tensor& input, int64_t heads, int64_t head_dim);
 Tensor pairs_to_halves(const Tensor& input, int64_t heads, int64_t head_dim);
+
+// То же преобразование для вектора длины head_dim (веса QK-нормы Gemma 3):
+// он общий на все головы и переставляется внутри одной головы.
+Tensor halves_to_pairs_vector(const Tensor& input, int64_t head_dim);
+Tensor pairs_to_halves_vector(const Tensor& input, int64_t head_dim);
+
+// То же для вектора длины heads * head_dim (bias проекций q/k у Qwen2):
+// перестановка выполняется независимо внутри каждой головы.
+Tensor halves_to_pairs_heads(const Tensor& input, int64_t heads,
+                             int64_t head_dim);
+Tensor pairs_to_halves_heads(const Tensor& input, int64_t heads,
+                             int64_t head_dim);
+
+// Qwen3.5: частичный RoPE (первые rope_dim каналов) и q_proj с выходным
+// гейтом [query, gate] на голову. Внутренняя раскладка — соседние пары.
+Tensor qwen35_halves_to_pairs(const Tensor& input, int64_t heads,
+                              int64_t head_dim, int64_t rope_dim,
+                              bool with_gate);
+Tensor qwen35_pairs_to_halves(const Tensor& input, int64_t heads,
+                              int64_t head_dim, int64_t rope_dim,
+                              bool with_gate);
+Tensor qwen35_halves_to_pairs_vector(const Tensor& input, int64_t head_dim,
+                                     int64_t rope_dim);
+Tensor qwen35_pairs_to_halves_vector(const Tensor& input, int64_t head_dim,
+                                     int64_t rope_dim);
 
 struct HfImportReport {
   int64_t tensors_used = 0;

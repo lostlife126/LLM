@@ -13,6 +13,7 @@
 #ifndef LLM_TESTS_TESTING_H_
 #define LLM_TESTS_TESTING_H_
 
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,26 @@ struct Registrar {
 // Запускает тесты, чьё имя набора совпадает с argv[1] (если он задан).
 // Возвращает 0, если все тесты прошли.
 int run_all(int argc, char** argv);
+
+// Временный файл теста: удаляется при выходе из области, в том числе когда
+// проверка бросила исключение. Без него упавший тест оставлял бы мусор в
+// рабочем каталоге (и следующие прогоны путали бы его со свежими файлами).
+class TempFile {
+ public:
+  explicit TempFile(const std::string& path) : path_(path) {}
+  ~TempFile() {
+    if (!path_.empty()) {
+      std::remove(path_.c_str());
+    }
+  }
+  const std::string& path() const { return path_; }
+  const char* c_str() const { return path_.c_str(); }
+  TempFile(const TempFile&) = delete;
+  TempFile& operator=(const TempFile&) = delete;
+
+ private:
+  std::string path_;
+};
 
 }  // namespace testing
 }  // namespace llm

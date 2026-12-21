@@ -11,6 +11,7 @@
 
 #include "testing.h"
 #include "tokenizer/hf_tokenizer.h"
+#include "tokenizer/unicode_nfc.h"
 
 namespace {
 
@@ -363,4 +364,151 @@ LLM_TEST(HfTokenizer, MergesInPairForm) {
   LLM_CHECK_EQ(ids.size(), static_cast<std::size_t>(2));
   LLM_CHECK_EQ(ids[0], 11);
   LLM_CHECK_EQ(ids[1], 16);
+}
+
+namespace {
+
+// Словарь в формате Gemma: SentencePiece BPE с «▁» вместо пробела,
+// byte_fallback и байтовыми токенами <0xXX>.
+std::string gemma_stub_tokenizer() {
+  std::string vocab =
+      "\"<pad>\":0,\"<eos>\":1,\"<bos>\":2,\"<unk>\":3,"
+      "\"h\":4,\"e\":5,\"l\":6,\"o\":7,\"w\":8,\"r\":9,\"d\":10,"
+      "\"\\u2581\":11,\"he\":12,\"ll\":13,\"hell\":14,\"hello\":15,"
+      "\"\\u2581w\":16,\"\\u2581wo\":17,\"\\u2581wor\":18,"
+      "\"\\u2581worl\":19,\"\\u2581world\":20,";
+  int next = 21;
+  for (int byte = 0; byte < 256; ++byte) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "\"<0x%02X>\":%d", byte, next++);
+    if (byte != 0) {
+      vocab += ",";
+    }
+    vocab += buffer;
+  }
+  return std::string(
+             "{\"version\":\"1.0\",\"added_tokens\":["
+             "{\"id\":1,\"content\":\"<eos>\",\"special\":true},"
+             "{\"id\":2,\"content\":\"<bos>\",\"special\":true}],"
+             "\"normalizer\":{\"type\":\"Replace\","
+             "\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"},"
+             "\"pre_tokenizer\":{\"type\":\"Split\","
+             "\"pattern\":{\"String\":\" \"},"
+             "\"behavior\":\"MergedWithPrevious\",\"invert\":false},"
+             "\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+             "{\"type\":\"Replace\",\"pattern\":{\"String\":\"\\u2581\"},"
+             "\"content\":\" \"},{\"type\":\"ByteFallback\"},"
+             "{\"type\":\"Fuse\"}]},"
+             "\"model\":{\"type\":\"BPE\",\"dropout\":null,"
+             "\"unk_token\":\"<unk>\",\"continuing_subword_prefix\":null,"
+             "\"end_of_word_suffix\":null,\"fuse_unk\":true,"
+             "\"byte_fallback\":true,\"ignore_merges\":false,"
+             "\"vocab\":{") +
+         vocab +
+         "},\"merges\":[\"h e\",\"l l\",\"he ll\",\"hell o\","
+         "\"\\u2581 w\",\"\\u2581w o\",\"\\u2581wo r\",\"\\u2581wor l\","
+         "\"\\u2581worl d\"]}}";
+}
+
+}  // namespace
+
+LLM_TEST(HfTokenizer, ReadsGemmaSentencePieceVocabulary) {
+  const llm::HfTokenizer tokenizer =
+      llm::HfTokenizer::parse(gemma_stub_tokenizer(), "gemma");
+  LLM_CHECK(tokenizer.sentencepiece());
+  LLM_CHECK_EQ(tokenizer.vocab_size(), static_cast<int64_t>(21 + 256));
+
+  // Пробел превращается в «▁» и приклеивается к следующему слову.
+  const std::vector<int32_t> ids = tokenizer.encode("hello world");
+  LLM_CHECK_EQ(ids.size(), static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(ids[0], 15);
+  LLM_CHECK_EQ(ids[1], 20);
+  LLM_CHECK_EQ(tokenizer.decode(ids), std::string("hello world"));
+
+  // Неизвестный символ раскладывается в байтовые токены <0xXX>.
+  const std::string zh = "\xD0\xB6";
+  const std::vector<int32_t> bytes = tokenizer.encode(zh);
+  LLM_CHECK_EQ(bytes.size(), static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(bytes[0], 21 + 0xD0);
+  LLM_CHECK_EQ(bytes[1], 21 + 0xB6);
+  LLM_CHECK_EQ(tokenizer.decode(bytes), zh);
+
+  // Особые токены вырезаются до разбора.
+  const std::vector<int32_t> with_bos = tokenizer.encode("<bos>hello");
+  LLM_CHECK_EQ(with_bos.size(), static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(with_bos[0], 2);
+  LLM_CHECK_EQ(with_bos[1], 15);
+  LLM_CHECK_EQ(tokenizer.decode(with_bos), std::string("<bos>hello"));
+}
+
+LLM_TEST(HfTokenizer, RecognizesQwenSplitWithNfcNormalizer) {
+  const std::string block =
+      std::string(
+          "\"pre_tokenizer\": {\n"
+          "    \"type\": \"Sequence\",\n"
+          "    \"pretokenizers\": [\n"
+          "      {\"type\": \"Split\", \"pattern\": {\"Regex\": \"") +
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|"
+      "\\\\p{N}| "
+      "?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]"
+      "+|\\\\s+(?!\\\\S)|\\\\s+" +
+      "\"}, \"behavior\": \"Isolated\", \"invert\": false},\n"
+      "      {\"type\": \"ByteLevel\", \"add_prefix_space\": false, "
+      "\"use_regex\": false}\n"
+      "    ]\n"
+      "  }";
+  std::string text = with_pretokenizer(block);
+  const std::string null_norm = "\"normalizer\": null";
+  const std::size_t at = text.find(null_norm);
+  LLM_CHECK(at != std::string::npos);
+  text = text.substr(0, at) + "\"normalizer\": {\"type\": \"NFC\"}" +
+         text.substr(at + null_norm.size());
+
+  const llm::HfTokenizer tokenizer = llm::HfTokenizer::parse(text, "qwen");
+  LLM_CHECK(tokenizer.rule() == llm::PretokenizeRule::kQwen2);
+  LLM_CHECK_EQ(tokenizer.encode("hello world").size(),
+               static_cast<std::size_t>(2));
+  // Сам NFC проверяется отдельным тестом NfcNormalizesDecomposedHangulAndOrdering:
+  // здесь словарь крошечный и не содержит байтовых токенов для «é».
+  LLM_CHECK_EQ(tokenizer.decode(tokenizer.encode("hello")),
+               std::string("hello"));
+}
+
+LLM_TEST(HfTokenizer, NfcNormalizesDecomposedHangulAndOrdering) {
+  LLM_CHECK_EQ(llm::normalize_nfc("e\xCC\x81"), std::string("\xC3\xA9"));
+  // Хангыль L + V + T: U+1112 U+1161 U+11AB -> U+D55C («한»).
+  LLM_CHECK_EQ(llm::normalize_nfc("\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB"),
+               std::string("\xED\x95\x9C"));
+  // Канонический порядок меток (ccc 230 перед 220 переставляется), затем
+  // композиция a + U+0323 + U+0302 -> ậ (U+1EAD).
+  LLM_CHECK_EQ(llm::normalize_nfc("a\xCC\x82\xCC\xA3"),
+               std::string("\xE1\xBA\xAD"));
+  // Без композиции: x + U+0302 + U+0323 -> x + U+0323 + U+0302.
+  LLM_CHECK_EQ(llm::normalize_nfc("x\xCC\x82\xCC\xA3"),
+               std::string("x\xCC\xA3\xCC\x82"));
+}
+
+LLM_TEST(HfTokenizer, RecognizesQwen35SplitWithMarks) {
+  const std::string block =
+      std::string(
+          "\"pre_tokenizer\": {\n"
+          "    \"type\": \"Sequence\",\n"
+          "    \"pretokenizers\": [\n"
+          "      {\"type\": \"Split\", \"pattern\": {\"Regex\": \"") +
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?"
+      "[\\\\p{L}\\\\p{M}]+|\\\\p{N}| "
+      "?[^\\\\s\\\\p{L}\\\\p{M}\\\\p{N}]+[\\\\r\\\\n]*|"
+      "\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+" +
+      "\"}, \"behavior\": \"Isolated\", \"invert\": false},\n"
+      "      {\"type\": \"ByteLevel\", \"add_prefix_space\": false, "
+      "\"use_regex\": false}\n"
+      "    ]\n"
+      "  }";
+  const llm::HfTokenizer tokenizer =
+      llm::HfTokenizer::parse(with_pretokenizer(block), "qwen35");
+  LLM_CHECK(tokenizer.rule() == llm::PretokenizeRule::kQwen35);
+  LLM_CHECK_EQ(tokenizer.encode("hello world").size(),
+               static_cast<std::size_t>(2));
+  LLM_CHECK_EQ(tokenizer.decode(tokenizer.encode("hello")),
+               std::string("hello"));
 }

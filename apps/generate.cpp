@@ -22,6 +22,8 @@
 #include "core/check.h"
 #include "nn/model.h"
 #include "serialize/checkpoint.h"
+#include "serialize/gguf.h"
+#include "serialize/gguf_import.h"
 #include "tokenizer/bpe.h"
 #include "tokenizer/hf_tokenizer.h"
 
@@ -49,7 +51,8 @@ int main(int argc, char** argv) {
   const float temperature =
       argc > 5 ? static_cast<float>(std::atof(argv[5])) : 0.8f;
 
-  const bool foreign = ends_with(vocab_path, ".json");
+  const bool vocab_from_gguf = ends_with(vocab_path, ".gguf");
+  const bool foreign = vocab_from_gguf || ends_with(vocab_path, ".json");
 
   // Оба словаря живут до конца работы: функции ниже держат на них ссылки.
   llm::Bpe own;
@@ -60,7 +63,13 @@ int main(int argc, char** argv) {
   int32_t stop_token = -1;
 
   if (foreign) {
-    other = llm::HfTokenizer::load(vocab_path);
+    if (vocab_from_gguf) {
+      const llm::serialize::GgufFile gguf =
+          llm::serialize::GgufFile::load(vocab_path);
+      other = llm::serialize::tokenizer_from_gguf(gguf);
+    } else {
+      other = llm::HfTokenizer::load(vocab_path);
+    }
     vocab_size = other.vocab_size();
     encode = [&other](const std::string& text) { return other.encode(text); };
     piece = [&other](int32_t token) {
@@ -74,6 +83,11 @@ int main(int argc, char** argv) {
           content == "</s>") {
         stop_token = other.added_tokens()[i].id;
       }
+    }
+    // У Gemma конец текста — токен <eos>.
+    const int32_t eos_id = other.token_id("<eos>");
+    if (eos_id >= 0) {
+      stop_token = eos_id;
     }
   } else {
     own = llm::Bpe::load(vocab_path);
@@ -98,6 +112,15 @@ int main(int argc, char** argv) {
                              << config.vocab_size);
 
   std::vector<int32_t> prompt = encode(prompt_text);
+  // Токенизатор Gemma при обычном кодировании сам добавляет <bos> шаблоном
+  // постобработки; наш encode особые токены не добавляет, поэтому делаем это
+  // здесь — иначе первый токен затравки был бы не тем, что ждёт модель.
+  if (foreign && other.sentencepiece()) {
+    const int32_t bos_id = other.token_id("<bos>");
+    if (bos_id >= 0 && (prompt.empty() || prompt[0] != bos_id)) {
+      prompt.insert(prompt.begin(), bos_id);
+    }
+  }
   if (prompt.empty()) {
     prompt.push_back(foreign ? 0 : llm::Bpe::kBos);
   }

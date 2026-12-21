@@ -40,6 +40,9 @@ struct HfConfig {
   int64_t eos_token_id = -1;
 
   std::string architecture;
+  // Семейство из config.json: llama, qwen2, qwen3, gemma, gemma2, gemma3_text,
+  // gemma3.
+  std::string model_type;
 };
 
 // max_seq_len берётся не из файла: max_position_embeddings у современных

@@ -22,9 +22,11 @@
 
 namespace llm {
 
-// Категории L* (все буквы) и N* (все числовые символы) соответственно.
+// Категории L* (все буквы), N* (все числовые символы) и M* (комбинирующие
+// метки; последние нужны правилу Qwen3.5: \p{M} входит в буквенный кусок).
 bool is_unicode_letter(uint32_t code);
 bool is_unicode_number(uint32_t code);
+bool is_unicode_mark(uint32_t code);
 
 }  // namespace llm
 

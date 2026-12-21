@@ -410,11 +410,47 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   // эмбеддингов.
   const std::size_t after_v1 = 4 + 4 + 4 + 4 + 7 * 8 + 3 * 4 + 1;
   // Версия 2 добавила четыре байта развилок, версия 3 — байт QK-нормы и
-  // коэффициент z-loss, версия 4 — вероятность дропаута.
+  // коэффициент z-loss, версия 4 — вероятность дропаута, версия 5 — поля
+  // архитектур Gemma (три int64, четыре float и два байта флагов:
+  // 8*3+4*4+1*2), версия 6 — поля Gemma 4 (два int64, два байта флагов и
+  // четыре массива с длинами uint32).
   const std::size_t v2_fields = 4;
   const std::size_t v3_fields = 1 + 4;
   const std::size_t v4_fields = 4;
-  const std::size_t added = v2_fields + v3_fields + v4_fields;
+  const std::size_t v5_fields = 3 * 8 + 4 * 4 + 2 * 1;
+  const std::size_t v6_fields =
+      8 + 8 + 1 + 1 +
+      4 + config.layer_head_dim.size() * 8 +
+      4 + config.layer_ffn_hidden.size() * 8 +
+      4 + config.layer_sliding.size() * 1 +
+      4 + config.rope_freqs.size() * 4;
+  const std::size_t v7_fields = 1;  // attention_bias
+  const std::size_t v8_fields =
+      1 + 1 + 4 + 8 + 4 * 5;  // mlp_bias, rope_scaling (kind+7 полей)
+  const std::size_t v9_fields =
+      8 + 4 + config.layer_linear_attention.size() * 1 + 6 * 8 + 1;
+  const std::size_t v10_fields =
+      4 + config.layer_rope_theta.size() * 4 +
+      4 + config.layer_partial_rope_dim.size() * 8 +
+      4 + config.layer_kv_sources.size() * 8 + 8;
+  const std::size_t v11_fields = 2 * 8;  // mla_kv_rank + mla_rope_dim
+  const std::size_t v12_fields = 4 * 8 + 1 + 4 + 4;  // MoE-поля
+  const std::size_t v13_fields = 8 + 4;  // mtp_depth + mtp_loss_weight
+  const std::size_t v14_fields = 4;      // moe_balance_bias_gamma
+  const std::size_t v15_fields = 8;      // embedding_rank
+  const std::size_t v16_fields = 24;     // cross_memory rank/source/target
+  const std::size_t v17_fields = 16;     // event_memory rank/layer
+  const std::size_t v18_fields = 16;     // segment rank/layer
+  const std::size_t v19_fields = 16;     // phasor rank/layer
+  const std::size_t v20_fields = 16;     // hyper_rank/hyper_layer
+  const std::size_t v21_fields = 24;     // branch count/rank/layer
+  const std::size_t v22_fields = 24;     // register count/rank/layer
+  const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
+                            v6_fields + v7_fields + v8_fields + v9_fields +
+                            v10_fields + v11_fields + v12_fields + v13_fields +
+                            v14_fields + v15_fields + v16_fields + v17_fields +
+                            v18_fields + v19_fields + v20_fields + v21_fields +
+                            v22_fields;
   LLM_CHECK_GT(bytes.size(), after_v1 + added);
   bytes[4] = 1;  // версия 1
   bytes[5] = 0;
@@ -881,5 +917,642 @@ LLM_TEST(Train, OptimizerDoesNotDependOnThreadCount) {
     LLM_CHECK_MSG(one.first.data()[i] == four.first.data()[i],
                   "вес " << i << " разошёлся: " << one.first.data()[i]
                          << " и " << four.first.data()[i]);
+  }
+}
+
+LLM_TEST(Train, GemmaArchitecturesTrainFromScratch) {
+  // Обучение с нуля на каждой из архитектур Gemma 1/2/3: модель обязана
+  // запомнить один батч, значит прямой и обратный проходы (нормировка 1+w,
+  // GeGLU, масштаб эмбеддингов, сэндвич-нормировка, мягкие ограничения,
+  // скользящее окно, QK-норма и две частоты RoPE) согласованы.
+  for (int kind = 0; kind < 3; ++kind) {
+    ModelConfig config = test_config();
+    config.norm = llm::nn::NormKind::kGemmaRmsNorm;
+    config.ffn = llm::nn::FfnKind::kGeGlu;
+    config.scale_embeddings = true;
+    if (kind >= 1) {
+      config.sandwich_norm = true;
+      config.attn_scale_scalar = 4.0f;
+      config.sliding_window = 4;
+      config.sliding_window_pattern = 2;
+    }
+    if (kind == 1) {
+      config.attn_logit_softcapping = 50.0f;
+      config.final_logit_softcapping = 30.0f;
+    }
+    if (kind == 2) {
+      config.qk_norm = true;
+      config.head_dim_override = 8;
+      config.rope_theta = 1000000.0f;
+      config.rope_local_theta = 10000.0f;
+    }
+    config.validate();
+
+    Model model(config, 3 + kind);
+    const std::vector<int32_t> ids =
+        random_ids(2 * 8, config.vocab_size, 70 + kind);
+    const std::vector<float> history =
+        llm::train::overfit_batch(&model, ids, 2, 8, 80, 3e-3f);
+    const float first = history.front();
+    const float last = history.back();
+    LLM_CHECK_MSG(last < first * 0.7f,
+                  "gemma" << (kind + 1) << ": потери не упали: " << first
+                          << " -> " << last);
+
+    if (kind == 2) {
+      const std::string path = "test_gemma_trained.llmw";
+      llm::serialize::save_checkpoint(path, &model, 11);
+      LLM_CHECK(llm::serialize::read_config(path) == config);
+      Model loaded(config, 999);
+      LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                   static_cast<std::int64_t>(11));
+      const Var a = model.forward(ids, 2, 8);
+      const Var b = loaded.forward(ids, 2, 8);
+      for (int64_t i = 0; i < a.numel(); ++i) {
+        LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                      "логит " << i << " разошёлся после чекпоинта");
+      }
+      std::remove(path.c_str());
+    }
+  }
+}
+
+LLM_TEST(Train, Gemma4PresetTrainsAndCheckpoints) {
+  // Gemma 4: PLE, shared KV, V-норма без веса, layer_output_scale, частичный
+  // RoPE и softcap 30 — связка прямого/обратного проходов и оптимизатора.
+  ModelConfig config = ModelConfig::gemma4();
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 29);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 101);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 60, 3e-3f);
+  const float first = history.front();
+  const float last = history.back();
+  LLM_CHECK_MSG(last < first * 0.7f,
+                "gemma4: потери не упали: " << first << " -> " << last);
+
+  const std::string path = "test_gemma4_trained.llmw";
+  llm::serialize::save_checkpoint(path, &model, 17);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(17));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "логит " << i << " разошёлся после чекпоинта Gemma 4");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, Qwen3PresetTrainsAndCheckpoints) {
+  // Qwen3: SwiGLU, QK-норма по head_dim, head_dim_override — связка прямого
+  // и обратного проходов, оптимизатора и чекпоинта.
+  ModelConfig config = ModelConfig::qwen3();
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 37);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 101);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 60, 3e-3f);
+  const float first = history.front();
+  const float last = history.back();
+  LLM_CHECK_MSG(last < first * 0.7f,
+                "qwen3: потери не упали: " << first << " -> " << last);
+
+  const std::string path = "test_qwen3_trained.llmw";
+  llm::serialize::save_checkpoint(path, &model, 19);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(19));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "логит " << i << " разошёлся после чекпоинта Qwen3");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, Qwen35PresetTrainsAndCheckpoints) {
+  // Qwen3.5: гибрид Gated DeltaNet и full attention, partial RoPE, выходной
+  // гейт и чекпоинт v9 — проверка обратного прохода и сериализации.
+  ModelConfig config = ModelConfig::qwen35();
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 47);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 107);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  const float first = history.front();
+  const float last = history.back();
+  LLM_CHECK_MSG(last < first * 0.9f,
+                "qwen35: потери не упали: " << first << " -> " << last);
+
+  const std::string path = "test_qwen35_trained.llmw";
+  llm::serialize::save_checkpoint(path, &model, 29);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(29));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "логит " << i << " разошёлся после чекпоинта Qwen3.5");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, Qwen2PresetTrainsAndCheckpoints) {
+  // Qwen2/Qwen2.5: SwiGLU, bias у q/k/v и чекпоинт v7 — проверка обратного
+  // прохода через broadcast bias и сериализации.
+  ModelConfig config = ModelConfig::qwen2();
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 41);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 103);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 60, 3e-3f);
+  const float first = history.front();
+  const float last = history.back();
+  LLM_CHECK_MSG(last < first * 0.7f,
+                "qwen2: потери не упали: " << first << " -> " << last);
+
+  const std::string path = "test_qwen2_trained.llmw";
+  llm::serialize::save_checkpoint(path, &model, 23);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(23));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "логит " << i << " разошёлся после чекпоинта Qwen2");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, DetailedEvaluationReportsMetrics) {
+  // Подробный замер должен быть согласован с обычным evaluate по loss и
+  // заполнять все разрезы: батчи, bootstrap-интервал, top-k, MRR,
+  // калибровку, BPB, позиции, частоты и послойную диагностику.
+  const ModelConfig config = test_config();
+  Model model(config, 73);
+  std::vector<int32_t> tokens;
+  for (int repeat = 0; repeat < 400; ++repeat) {
+    for (int i = 0; i < 7; ++i) {
+      tokens.push_back((i * 3 + 1) % static_cast<int>(config.vocab_size));
+    }
+  }
+  const llm::data::TokenDataset dataset(tokens, 0.1);
+  std::vector<int32_t> token_bytes(static_cast<std::size_t>(config.vocab_size),
+                                   1);
+  for (std::size_t i = 0; i < token_bytes.size(); ++i) {
+    token_bytes[i] = 1 + static_cast<int32_t>(i % 3);
+  }
+  const llm::train::ValidationSummary summary =
+      llm::train::evaluate_detailed(&model, dataset, 4, 8, 3, token_bytes);
+  LLM_CHECK_EQ(summary.batches, static_cast<std::int64_t>(3));
+  LLM_CHECK_EQ(summary.tokens, static_cast<std::int64_t>(3 * 4 * 7));
+  LLM_CHECK(std::isfinite(summary.loss) && summary.loss > 0.0f);
+  LLM_CHECK_EQ(summary.batch_losses.size(), static_cast<std::size_t>(3));
+  LLM_CHECK(summary.batch_loss_std >= 0.0f);
+  LLM_CHECK(summary.ci95_low <= summary.loss + 1e-4f);
+  LLM_CHECK(summary.ci95_high >= summary.loss - 1e-4f);
+  LLM_CHECK_EQ(summary.loss_by_position.size(), static_cast<std::size_t>(7));
+  LLM_CHECK_EQ(summary.loss_by_quarter.size(), static_cast<std::size_t>(4));
+  LLM_CHECK(summary.top5_accuracy >= summary.accuracy - 1e-6f);
+  LLM_CHECK(summary.top10_accuracy >= summary.top5_accuracy - 1e-6f);
+  LLM_CHECK(summary.mrr >= summary.accuracy - 1e-6f);
+  LLM_CHECK(summary.mean_rank >= 1.0f);
+  LLM_CHECK(summary.ece >= 0.0f && summary.brier >= 0.0f);
+  LLM_CHECK_MSG(summary.bits_per_byte > 0.0f,
+                "BPB не посчитался при переданных длинах токенов");
+  LLM_CHECK_EQ(summary.stats.residual_rms.size(),
+               static_cast<std::size_t>(config.n_layers));
+  LLM_CHECK_EQ(summary.stats.attention_entropy.size(),
+               static_cast<std::size_t>(config.n_layers));
+  LLM_CHECK_EQ(summary.stats.linear_state_rms.size(),
+               static_cast<std::size_t>(config.n_layers));
+  // Согласованность с обычной оценкой: та же модель, те же окна.
+  const float reference = llm::train::evaluate(&model, dataset, 4, 8, 3);
+  LLM_EXPECT_NEAR(summary.loss, reference, 1e-4);
+}
+
+LLM_TEST(Train, RecordsDetailedHistoryAndGroupStats) {
+  const ModelConfig config = test_config();
+  Model model(config, 83);
+  std::vector<int32_t> tokens;
+  for (int repeat = 0; repeat < 200; ++repeat) {
+    for (int i = 0; i < 7; ++i) {
+      tokens.push_back((i * 3 + 1) % static_cast<int>(config.vocab_size));
+    }
+  }
+  const llm::data::TokenDataset dataset(tokens, 0.1);
+  llm::train::TrainConfig train_config;
+  train_config.steps = 6;
+  train_config.batch_size = 2;
+  train_config.seq_len = 8;
+  train_config.warmup_steps = 2;
+  train_config.log_every = 0;
+  train_config.diagnostics_every = 3;
+  train_config.eval_batches = 2;
+  train_config.verbose = false;
+  const llm::train::TrainReport report =
+      llm::train::train(&model, dataset, train_config);
+  LLM_CHECK_EQ(report.learning_rate.size(), static_cast<std::size_t>(6));
+  LLM_CHECK_EQ(report.step_seconds.size(), static_cast<std::size_t>(6));
+  LLM_CHECK_EQ(report.grad_cosine.size(), static_cast<std::size_t>(6));
+  LLM_CHECK_EQ(report.groups.size(), static_cast<std::size_t>(15));
+  LLM_CHECK_EQ(report.layers.size(), static_cast<std::size_t>(config.n_layers));
+  LLM_CHECK_EQ(report.validation_history.size(), static_cast<std::size_t>(2));
+  LLM_CHECK_MSG(report.validation_history.back().step == 6,
+                "последний замер должен быть на последнем шаге");
+  bool has_parameters = false;
+  for (std::size_t g = 0; g < report.groups.size(); ++g) {
+    if (report.groups[g].parameter_count > 0) {
+      has_parameters = true;
+      LLM_CHECK(report.groups[g].grad_norm_mean >= 0.0f);
+      LLM_CHECK(report.groups[g].weight_norm > 0.0f);
+    }
+  }
+  LLM_CHECK(has_parameters);
+  // Сумма квадратов норм по группам равна квадрату глобальной нормы
+  // последнего шага.
+  double squares = 0.0;
+  for (std::size_t g = 0; g < report.groups.size(); ++g) {
+    squares += static_cast<double>(report.groups[g].grad_norm) *
+               report.groups[g].grad_norm;
+  }
+  const double global = static_cast<double>(report.grad_norm.back());
+  LLM_EXPECT_NEAR(squares, global * global, 1e-4 * (1.0 + global * global));
+}
+
+LLM_TEST(Train, DeepSeekPresetsTrainAndCheckpoint) {
+  const ModelConfig presets[] = {
+      ModelConfig::deepseek_mla(), ModelConfig::deepseek_v2(),
+      ModelConfig::deepseek_v3()};
+  for (std::size_t index = 0; index < 3; ++index) {
+    ModelConfig config = presets[index];
+    config.vocab_size = 24;
+    config.max_seq_len = 12;
+    config.validate();
+    Model model(config, 67 + static_cast<int>(index));
+    const std::vector<int32_t> ids =
+        random_ids(2 * 8, config.vocab_size, 127 + index);
+    const std::vector<float> history =
+        llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+    LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                  "deepseek " << index << ": потери не упали: "
+                              << history.front() << " -> " << history.back());
+
+    const std::string path =
+        "test_deepseek_" + std::to_string(index) + ".llmw";
+    llm::serialize::save_checkpoint(path, &model, 41 + index);
+    const ModelConfig stored = llm::serialize::read_config(path);
+    LLM_CHECK(stored == config);
+    LLM_CHECK(stored.to_string() == config.to_string());
+    Model loaded(config, 999);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                 static_cast<std::int64_t>(41 + index));
+    const Var a = model.forward(ids, 2, 8);
+    const Var b = loaded.forward(ids, 2, 8);
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                    "deepseek " << index << ": логит " << i
+                                << " разошёлся после чекпоинта");
+    }
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Train, MistralPresetTrainsAndCheckpoints) {
+  const ModelConfig presets[] = {ModelConfig::mistral_dense(),
+                                 ModelConfig::mistral_dense_tied()};
+  for (std::size_t index = 0; index < 2; ++index) {
+    ModelConfig config = presets[index];
+    config.vocab_size = 24;
+    config.max_seq_len = 12;
+    config.validate();
+    Model model(config, 77 + static_cast<int>(index));
+    const std::vector<int32_t> ids =
+        random_ids(2 * 8, config.vocab_size, 137 + index);
+    const std::vector<float> history =
+        llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+    LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                  "mistral " << index << ": потери не упали: "
+                             << history.front() << " -> " << history.back());
+    const std::string path =
+        "test_mistral_" + std::to_string(index) + ".llmw";
+    llm::serialize::save_checkpoint(path, &model, 43 + index);
+    const ModelConfig stored = llm::serialize::read_config(path);
+    LLM_CHECK(stored == config);
+    LLM_CHECK(stored.to_string() == config.to_string());
+    Model loaded(config, 999);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                 static_cast<std::int64_t>(43 + index));
+    const Var a = model.forward(ids, 2, 8);
+    const Var b = loaded.forward(ids, 2, 8);
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                    "mistral " << index << ": логит " << i
+                               << " разошёлся после чекпоинта");
+    }
+    std::remove(path.c_str());
+  }
+}
+
+LLM_TEST(Train, LowRankEmbeddingsTrainAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:embedding_rank=32,ffn_hidden=718");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 79);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 139);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "low-rank emb: потери не упали: " << history.front() << " -> "
+                                                 << history.back());
+  const std::string path = "test_lowrank_emb.llmw";
+  llm::serialize::save_checkpoint(path, &model, 45);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(45));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "low-rank emb: логит " << i
+                                         << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, CrossLayerMemoryTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=649,cross_memory_rank=32,"
+      "cross_memory_source_layer=1,cross_memory_target_layer=3");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 83);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 141);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "cross-memory: потери не упали: " << history.front() << " -> "
+                                                  << history.back());
+  const std::string path = "test_cross_memory.llmw";
+  llm::serialize::save_checkpoint(path, &model, 47);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(47));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "cross-memory: логит " << i
+                                         << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, EventMemoryTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=652,event_memory_rank=16,"
+      "event_memory_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 85);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 143);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "event-memory: потери не упали: " << history.front() << " -> "
+                                                  << history.back());
+  const std::string path = "test_event_memory.llmw";
+  llm::serialize::save_checkpoint(path, &model, 49);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(49));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "event-memory: логит " << i
+                                         << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, SegmentationTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=654,segment_rank=16,segment_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 87);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 145);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "segmentation: потери не упали: " << history.front() << " -> "
+                                                  << history.back());
+  const std::string path = "test_segmentation.llmw";
+  llm::serialize::save_checkpoint(path, &model, 51);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(51));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "segmentation: логит " << i
+                                         << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, PhasorAttentionTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=646,phasor_rank=16,phasor_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 89);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 147);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "phasor: потери не упали: " << history.front() << " -> "
+                                            << history.back());
+  const std::string path = "test_phasor.llmw";
+  llm::serialize::save_checkpoint(path, &model, 53);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(53));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "phasor: логит " << i << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, ContextToWeightsTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=652,hyper_rank=16,hyper_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 91);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 149);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "hyper: потери не упали: " << history.front() << " -> "
+                                           << history.back());
+  const std::string path = "test_hyper.llmw";
+  llm::serialize::save_checkpoint(path, &model, 55);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(55));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "hyper: логит " << i << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, LatentBranchingTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=654,branch_count=4,"
+      "branch_rank=8,branch_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 93);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 151);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "branch: потери не упали: " << history.front() << " -> "
+                                            << history.back());
+  const std::string path = "test_branch.llmw";
+  llm::serialize::save_checkpoint(path, &model, 57);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(57));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "branch: логит " << i << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, RegisterFileTrainsAndCheckpoints) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera_4l_wide_hd64:ffn_hidden=655,register_count=4,"
+      "register_rank=8,register_layer=1");
+  config.vocab_size = 24;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 95);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 153);
+  const std::vector<float> history =
+      llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+  LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                "register: потери не упали: " << history.front() << " -> "
+                                              << history.back());
+  const std::string path = "test_register.llmw";
+  llm::serialize::save_checkpoint(path, &model, 59);
+  const ModelConfig stored = llm::serialize::read_config(path);
+  LLM_CHECK(stored == config);
+  LLM_CHECK(stored.to_string() == config.to_string());
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<std::int64_t>(59));
+  const Var a = model.forward(ids, 2, 8);
+  const Var b = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                  "register: логит " << i << " разошёлся после чекпоинта");
+  }
+  std::remove(path.c_str());
+}
+
+LLM_TEST(Train, TesseraPresetsTrainAndCheckpoint) {
+  const ModelConfig presets[] = {
+      ModelConfig::tessera(), ModelConfig::tessera_long(),
+      ModelConfig::tessera_hybrid(), ModelConfig::tessera_shared()};
+  for (std::size_t index = 0; index < 4; ++index) {
+    ModelConfig config = presets[index];
+    config.vocab_size = 24;
+    config.max_seq_len = 12;
+    config.validate();
+    Model model(config, 57 + static_cast<int>(index));
+    const std::vector<int32_t> ids =
+        random_ids(2 * 8, config.vocab_size, 117 + index);
+    const std::vector<float> history =
+        llm::train::overfit_batch(&model, ids, 2, 8, 40, 3e-3f);
+    LLM_CHECK_MSG(history.back() < history.front() * 0.9f,
+                  "tessera " << index << ": потери не упали: "
+                             << history.front() << " -> " << history.back());
+
+    const std::string path =
+        "test_tessera_" + std::to_string(index) + ".llmw";
+    llm::serialize::save_checkpoint(path, &model, 31 + index);
+    const ModelConfig stored = llm::serialize::read_config(path);
+    LLM_CHECK(stored == config);
+    LLM_CHECK(stored.to_string() == config.to_string());
+    Model loaded(config, 999);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                 static_cast<std::int64_t>(31 + index));
+    const Var a = model.forward(ids, 2, 8);
+    const Var b = loaded.forward(ids, 2, 8);
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      LLM_CHECK_MSG(a.value().data()[i] == b.value().data()[i],
+                    "tessera " << index << ": логит " << i
+                               << " разошёлся после чекпоинта");
+    }
+    std::remove(path.c_str());
   }
 }

@@ -11,7 +11,7 @@ namespace ops {
 namespace {
 
 Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
-                      bool inverse) {
+                      const std::vector<float>* factors, bool inverse) {
   LLM_CHECK_MSG(input.rank() >= 2, "RoPE нужны оси позиции и координаты");
   const int64_t head_dim = input.dim(-1);
   const int64_t sequence = input.dim(-2);
@@ -38,16 +38,42 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
   // есть шестьдесят четыре у пресета nano. Без таблицы pow, cos и sin
   // вызывались шестьдесят четыре раза на один и тот же угол; pow вообще
   // вызывался на каждый элемент, хотя частота зависит лишь от номера пары.
-  std::vector<float> cosines(static_cast<std::size_t>(sequence * pairs));
-  std::vector<float> sines(cosines.size());
+  if (factors != nullptr) {
+    LLM_CHECK_MSG(static_cast<int64_t>(factors->size()) == pairs,
+                  "множителей частот RoPE " << factors->size()
+                                            << ", а пар координат " << pairs);
+  }
+  std::vector<float> cosines(static_cast<std::size_t>(sequence * pairs), 1.0f);
+  std::vector<float> sines(cosines.size(), 0.0f);
   for (int64_t pair = 0; pair < pairs; ++pair) {
-    const double exponent =
-        -2.0 * static_cast<double>(pair) / static_cast<double>(head_dim);
-    const double frequency = std::pow(static_cast<double>(theta), exponent);
+    double frequency = 0.0;
+    bool rotate = true;
+    if (factors != nullptr) {
+      const float factor = (*factors)[static_cast<std::size_t>(pair)];
+      if (factor > 1.0e10f) {
+        rotate = false;
+      }
+    }
+    if (rotate) {
+      const double exponent =
+          -2.0 * static_cast<double>(pair) / static_cast<double>(head_dim);
+      frequency = std::pow(static_cast<double>(theta), exponent);
+      if (factors != nullptr) {
+        const float factor = (*factors)[static_cast<std::size_t>(pair)];
+        if (factor > 0.0f) {
+          frequency /= static_cast<double>(factor);
+        }
+      }
+    }
     for (int64_t step = 0; step < sequence; ++step) {
+      const std::size_t index = static_cast<std::size_t>(step * pairs + pair);
+      if (!rotate) {
+        cosines[index] = 1.0f;
+        sines[index] = 0.0f;
+        continue;
+      }
       const double angle =
           static_cast<double>(step + position_offset) * frequency;
-      const std::size_t index = static_cast<std::size_t>(step * pairs + pair);
       cosines[index] = static_cast<float>(std::cos(angle));
       sines[index] =
           static_cast<float>(inverse ? -std::sin(angle) : std::sin(angle));
@@ -75,13 +101,14 @@ Tensor apply_rotation(const Tensor& input, int64_t position_offset, float theta,
 
 }  // namespace
 
-Tensor rope(const Tensor& input, int64_t position_offset, float theta) {
-  return apply_rotation(input, position_offset, theta, false);
+Tensor rope(const Tensor& input, int64_t position_offset, float theta,
+            const std::vector<float>* factors) {
+  return apply_rotation(input, position_offset, theta, factors, false);
 }
 
 Tensor rope_backward(const Tensor& grad_output, int64_t position_offset,
-                     float theta) {
-  return apply_rotation(grad_output, position_offset, theta, true);
+                     float theta, const std::vector<float>* factors) {
+  return apply_rotation(grad_output, position_offset, theta, factors, true);
 }
 
 }  // namespace ops

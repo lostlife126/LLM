@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "core/check.h"
+#include "tokenizer/pretokenize.h"
 
 namespace llm {
 
@@ -26,23 +27,6 @@ int64_t pack_pair(int32_t left, int32_t right) {
   return (static_cast<int64_t>(left) << 32) | static_cast<uint32_t>(right);
 }
 
-// Классификация байта для разбиения на куски.
-//
-// Байты со старшим битом считаются буквами: так последовательность UTF-8
-// остаётся внутри одного куска, и слияния могут собрать из неё осмысленный
-// токен. Без этого кириллическое слово разваливалось бы по границам байтов.
-bool is_space_byte(unsigned char byte) {
-  return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' ||
-         byte == '\v' || byte == '\f';
-}
-
-bool is_letter_byte(unsigned char byte) {
-  return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-         byte >= 0x80;
-}
-
-bool is_digit_byte(unsigned char byte) { return byte >= '0' && byte <= '9'; }
-
 }  // namespace
 
 Bpe::Bpe() {
@@ -55,50 +39,10 @@ Bpe::Bpe() {
 }
 
 std::vector<StrView> Bpe::pre_tokenize(StrView text) {
-  // Правило: кусок — это необязательный ведущий пробел плюс однородный хвост
-  // (буквы, цифры, пробелы) либо один знак препинания.
-  //
-  // Ведущий пробел присоединяется к слову, а не отделяется, потому что для
-  // языка «начало слова» — существенная позиция: токен " the" и токен "the"
-  // внутри слова должны быть разными. GPT-2 добивается того же более
-  // подробным регулярным выражением; здесь правило проще, но роль у него та же.
-  std::vector<StrView> chunks;
-  const std::size_t size = text.size();
-  std::size_t index = 0;
-
-  while (index < size) {
-    const std::size_t start = index;
-
-    // Ведущий пробел забираем только если за ним идёт не пробел: иначе это
-    // отступ или перевод строки, и он образует свой кусок.
-    if (text[index] == ' ' && index + 1 < size &&
-        !is_space_byte(static_cast<unsigned char>(text[index + 1]))) {
-      ++index;
-    }
-
-    const unsigned char head = static_cast<unsigned char>(text[index]);
-    if (is_letter_byte(head)) {
-      while (index < size &&
-             is_letter_byte(static_cast<unsigned char>(text[index]))) {
-        ++index;
-      }
-    } else if (is_digit_byte(head)) {
-      while (index < size &&
-             is_digit_byte(static_cast<unsigned char>(text[index]))) {
-        ++index;
-      }
-    } else if (is_space_byte(head)) {
-      while (index < size &&
-             is_space_byte(static_cast<unsigned char>(text[index]))) {
-        ++index;
-      }
-    } else {
-      ++index;  // одиночный знак препинания
-    }
-
-    chunks.push_back(text.substr(start, index - start));
-  }
-  return chunks;
+  // Само правило живёт в pretokenize.cpp (PretokenizeRule::kLlmBpe): оно же
+  // нужно токенизатору из GGUF, чтобы разбивать текст ровно так же, как при
+  // обучении этого словаря.
+  return ::llm::pretokenize(text, PretokenizeRule::kLlmBpe);
 }
 
 Bpe Bpe::train(StrView text, int32_t vocab_size, bool verbose) {
@@ -337,6 +281,15 @@ std::string Bpe::token_debug_string(int32_t id) const {
   }
   result += "'";
   return result;
+}
+
+void Bpe::merge_pair(int32_t rank, int32_t* left, int32_t* right) const {
+  LLM_CHECK_MSG(rank >= 0 && rank < merge_count(),
+                "ранг слияния " << rank << " вне диапазона 0.."
+                                << merge_count());
+  LLM_CHECK(left != nullptr && right != nullptr);
+  *left = merges_[static_cast<std::size_t>(rank)].left;
+  *right = merges_[static_cast<std::size_t>(rank)].right;
 }
 
 void Bpe::save(const std::string& path) const {

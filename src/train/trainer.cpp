@@ -1,10 +1,15 @@
 #include "train/trainer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "core/check.h"
 #include "core/util.h"
@@ -18,6 +23,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+double seconds_since(Clock::time_point start) {
+  return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
 // Номер слоя из имени параметра вида "block.3.attention.query.weight".
 // Возвращает -1 для параметров вне слоёв (эмбеддинги, финальная нормировка).
 int64_t layer_of(const std::string& name) {
@@ -30,6 +39,330 @@ int64_t layer_of(const std::string& name) {
     return -1;
   }
   return std::atoll(name.substr(prefix.size(), dot - prefix.size()).c_str());
+}
+
+// Группы параметров для аналитики. Порядок фиксирован: по нему строятся
+// столбцы истории и JSON.
+const std::vector<std::string>& group_names() {
+  static const std::vector<std::string> names = {
+      "embedding",        "lm_head",           "attention_query",
+      "attention_key",    "attention_value",   "attention_output",
+      "attention_norm",   "shared_kv_adapter", "linear_attention",
+      "mlp_gate",         "mlp_up",            "mlp_down",
+      "norm",             "ple",               "other"};
+  return names;
+}
+
+int parameter_group_index(const std::string& name) {
+  const auto has = [&](const char* needle) {
+    return name.find(needle) != std::string::npos;
+  };
+  if (has("token_embedding") || has("position_embedding") ||
+      has("per_layer_embedding")) {
+    return 0;  // embedding
+  }
+  if (has("lm_head")) {
+    return 1;
+  }
+  if (has("shared_key_") || has("shared_value_")) {
+    return 7;  // shared_kv_adapter
+  }
+  if (has(".linear_attention.")) {
+    return 8;  // linear_attention
+  }
+  if (has(".attention.query_norm") || has(".attention.key_norm")) {
+    return 6;  // attention_norm
+  }
+  if (has(".attention.query")) {
+    return 2;
+  }
+  if (has(".attention.key")) {
+    return 3;
+  }
+  if (has(".attention.value")) {
+    return 4;
+  }
+  if (has(".attention.output")) {
+    return 5;
+  }
+  if (has(".mlp.gate")) {
+    return 9;
+  }
+  if (has(".mlp.up")) {
+    return 10;
+  }
+  if (has(".mlp.down")) {
+    return 11;
+  }
+  if (has("ple_") || has("per_layer_")) {
+    return 13;  // ple
+  }
+  if (has("norm")) {
+    return 12;  // norm
+  }
+  return 14;  // other
+}
+
+struct ParamInfo {
+  int64_t group = 14;
+  int64_t layer = -1;
+  int64_t offset = 0;
+  int64_t numel = 0;
+};
+
+float quantile_sorted(const std::vector<float>& sorted, double q) {
+  if (sorted.empty()) {
+    return 0.0f;
+  }
+  if (sorted.size() == 1) {
+    return sorted[0];
+  }
+  if (q <= 0.0) {
+    return sorted.front();
+  }
+  if (q >= 1.0) {
+    return sorted.back();
+  }
+  const double position = q * static_cast<double>(sorted.size() - 1);
+  const std::size_t low = static_cast<std::size_t>(std::floor(position));
+  std::size_t high = static_cast<std::size_t>(std::ceil(position));
+  if (high >= sorted.size()) {
+    high = sorted.size() - 1;
+  }
+  const double fraction = position - static_cast<double>(low);
+  return static_cast<float>(
+      static_cast<double>(sorted[low]) * (1.0 - fraction) +
+      static_cast<double>(sorted[high]) * fraction);
+}
+
+float percentile(std::vector<float> values, double q) {
+  if (values.empty()) {
+    return 0.0f;
+  }
+  std::sort(values.begin(), values.end());
+  return quantile_sorted(values, q);
+}
+
+// Собирает нормы градиентов по группам и слоям, копирует сырой градиент в
+// плоский буфер (для косинуса с предыдущим шагом) и считает сам косинус.
+void analyze_gradients(const std::vector<nn::NamedParameter>& parameters,
+                       const std::vector<ParamInfo>& info,
+                       int64_t group_count, int64_t layer_count,
+                       std::vector<double>* group_squares,
+                       std::vector<double>* layer_squares,
+                       std::vector<float>* gradient_buffer,
+                       const std::vector<float>* previous_gradient,
+                       bool* have_cosine, float* cosine) {
+  group_squares->assign(static_cast<std::size_t>(group_count), 0.0);
+  layer_squares->assign(static_cast<std::size_t>(layer_count), 0.0);
+  const bool want_cosine = gradient_buffer != nullptr;
+  if (want_cosine) {
+    int64_t total = 0;
+    for (std::size_t i = 0; i < info.size(); ++i) {
+      total += info[i].numel;
+    }
+    gradient_buffer->assign(static_cast<std::size_t>(total), 0.0f);
+  }
+  double dot = 0.0;
+  double current_squares = 0.0;
+  double previous_squares = 0.0;
+  const bool compare = want_cosine && previous_gradient != nullptr &&
+                       !previous_gradient->empty();
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    const Tensor& grad = parameters[i].value->grad();
+    if (!grad.defined()) {
+      continue;
+    }
+    const Tensor dense = grad.contiguous();
+    const float* data = dense.data();
+    const int64_t count = dense.numel();
+    double local_sq = 0.0;
+    for (int64_t e = 0; e < count; ++e) {
+      const double value = static_cast<double>(data[e]);
+      local_sq += value * value;
+    }
+    group_squares->at(static_cast<std::size_t>(info[i].group)) += local_sq;
+    if (info[i].layer >= 0 && info[i].layer < layer_count) {
+      layer_squares->at(static_cast<std::size_t>(info[i].layer)) += local_sq;
+    }
+    if (want_cosine) {
+      float* destination = gradient_buffer->data() + info[i].offset;
+      for (int64_t e = 0; e < count; ++e) {
+        destination[e] = data[e];
+      }
+      if (compare) {
+        const float* previous = previous_gradient->data() + info[i].offset;
+        for (int64_t e = 0; e < count; ++e) {
+          const double now = static_cast<double>(data[e]);
+          const double before = static_cast<double>(previous[e]);
+          dot += now * before;
+          current_squares += now * now;
+          previous_squares += before * before;
+        }
+      }
+    }
+  }
+  if (compare && current_squares > 0.0 && previous_squares > 0.0) {
+    *cosine = static_cast<float>(dot /
+                                 std::sqrt(current_squares * previous_squares));
+    *have_cosine = true;
+  }
+}
+
+// Параметры в порядке optimizer.parameters() с метаданными для аналитики.
+void build_param_info(const std::vector<nn::NamedParameter>& parameters,
+                      int64_t layer_count, int64_t group_count,
+                      std::vector<ParamInfo>* info) {
+  info->clear();
+  info->reserve(parameters.size());
+  int64_t offset = 0;
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    ParamInfo entry;
+    entry.group = parameter_group_index(parameters[i].name);
+    if (entry.group < 0 || entry.group >= group_count) {
+      entry.group = group_count - 1;
+    }
+    entry.layer = layer_of(parameters[i].name);
+    if (entry.layer < 0 || entry.layer >= layer_count) {
+      entry.layer = -1;
+    }
+    entry.offset = offset;
+    entry.numel = parameters[i].value->numel();
+    offset += entry.numel;
+    info->push_back(entry);
+  }
+}
+
+// Снимок весов до обучения: нужен для ||w_final - w_initial|| / ||w_initial||.
+void snapshot_weights(const std::vector<nn::NamedParameter>& parameters,
+                      std::vector<Tensor>* snapshot) {
+  snapshot->clear();
+  snapshot->reserve(parameters.size());
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    snapshot->push_back(parameters[i].value->value().clone());
+  }
+}
+
+// Считает для групп/слоёв нормы весов, относительное изменение и update ratio.
+void build_group_and_layer_stats(
+    const std::vector<nn::NamedParameter>& params,
+    const std::vector<ParamInfo>& info, int64_t group_count,
+    int64_t layer_count, const std::vector<Tensor>& initial,
+    const std::vector<float>& last_update_ratios,
+    const std::vector<double>& last_group_grad_sq,
+    const std::vector<double>& group_grad_sums,
+    const std::vector<double>& group_grad_max_sq,
+    const std::vector<double>& last_layer_grad_sq,
+    const std::vector<double>& layer_grad_sums,
+    const std::vector<double>& layer_grad_max_sq, int64_t steps,
+    std::vector<GroupStats>* groups, std::vector<LayerStats>* layers) {
+  std::vector<double> group_weight_sq(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> group_initial_sq(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> group_change_sq(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> group_update_sum(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<int64_t> group_count_params(static_cast<std::size_t>(group_count), 0);
+  std::vector<double> layer_weight_sq(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<double> layer_initial_sq(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<double> layer_change_sq(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<double> layer_update_sum(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<int64_t> layer_count_params(static_cast<std::size_t>(layer_count), 0);
+
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const Tensor current = params[i].value->value().contiguous();
+    const Tensor start = initial[i].contiguous();
+    const float* now = current.data();
+    const float* before = start.data();
+    const int64_t count = current.numel();
+    double weight_sq = 0.0;
+    double initial_sq = 0.0;
+    double change_sq = 0.0;
+    for (int64_t e = 0; e < count; ++e) {
+      const double w = now[e];
+      const double w0 = before[e];
+      weight_sq += w * w;
+      initial_sq += w0 * w0;
+      const double delta = w - w0;
+      change_sq += delta * delta;
+    }
+    const double ratio = last_update_ratios.empty()
+                             ? 0.0
+                             : static_cast<double>(last_update_ratios[i]);
+    const double update_weighted = ratio * ratio * static_cast<double>(count);
+    const std::size_t g = static_cast<std::size_t>(info[i].group);
+    group_weight_sq[g] += weight_sq;
+    group_initial_sq[g] += initial_sq;
+    group_change_sq[g] += change_sq;
+    group_update_sum[g] += update_weighted;
+    group_count_params[g] += count;
+    if (info[i].layer >= 0 && info[i].layer < layer_count) {
+      const std::size_t l = static_cast<std::size_t>(info[i].layer);
+      layer_weight_sq[l] += weight_sq;
+      layer_initial_sq[l] += initial_sq;
+      layer_change_sq[l] += change_sq;
+      layer_update_sum[l] += update_weighted;
+      layer_count_params[l] += count;
+    }
+  }
+
+  groups->clear();
+  for (int64_t g = 0; g < group_count; ++g) {
+    GroupStats stat;
+    stat.name = group_names()[static_cast<std::size_t>(g)];
+    stat.parameter_count = group_count_params[static_cast<std::size_t>(g)];
+    stat.weight_norm = static_cast<float>(
+        std::sqrt(group_weight_sq[static_cast<std::size_t>(g)]));
+    stat.weight_change_ratio =
+        group_initial_sq[static_cast<std::size_t>(g)] > 0.0
+            ? static_cast<float>(std::sqrt(
+                  group_change_sq[static_cast<std::size_t>(g)] /
+                  group_initial_sq[static_cast<std::size_t>(g)]))
+            : 0.0f;
+    stat.update_ratio =
+        stat.parameter_count > 0
+            ? static_cast<float>(std::sqrt(
+                  group_update_sum[static_cast<std::size_t>(g)] /
+                  static_cast<double>(stat.parameter_count)))
+            : 0.0f;
+    const int64_t grad_steps = steps > 0 ? steps : 1;
+    stat.grad_norm = static_cast<float>(
+        std::sqrt(last_group_grad_sq[static_cast<std::size_t>(g)]));
+    stat.grad_norm_mean = static_cast<float>(std::sqrt(
+        group_grad_sums[static_cast<std::size_t>(g)] /
+        static_cast<double>(grad_steps)));
+    stat.grad_norm_max = static_cast<float>(
+        std::sqrt(group_grad_max_sq[static_cast<std::size_t>(g)]));
+    groups->push_back(stat);
+  }
+
+  layers->clear();
+  for (int64_t l = 0; l < layer_count; ++l) {
+    LayerStats stat;
+    stat.layer = l;
+    stat.parameter_count = layer_count_params[static_cast<std::size_t>(l)];
+    stat.weight_norm = static_cast<float>(
+        std::sqrt(layer_weight_sq[static_cast<std::size_t>(l)]));
+    stat.weight_change_ratio =
+        layer_initial_sq[static_cast<std::size_t>(l)] > 0.0
+            ? static_cast<float>(std::sqrt(
+                  layer_change_sq[static_cast<std::size_t>(l)] /
+                  layer_initial_sq[static_cast<std::size_t>(l)]))
+            : 0.0f;
+    stat.update_ratio =
+        stat.parameter_count > 0
+            ? static_cast<float>(std::sqrt(
+                  layer_update_sum[static_cast<std::size_t>(l)] /
+                  static_cast<double>(stat.parameter_count)))
+            : 0.0f;
+    const int64_t grad_steps = steps > 0 ? steps : 1;
+    stat.grad_norm = static_cast<float>(
+        std::sqrt(last_layer_grad_sq[static_cast<std::size_t>(l)]));
+    stat.grad_norm_mean = static_cast<float>(std::sqrt(
+        layer_grad_sums[static_cast<std::size_t>(l)] /
+        static_cast<double>(grad_steps)));
+    stat.grad_norm_max = static_cast<float>(std::sqrt(
+        layer_grad_max_sq[static_cast<std::size_t>(l)]));
+    layers->push_back(stat);
+  }
 }
 
 // Норма градиента по каждому слою отдельно.
@@ -217,6 +550,375 @@ float evaluate(nn::Model* model, const data::TokenDataset& dataset,
   return static_cast<float>(total / static_cast<double>(count));
 }
 
+ValidationSummary evaluate_detailed(
+    nn::Model* model, const data::TokenDataset& dataset, int64_t batch,
+    int64_t seq, int64_t max_batches,
+    const std::vector<int32_t>& token_bytes) {
+  LLM_CHECK(model != nullptr);
+  const Clock::time_point eval_start = Clock::now();
+  ValidationSummary summary;
+  const int64_t available = dataset.validation_batch_count(batch, seq);
+  if (available == 0) {
+    summary.seconds = seconds_since(eval_start);
+    return summary;
+  }
+  const int64_t count = max_batches < 0
+                            ? available
+                            : (available < max_batches ? available : max_batches);
+  LLM_CHECK_GT(count, 0);
+  LLM_CHECK_MSG(seq >= 2, "для подробной оценки нужно окно длины хотя бы 2");
+  const int64_t vocab = model->config().vocab_size;
+  const int64_t positions = seq - 1;
+  const int64_t rows_per_batch = batch * positions;
+  const int64_t total_rows = count * rows_per_batch;
+
+  summary.batches = count;
+  summary.tokens = total_rows;
+
+  autograd::NoGradGuard no_grad;
+
+  double total_loss_nats = 0.0;
+  double total_bytes = 0.0;
+  const bool have_bytes = !token_bytes.empty();
+  std::vector<double> position_loss(static_cast<std::size_t>(positions), 0.0);
+  std::vector<int64_t> position_count(static_cast<std::size_t>(positions), 0);
+  std::vector<double> token_loss(static_cast<std::size_t>(vocab), 0.0);
+  std::vector<int64_t> token_count(static_cast<std::size_t>(vocab), 0);
+  double accuracy_sum = 0.0;
+  double top5_sum = 0.0;
+  double top10_sum = 0.0;
+  double mrr_sum = 0.0;
+  double rank_sum = 0.0;
+  double entropy_sum = 0.0;
+  double log_z_sum = 0.0;
+  double brier_sum = 0.0;
+  const int calibration_bins = 15;
+  std::vector<double> bin_confidence(static_cast<std::size_t>(calibration_bins), 0.0);
+  std::vector<double> bin_correct(static_cast<std::size_t>(calibration_bins), 0.0);
+  std::vector<int64_t> bin_count(static_cast<std::size_t>(calibration_bins), 0);
+  std::vector<float> batch_losses;
+  batch_losses.reserve(static_cast<std::size_t>(count));
+
+  nn::ForwardStats stats_acc;
+  const auto add_vector = [](std::vector<float>* destination,
+                             const std::vector<float>& source) {
+    if (destination->size() < source.size()) {
+      destination->resize(source.size(), 0.0f);
+    }
+    for (std::size_t i = 0; i < source.size(); ++i) {
+      (*destination)[i] += source[i];
+    }
+  };
+
+  for (int64_t index = 0; index < count; ++index) {
+    const std::vector<int32_t> ids =
+        dataset.validation_batch(batch, seq, index);
+    nn::ForwardStats batch_stats;
+    const autograd::Var logits =
+        model->forward(ids, batch, seq, 0, nullptr, &batch_stats);
+    const Tensor dense = logits.value().contiguous();
+    LLM_CHECK_MSG(dense.numel() == batch * seq * vocab,
+                  "логиты подробной оценки другой формы: " << dense.shape());
+    const float* data = dense.data();
+    double batch_loss = 0.0;
+    for (int64_t item = 0; item < batch; ++item) {
+      for (int64_t position = 0; position < positions; ++position) {
+        const int32_t target =
+            ids[static_cast<std::size_t>(item * seq + position + 1)];
+        LLM_CHECK_MSG(target >= 0 && target < vocab,
+                      "целевой токен " << target << " вне словаря " << vocab);
+        const float* row = data + (item * seq + position) * vocab;
+        float maximum = row[0];
+        for (int64_t v = 1; v < vocab; ++v) {
+          if (row[v] > maximum) {
+            maximum = row[v];
+          }
+        }
+        double sum_exp = 0.0;
+        for (int64_t v = 0; v < vocab; ++v) {
+          sum_exp += std::exp(static_cast<double>(row[v] - maximum));
+        }
+        const double log_z = static_cast<double>(maximum) + std::log(sum_exp);
+        const double target_logit = static_cast<double>(row[target]);
+        const double loss = log_z - target_logit;
+        const double p_target =
+            std::exp(target_logit - static_cast<double>(maximum)) / sum_exp;
+
+        int64_t rank = 1;
+        for (int64_t v = 0; v < vocab; ++v) {
+          if (row[v] > row[target]) {
+            ++rank;
+          }
+        }
+        double sum_p2 = 0.0;
+        double mean_logit = 0.0;
+        for (int64_t v = 0; v < vocab; ++v) {
+          const double p = std::exp(static_cast<double>(row[v] - maximum)) /
+                           sum_exp;
+          sum_p2 += p * p;
+          mean_logit += p * static_cast<double>(row[v]);
+        }
+        const double entropy = log_z - mean_logit;
+        const double confidence = 1.0 / sum_exp;
+        const bool correct = rank == 1;
+        int bin = static_cast<int>(confidence * calibration_bins);
+        if (bin < 0) {
+          bin = 0;
+        }
+        if (bin >= calibration_bins) {
+          bin = calibration_bins - 1;
+        }
+        bin_confidence[static_cast<std::size_t>(bin)] += confidence;
+        bin_correct[static_cast<std::size_t>(bin)] += correct ? 1.0 : 0.0;
+        bin_count[static_cast<std::size_t>(bin)] += 1;
+        const double brier = 1.0 + sum_p2 - 2.0 * p_target;
+
+        total_loss_nats += loss;
+        batch_loss += loss;
+        position_loss[static_cast<std::size_t>(position)] += loss;
+        position_count[static_cast<std::size_t>(position)] += 1;
+        token_loss[static_cast<std::size_t>(target)] += loss;
+        token_count[static_cast<std::size_t>(target)] += 1;
+        if (have_bytes &&
+            static_cast<std::size_t>(target) < token_bytes.size() &&
+            token_bytes[static_cast<std::size_t>(target)] > 0) {
+          total_bytes += token_bytes[static_cast<std::size_t>(target)];
+        }
+        accuracy_sum += correct ? 1.0 : 0.0;
+        top5_sum += rank <= 5 ? 1.0 : 0.0;
+        top10_sum += rank <= 10 ? 1.0 : 0.0;
+        mrr_sum += 1.0 / static_cast<double>(rank);
+        rank_sum += static_cast<double>(rank);
+        entropy_sum += entropy;
+        log_z_sum += log_z;
+        brier_sum += brier;
+      }
+    }
+    batch_losses.push_back(
+        static_cast<float>(batch_loss / static_cast<double>(rows_per_batch)));
+
+    add_vector(&stats_acc.residual_rms, batch_stats.residual_rms);
+    add_vector(&stats_acc.residual_max_abs, batch_stats.residual_max_abs);
+    add_vector(&stats_acc.residual_kurtosis, batch_stats.residual_kurtosis);
+    add_vector(&stats_acc.attention_entropy, batch_stats.attention_entropy);
+    add_vector(&stats_acc.attention_entropy_head_min,
+               batch_stats.attention_entropy_head_min);
+    add_vector(&stats_acc.attention_entropy_head_max,
+               batch_stats.attention_entropy_head_max);
+    add_vector(&stats_acc.attention_entropy_head_median,
+               batch_stats.attention_entropy_head_median);
+    add_vector(&stats_acc.attention_dead_head_fraction,
+               batch_stats.attention_dead_head_fraction);
+    add_vector(&stats_acc.attention_distance, batch_stats.attention_distance);
+    add_vector(&stats_acc.attention_sink_mass, batch_stats.attention_sink_mass);
+    add_vector(&stats_acc.attention_prev_token_mass,
+               batch_stats.attention_prev_token_mass);
+    add_vector(&stats_acc.gate_open_fraction, batch_stats.gate_open_fraction);
+    add_vector(&stats_acc.gate_saturated_fraction,
+               batch_stats.gate_saturated_fraction);
+    add_vector(&stats_acc.shared_kv_delta_ratio,
+               batch_stats.shared_kv_delta_ratio);
+    add_vector(&stats_acc.linear_state_rms, batch_stats.linear_state_rms);
+    add_vector(&stats_acc.linear_alpha_mean, batch_stats.linear_alpha_mean);
+    add_vector(&stats_acc.linear_beta_mean, batch_stats.linear_beta_mean);
+    add_vector(&stats_acc.linear_decay_mean, batch_stats.linear_decay_mean);
+    add_vector(&stats_acc.linear_output_gate_fraction,
+               batch_stats.linear_output_gate_fraction);
+  }
+
+  const double denominator = static_cast<double>(total_rows);
+  summary.loss = static_cast<float>(total_loss_nats / denominator);
+  summary.accuracy = static_cast<float>(accuracy_sum / denominator);
+  summary.top5_accuracy = static_cast<float>(top5_sum / denominator);
+  summary.top10_accuracy = static_cast<float>(top10_sum / denominator);
+  summary.mrr = static_cast<float>(mrr_sum / denominator);
+  summary.mean_rank = static_cast<float>(rank_sum / denominator);
+  summary.prediction_entropy = static_cast<float>(entropy_sum / denominator);
+  summary.log_z = static_cast<float>(log_z_sum / denominator);
+  summary.brier = static_cast<float>(brier_sum / denominator);
+  double ece = 0.0;
+  for (int b = 0; b < calibration_bins; ++b) {
+    const int64_t n = bin_count[static_cast<std::size_t>(b)];
+    if (n == 0) {
+      continue;
+    }
+    const double average_confidence =
+        bin_confidence[static_cast<std::size_t>(b)] / static_cast<double>(n);
+    const double average_accuracy =
+        bin_correct[static_cast<std::size_t>(b)] / static_cast<double>(n);
+    ece += (static_cast<double>(n) / denominator) *
+           std::fabs(average_confidence - average_accuracy);
+  }
+  summary.ece = static_cast<float>(ece);
+  if (have_bytes && total_bytes > 0.0) {
+    summary.bits_per_byte =
+        static_cast<float>((total_loss_nats / std::log(2.0)) / total_bytes);
+  }
+
+  summary.loss_by_position.clear();
+  for (int64_t position = 0; position < positions; ++position) {
+    const int64_t n = position_count[static_cast<std::size_t>(position)];
+    summary.loss_by_position.push_back(
+        n > 0 ? static_cast<float>(
+                    position_loss[static_cast<std::size_t>(position)] /
+                    static_cast<double>(n))
+              : 0.0f);
+  }
+  summary.loss_by_quarter.assign(4, 0.0f);
+  {
+    std::vector<double> quarter_sum(4, 0.0);
+    std::vector<int64_t> quarter_count(4, 0);
+    for (int64_t position = 0; position < positions; ++position) {
+      int quarter = static_cast<int>(position * 4 / positions);
+      if (quarter > 3) {
+        quarter = 3;
+      }
+      quarter_sum[static_cast<std::size_t>(quarter)] +=
+          position_loss[static_cast<std::size_t>(position)];
+      quarter_count[static_cast<std::size_t>(quarter)] +=
+          position_count[static_cast<std::size_t>(position)];
+    }
+    for (int q = 0; q < 4; ++q) {
+      summary.loss_by_quarter[static_cast<std::size_t>(q)] =
+          quarter_count[static_cast<std::size_t>(q)] > 0
+              ? static_cast<float>(
+                    quarter_sum[static_cast<std::size_t>(q)] /
+                    static_cast<double>(
+                        quarter_count[static_cast<std::size_t>(q)]))
+              : 0.0f;
+    }
+  }
+
+  // Разрез по частоте целевого токена: 10 самых частых типов, следующие 90
+  // (до сотни) и хвост.
+  {
+    std::vector<std::pair<int64_t, int32_t> > ordered;
+    for (int64_t id = 0; id < vocab; ++id) {
+      if (token_count[static_cast<std::size_t>(id)] > 0) {
+        ordered.push_back(std::make_pair(
+            token_count[static_cast<std::size_t>(id)],
+            static_cast<int32_t>(id)));
+      }
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const std::pair<int64_t, int32_t>& a,
+                 const std::pair<int64_t, int32_t>& b) {
+                if (a.first != b.first) {
+                  return a.first > b.first;
+                }
+                return a.second < b.second;
+              });
+    double bucket_loss[3] = {0.0, 0.0, 0.0};
+    int64_t bucket_count[3] = {0, 0, 0};
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      const int bucket = i < 10 ? 0 : (i < 100 ? 1 : 2);
+      const int64_t n = ordered[i].first;
+      bucket_loss[bucket] += token_loss[static_cast<std::size_t>(ordered[i].second)];
+      bucket_count[bucket] += n;
+    }
+    summary.loss_top10_tokens =
+        bucket_count[0] > 0
+            ? static_cast<float>(bucket_loss[0] /
+                                 static_cast<double>(bucket_count[0]))
+            : 0.0f;
+    summary.loss_top100_tokens =
+        bucket_count[1] > 0
+            ? static_cast<float>(bucket_loss[1] /
+                                 static_cast<double>(bucket_count[1]))
+            : 0.0f;
+    summary.loss_tail_tokens =
+        bucket_count[2] > 0
+            ? static_cast<float>(bucket_loss[2] /
+                                 static_cast<double>(bucket_count[2]))
+            : 0.0f;
+    summary.fraction_top10_tokens =
+        static_cast<float>(static_cast<double>(bucket_count[0]) / denominator);
+    summary.fraction_top100_tokens =
+        static_cast<float>(static_cast<double>(bucket_count[1]) / denominator);
+    summary.fraction_tail_tokens =
+        static_cast<float>(static_cast<double>(bucket_count[2]) / denominator);
+  }
+
+  // Разброс по батчам и bootstrap-интервал для среднего.
+  summary.batch_losses = batch_losses;
+  {
+    const double n = static_cast<double>(batch_losses.size());
+    const double mean = total_loss_nats / denominator;
+    double variance = 0.0;
+    double minimum = batch_losses.empty() ? 0.0 : batch_losses[0];
+    double maximum = minimum;
+    for (std::size_t i = 0; i < batch_losses.size(); ++i) {
+      const double value = batch_losses[i];
+      variance += (value - mean) * (value - mean);
+      if (value < minimum) minimum = value;
+      if (value > maximum) maximum = value;
+    }
+    const double denom = batch_losses.size() > 1 ? n - 1.0 : 1.0;
+    summary.batch_loss_std =
+        static_cast<float>(std::sqrt(variance / denom));
+    summary.batch_loss_min = static_cast<float>(minimum);
+    summary.batch_loss_max = static_cast<float>(maximum);
+    std::vector<float> sorted = batch_losses;
+    std::sort(sorted.begin(), sorted.end());
+    summary.batch_loss_p10 = quantile_sorted(sorted, 0.10);
+    summary.batch_loss_p50 = quantile_sorted(sorted, 0.50);
+    summary.batch_loss_p90 = quantile_sorted(sorted, 0.90);
+    // Детерминированный bootstrap: результат не зависит от времени запуска.
+    const int samples = 400;
+    Rng rng(0x9E3779B97F4A7C15ULL ^
+            static_cast<uint64_t>(batch_losses.size() * 1315423911u));
+    std::vector<float> means;
+    means.reserve(static_cast<std::size_t>(samples));
+    for (int s = 0; s < samples; ++s) {
+      double total = 0.0;
+      for (std::size_t i = 0; i < batch_losses.size(); ++i) {
+        total += batch_losses[static_cast<std::size_t>(
+            rng.index(static_cast<uint64_t>(batch_losses.size())))];
+      }
+      means.push_back(static_cast<float>(total / n));
+    }
+    std::sort(means.begin(), means.end());
+    summary.ci95_low = quantile_sorted(means, 0.025);
+    summary.ci95_high = quantile_sorted(means, 0.975);
+  }
+
+  // Послойная диагностика: среднее по батчам (NaN у неподходящих слоёв
+  // остаётся NaN — writer превратит его в null).
+  const auto average_vector = [&](std::vector<float>* values) {
+    for (std::size_t i = 0; i < values->size(); ++i) {
+      (*values)[i] = static_cast<float>(
+          static_cast<double>((*values)[i]) / static_cast<double>(count));
+    }
+  };
+  average_vector(&stats_acc.residual_rms);
+  average_vector(&stats_acc.residual_max_abs);
+  average_vector(&stats_acc.residual_kurtosis);
+  average_vector(&stats_acc.attention_entropy);
+  average_vector(&stats_acc.attention_entropy_head_min);
+  average_vector(&stats_acc.attention_entropy_head_max);
+  average_vector(&stats_acc.attention_entropy_head_median);
+  average_vector(&stats_acc.attention_dead_head_fraction);
+  average_vector(&stats_acc.attention_distance);
+  average_vector(&stats_acc.attention_sink_mass);
+  average_vector(&stats_acc.attention_prev_token_mass);
+  average_vector(&stats_acc.gate_open_fraction);
+  average_vector(&stats_acc.gate_saturated_fraction);
+  average_vector(&stats_acc.shared_kv_delta_ratio);
+  average_vector(&stats_acc.linear_state_rms);
+  average_vector(&stats_acc.linear_alpha_mean);
+  average_vector(&stats_acc.linear_beta_mean);
+  average_vector(&stats_acc.linear_decay_mean);
+  average_vector(&stats_acc.linear_output_gate_fraction);
+  stats_acc.cross_entropy = summary.loss;
+  stats_acc.top1_accuracy = summary.accuracy;
+  stats_acc.prediction_entropy = summary.prediction_entropy;
+  stats_acc.log_z = summary.log_z;
+  stats_acc.loss_by_quarter = summary.loss_by_quarter;
+  summary.stats = stats_acc;
+  summary.seconds = seconds_since(eval_start);
+  return summary;
+}
+
 TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
                   const TrainConfig& config) {
   LLM_CHECK(model != nullptr);
@@ -286,6 +988,34 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
                 static_cast<long long>(dataset.validation_size()));
   }
 
+  // --- Аналитика: метаданные параметров, снимок весов, аккумуляторы. ---
+  const std::vector<nn::NamedParameter>& params = optimizer.parameters();
+  const int64_t group_count = static_cast<int64_t>(group_names().size());
+  const int64_t layer_count = model->config().n_layers;
+  report.group_names = group_names();
+  report.group_grad_norms.assign(static_cast<std::size_t>(group_count),
+                                 std::vector<float>());
+  std::vector<ParamInfo> param_info;
+  build_param_info(params, layer_count, group_count, &param_info);
+  std::vector<Tensor> initial_weights;
+  snapshot_weights(params, &initial_weights);
+  std::vector<double> group_grad_sums(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> group_grad_max_sq(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> last_group_grad_sq(static_cast<std::size_t>(group_count), 0.0);
+  std::vector<double> layer_grad_sums(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<double> layer_grad_max_sq(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<double> last_layer_grad_sq(static_cast<std::size_t>(layer_count), 0.0);
+  std::vector<float> previous_gradient;
+  std::vector<float> current_gradient;
+  bool have_cosine = false;
+  double cosine_sum = 0.0;
+  int64_t cosine_count = 0;
+  double forward_total = 0.0;
+  double backward_total = 0.0;
+  double optimizer_total = 0.0;
+  double validation_total = 0.0;
+  double checkpoint_total = 0.0;
+
   for (int64_t step = start_step; step < stop_step; ++step) {
     const std::vector<int32_t> ids =
         dataset.sample_batch(config.batch_size, seq, &rng, false);
@@ -304,7 +1034,7 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     // медленно.
     nn::ForwardStats stats;
     nn::ForwardStats* stats_pointer =
-        (wants_log || wants_diagnostics) ? &stats : nullptr;
+        (wants_log || wants_diagnostics || last) ? &stats : nullptr;
 
     // Режим обучения включается ровно на прямой и обратный проход шага.
     // Дальше по коду идут оценка на проверочной выборке и диагностика, и там
@@ -313,26 +1043,95 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     //
     // Зерно связано с номером шага, поэтому маски у каждого шага свои, но весь
     // прогон воспроизводится в точности.
+    const Clock::time_point step_start = Clock::now();
     float loss_value = 0.0f;
     autograd::Var loss;
+    double forward_seconds = 0.0;
+    double backward_seconds = 0.0;
     {
       const nn::TrainingScope training(config.seed * 1000003u +
                                        static_cast<uint64_t>(step));
+      const Clock::time_point forward_start = Clock::now();
       loss = model->loss(ids, config.batch_size, seq, stats_pointer);
+      forward_seconds = seconds_since(forward_start);
       loss_value = *loss.value().data();
       LLM_CHECK_MSG(std::isfinite(loss_value),
                     "потери перестали быть конечными на шаге " << step);
 
+      const Clock::time_point backward_start = Clock::now();
       optimizer.zero_grad();
       loss.backward();
+      backward_seconds = seconds_since(backward_start);
     }
-    const float norm = optimizer.clip_grad_norm(config.grad_clip);
+
+    // Сырые градиенты до обрезки: нормы по группам и слоям, косинус с
+    // предыдущим шагом. Ничего в графе и весах не меняется.
+    std::vector<double> group_squares;
+    std::vector<double> layer_squares;
+    float cosine = 0.0f;
+    analyze_gradients(params, param_info, group_count, layer_count,
+                      &group_squares, &layer_squares,
+                      config.track_gradient_cosine ? &current_gradient : nullptr,
+                      config.track_gradient_cosine ? &previous_gradient : nullptr,
+                      &have_cosine, &cosine);
+    for (int64_t g = 0; g < group_count; ++g) {
+      const std::size_t gi = static_cast<std::size_t>(g);
+      const float value = static_cast<float>(std::sqrt(group_squares[gi]));
+      report.group_grad_norms[gi].push_back(value);
+      group_grad_sums[gi] += group_squares[gi];
+      if (group_squares[gi] > group_grad_max_sq[gi]) {
+        group_grad_max_sq[gi] = group_squares[gi];
+      }
+      last_group_grad_sq[gi] = group_squares[gi];
+    }
+    for (int64_t l = 0; l < layer_count; ++l) {
+      const std::size_t li = static_cast<std::size_t>(l);
+      layer_grad_sums[li] += layer_squares[li];
+      if (layer_squares[li] > layer_grad_max_sq[li]) {
+        layer_grad_max_sq[li] = layer_squares[li];
+      }
+      last_layer_grad_sq[li] = layer_squares[li];
+    }
+    if (config.track_gradient_cosine) {
+      previous_gradient.swap(current_gradient);
+    }
+    if (have_cosine) {
+      cosine_sum += cosine;
+      ++cosine_count;
+    }
+
+    const Clock::time_point optimize_start = Clock::now();
+    const float raw_norm = optimizer.clip_grad_norm(config.grad_clip);
+    const float norm = raw_norm;
+    const bool was_clipped = raw_norm > config.grad_clip;
+    if (was_clipped) {
+      ++report.grad_clip_events;
+    }
     const float learning_rate = learning_rate_at(schedule, step);
     optimizer.step(learning_rate);
+    model->update_moe_balance_bias();
+    const double optimizer_seconds = seconds_since(optimize_start);
+    const double step_seconds = seconds_since(step_start);
 
     report.train_loss.push_back(loss_value);
     report.grad_norm.push_back(norm);
     report.update_ratio.push_back(optimizer.last_update_ratio());
+    report.learning_rate.push_back(learning_rate);
+    report.grad_was_clipped.push_back(was_clipped ? 1 : 0);
+    report.grad_cosine.push_back(have_cosine ? cosine : 0.0f);
+    report.step_seconds.push_back(static_cast<float>(step_seconds));
+    report.forward_seconds.push_back(static_cast<float>(forward_seconds));
+    report.backward_seconds.push_back(static_cast<float>(backward_seconds));
+    report.optimizer_seconds.push_back(static_cast<float>(optimizer_seconds));
+    forward_total += forward_seconds;
+    backward_total += backward_seconds;
+    optimizer_total += optimizer_seconds;
+    if (last) {
+      report.final_train_stats = stats;
+      report.final_train_accuracy = stats.top1_accuracy;
+      report.final_train_prediction_entropy = stats.prediction_entropy;
+      report.final_train_log_z = stats.log_z;
+    }
 
     if (config.verbose && wants_log) {
       const double elapsed =
@@ -374,11 +1173,27 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
       // Ноль проверочных батчей бывает не только по просьбе, но и когда
       // выборка короче одного окна. Тогда evaluate вернул бы ноль, и этот
       // ноль стал бы «лучшим» результатом навсегда.
-      if (config.eval_batches > 0 &&
+      if (config.eval_batches != 0 &&
           dataset.validation_batch_count(config.batch_size, seq) > 0) {
-        validation = evaluate(model, dataset, config.batch_size, seq,
-                              config.eval_batches, &shown);
+        const Clock::time_point eval_start = Clock::now();
+        ValidationSummary summary = evaluate_detailed(
+            model, dataset, config.batch_size, seq, config.eval_batches,
+            config.token_bytes);
+        const double evaluation_seconds = seconds_since(eval_start);
+        validation_total += evaluation_seconds;
+        summary.seconds = evaluation_seconds;
+        summary.elapsed_seconds = seconds_since(start_time);
+        summary.step = step + 1;
+        report.validation_history.push_back(summary);
+        validation = summary.loss;
+        shown = summary.stats;
         report.final_validation_loss = validation;
+        report.final_validation_stats = shown;
+        report.has_validation_stats = true;
+        report.final_validation_accuracy = shown.top1_accuracy;
+        report.final_validation_prediction_entropy =
+            shown.prediction_entropy;
+        report.final_validation_log_z = shown.log_z;
 
         if (report.best_step == 0 || validation < report.best_validation_loss) {
           report.best_validation_loss = validation;
@@ -386,7 +1201,9 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
           // Сохраняем ровно здесь, а не в конце: к концу этот набор весов уже
           // не существует.
           if (config.keep_best && !config.checkpoint_path.empty()) {
+            const Clock::time_point save_start = Clock::now();
             serialize::save_checkpoint(config.checkpoint_path, model, step + 1);
+            checkpoint_total += seconds_since(save_start);
             saved_best = true;
           }
         }
@@ -409,7 +1226,9 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     if (!saved_best && config.checkpoint_every > 0 &&
         !config.checkpoint_path.empty() &&
         ((step + 1) % config.checkpoint_every == 0 || last)) {
+      const Clock::time_point save_start = Clock::now();
       serialize::save_checkpoint(config.checkpoint_path, model, step + 1);
+      checkpoint_total += seconds_since(save_start);
     }
 
     // Снимок пишется по тому же расписанию, что и чекпоинт, и обязательно на
@@ -417,19 +1236,200 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     // после предыдущего сохранения.
     if (!config.resume_path.empty() && config.checkpoint_every > 0 &&
         ((step + 1) % config.checkpoint_every == 0 || last)) {
+      const Clock::time_point save_start = Clock::now();
       ResumeState state;
       state.step = step + 1;
       state.best_validation_loss = report.best_validation_loss;
       state.best_step = report.best_step;
       save_resume(config.resume_path, model, optimizer, state);
+      checkpoint_total += seconds_since(save_start);
     }
   }
 
-  report.seconds =
-      std::chrono::duration<double>(Clock::now() - start_time).count();
+  report.seconds = seconds_since(start_time);
+  const int64_t steps_run = static_cast<int64_t>(report.train_loss.size());
   if (!report.train_loss.empty()) {
     report.final_train_loss = report.train_loss.back();
+    report.train_loss_first = report.train_loss.front();
+    report.train_loss_best = report.train_loss.front();
+    report.train_loss_best_step = start_step + 1;
+    double grad_squares = 0.0;
+    double update_squares = 0.0;
+    for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
+      if (report.train_loss[i] < report.train_loss_best) {
+        report.train_loss_best = report.train_loss[i];
+        report.train_loss_best_step = start_step + static_cast<int64_t>(i) + 1;
+      }
+      const float g = report.grad_norm[i];
+      const float u = report.update_ratio[i];
+      grad_squares += static_cast<double>(g) * g;
+      update_squares += static_cast<double>(u) * u;
+      if (g > report.grad_norm_max) {
+        report.grad_norm_max = g;
+      }
+      if (u > report.update_ratio_max) {
+        report.update_ratio_max = u;
+      }
+    }
+    const double count = static_cast<double>(report.train_loss.size());
+    report.grad_norm_mean =
+        static_cast<float>(std::sqrt(grad_squares / count));
+    report.update_ratio_mean =
+        static_cast<float>(std::sqrt(update_squares / count));
+    report.grad_norm_final = report.grad_norm.back();
+    report.update_ratio_final = report.update_ratio.back();
+
+    // Распределения нормы градиента и update ratio.
+    std::vector<float> sorted_grad = report.grad_norm;
+    std::sort(sorted_grad.begin(), sorted_grad.end());
+    report.grad_norm_p50 = quantile_sorted(sorted_grad, 0.50);
+    report.grad_norm_p90 = quantile_sorted(sorted_grad, 0.90);
+    report.grad_norm_p99 = quantile_sorted(sorted_grad, 0.99);
+    {
+      double sum = 0.0;
+      for (std::size_t i = 0; i < report.grad_norm.size(); ++i) {
+        const double value = report.grad_norm[i];
+        sum += value;
+      }
+      const double mean = sum / count;
+      double variance = 0.0;
+      for (std::size_t i = 0; i < report.grad_norm.size(); ++i) {
+        const double delta = report.grad_norm[i] - mean;
+        variance += delta * delta;
+      }
+      report.grad_norm_std =
+          static_cast<float>(std::sqrt(variance / count));
+    }
+    std::vector<float> sorted_update = report.update_ratio;
+    std::sort(sorted_update.begin(), sorted_update.end());
+    report.update_ratio_p50 = quantile_sorted(sorted_update, 0.50);
+    report.update_ratio_p90 = quantile_sorted(sorted_update, 0.90);
+    report.update_ratio_p99 = quantile_sorted(sorted_update, 0.99);
+
+    // Агрегаты траектории потерь и скачки.
+    std::vector<float> sorted_loss = report.train_loss;
+    std::sort(sorted_loss.begin(), sorted_loss.end());
+    report.train_loss_min = sorted_loss.front();
+    report.train_loss_max = sorted_loss.back();
+    report.train_loss_median = quantile_sorted(sorted_loss, 0.50);
+    double loss_sum = 0.0;
+    for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
+      loss_sum += report.train_loss[i];
+    }
+    const double loss_mean = loss_sum / count;
+    double loss_variance = 0.0;
+    for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
+      const double delta = report.train_loss[i] - loss_mean;
+      loss_variance += delta * delta;
+    }
+    report.train_loss_std =
+        static_cast<float>(std::sqrt(loss_variance / count));
+    std::vector<float> deviations;
+    deviations.reserve(report.train_loss.size());
+    for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
+      deviations.push_back(std::fabs(report.train_loss[i] -
+                                     report.train_loss_median));
+    }
+    std::sort(deviations.begin(), deviations.end());
+    report.train_loss_mad = quantile_sorted(deviations, 0.50);
+    double spread = static_cast<double>(
+        report.train_loss_mad > 0.0f ? report.train_loss_mad
+                                     : report.train_loss_std);
+    if (spread <= 1e-6) {
+      spread = 1e-6;
+    }
+    const double spike_threshold =
+        static_cast<double>(report.train_loss_median) + 5.0 * spread;
+    double recovery_sum = 0.0;
+    int64_t recovery_count = 0;
+    for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
+      if (static_cast<double>(report.train_loss[i]) > spike_threshold) {
+        ++report.loss_spike_count;
+        if (report.train_loss[i] > report.loss_spike_max) {
+          report.loss_spike_max = report.train_loss[i];
+        }
+        for (std::size_t j = i + 1; j < report.train_loss.size(); ++j) {
+          if (report.train_loss[j] <= report.train_loss_median) {
+            recovery_sum += static_cast<double>(j - i);
+            ++recovery_count;
+            break;
+          }
+        }
+      }
+    }
+    report.loss_spike_recovery_steps_mean =
+        recovery_count > 0
+            ? static_cast<float>(recovery_sum /
+                                 static_cast<double>(recovery_count))
+            : 0.0f;
+
+    report.grad_cosine_mean =
+        cosine_count > 0
+            ? static_cast<float>(cosine_sum /
+                                 static_cast<double>(cosine_count))
+            : 0.0f;
+    report.grad_cosine_final =
+        report.grad_cosine.empty() ? 0.0f : report.grad_cosine.back();
   }
+
+  // Времена фаз и распределения длительности шага/замера.
+  report.forward_seconds_total = forward_total;
+  report.backward_seconds_total = backward_total;
+  report.optimizer_seconds_total = optimizer_total;
+  report.validation_seconds_total = validation_total;
+  report.checkpoint_seconds_total = checkpoint_total;
+  const double known_seconds =
+      forward_total + backward_total + optimizer_total + validation_total +
+      checkpoint_total;
+  report.other_seconds_total =
+      report.seconds > known_seconds ? report.seconds - known_seconds : 0.0;
+  if (!report.step_seconds.empty()) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < report.step_seconds.size(); ++i) {
+      sum += report.step_seconds[i];
+    }
+    report.step_time_mean =
+        sum / static_cast<double>(report.step_seconds.size());
+    std::vector<float> sorted_steps = report.step_seconds;
+    std::sort(sorted_steps.begin(), sorted_steps.end());
+    report.step_time_p50 = quantile_sorted(sorted_steps, 0.50);
+    report.step_time_p95 = quantile_sorted(sorted_steps, 0.95);
+    report.step_time_max = sorted_steps.back();
+  }
+  if (!report.validation_history.empty()) {
+    std::vector<float> times;
+    double sum = 0.0;
+    for (std::size_t i = 0; i < report.validation_history.size(); ++i) {
+      const float value =
+          static_cast<float>(report.validation_history[i].seconds);
+      times.push_back(value);
+      sum += value;
+    }
+    std::sort(times.begin(), times.end());
+    report.validation_time_mean =
+        sum / static_cast<double>(times.size());
+    report.validation_time_p95 = quantile_sorted(times, 0.95);
+  }
+
+  // Сводки по группам и слоям: нормы весов, относительное изменение,
+  // градиенты и update ratio.
+  build_group_and_layer_stats(
+      params, param_info, group_count, layer_count, initial_weights,
+      optimizer.update_ratios(), last_group_grad_sq, group_grad_sums,
+      group_grad_max_sq, last_layer_grad_sq, layer_grad_sums,
+      layer_grad_max_sq, steps_run, &report.groups, &report.layers);
+
+  report.tokens_processed = static_cast<int64_t>(report.train_loss.size()) *
+                            config.batch_size * seq;
+  if (report.seconds > 0.0) {
+    report.steps_per_second =
+        static_cast<double>(report.train_loss.size()) / report.seconds;
+    report.tokens_per_second =
+        static_cast<double>(report.tokens_processed) / report.seconds;
+  }
+  report.approx_total_gflops =
+      6.0 * static_cast<double>(model->parameter_count()) *
+      static_cast<double>(report.tokens_processed) / 1e9;
   return report;
 }
 
@@ -453,6 +1453,7 @@ std::vector<float> overfit_batch(nn::Model* model,
     loss.backward();
     optimizer.clip_grad_norm(1.0f);
     optimizer.step(learning_rate);
+    model->update_moe_balance_bias();
   }
   return history;
 }

@@ -13,6 +13,7 @@
 #include "core/thread_pool.h"
 #include "autograd/ops.h"
 #include "gradcheck.h"
+#include "ops/conv1d.h"
 #include "ops/elementwise.h"
 #include "ops/embedding.h"
 #include "ops/fast_exp.h"
@@ -418,6 +419,74 @@ LLM_TEST(Nn, GradCrossEntropy) {
       fn, std::vector<llm::Tensor>({random_tensor(llm::Shape({3, 5}), 75)}));
 }
 
+LLM_TEST(Nn, CausalConv1dSiluMatchesComposition) {
+  // Прямой проход сверяем с ручной формулой causal depthwise conv1d + SiLU
+  // (включая историю initial_state и final_state для KvCache), а градиенты —
+  // численной разностью по input и weight.
+  const llm::Tensor input = random_tensor(llm::Shape({2, 4, 3}), 921);
+  const llm::Tensor weight = random_tensor(llm::Shape({3, 3}), 922);
+  const llm::Tensor initial = random_tensor(llm::Shape({2, 2, 3}), 923);
+  const llm::ops::CausalConv1dSiluForward fwd =
+      llm::ops::causal_conv1d_silu_forward(input, weight, initial);
+  LLM_CHECK_EQ(fwd.output.shape(), input.shape());
+  LLM_CHECK_EQ(fwd.final_state.shape(), initial.shape());
+  const int64_t hist = 2;
+  const int64_t seq = input.dim(1);
+  for (int64_t b = 0; b < input.dim(0); ++b) {
+    for (int64_t t = 0; t < seq; ++t) {
+      for (int64_t c = 0; c < input.dim(2); ++c) {
+        double acc = 0.0;
+        for (int64_t k = 0; k < weight.dim(1); ++k) {
+          const int64_t ext = t + k;
+          const float xv =
+              ext < hist ? initial(b, ext, c) : input(b, ext - hist, c);
+          acc += static_cast<double>(weight(c, k)) * xv;
+        }
+        const double expected =
+            static_cast<double>(static_cast<float>(acc)) /
+            (1.0 + std::exp(-static_cast<double>(static_cast<float>(acc))));
+        LLM_EXPECT_NEAR(fwd.output(b, t, c), expected, 1e-5);
+      }
+    }
+    for (int64_t j = 0; j < hist; ++j) {
+      for (int64_t c = 0; c < input.dim(2); ++c) {
+        const int64_t ext = seq + j;
+        const float expected =
+            ext < hist ? initial(b, ext, c) : input(b, ext - hist, c);
+        LLM_EXPECT_NEAR(fwd.final_state(b, j, c), expected, 1e-6);
+      }
+    }
+  }
+
+  const auto fn = [&initial](const std::vector<Var>& v) {
+    const llm::autograd::CausalConv1dSiluResult result =
+        llm::autograd::causal_conv1d_silu(v[0], v[1], initial);
+    return weighted_sum(result.output, 924);
+  };
+  LLM_EXPECT_GRADCHECK(fn,
+                       std::vector<llm::Tensor>({input, weight}));
+}
+
+LLM_TEST(Nn, GradGatedDeltaNet) {
+  // Проверяем слитое ядро GDN: и прямой проход (через численную разность),
+  // и обратный по всем входам — q, k, v, beta, g и начальному состоянию.
+  const auto fn = [](const std::vector<Var>& v) {
+    const llm::autograd::GatedDeltaNetResult result =
+        llm::autograd::gated_delta_net(v[0], v[1], v[2], v[3], v[4], v[5],
+                                       0.7f);
+    return weighted_sum(result.output, 91);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({
+              random_tensor(llm::Shape({1, 1, 3, 2}), 92),
+              random_tensor(llm::Shape({1, 1, 3, 2}), 93),
+              random_tensor(llm::Shape({1, 1, 3, 2}), 94),
+              random_tensor(llm::Shape({1, 1, 3}), 95, 0.1f, 0.9f),
+              random_tensor(llm::Shape({1, 1, 3}), 96, -1.0f, -0.05f),
+              random_tensor(llm::Shape({1, 1, 2, 2}), 97),
+          }));
+}
+
 LLM_TEST(Nn, GradThroughAttentionShapedChain) {
   // Цепочка той же формы, что и в настоящем внимании: оценки, маска, softmax,
   // взвешивание значений. Ошибка в стыке операций проявится здесь, даже если
@@ -559,4 +628,50 @@ LLM_TEST(Nn, MaskedSoftmaxMatchesTheSeparateChainBitwise) {
         llm::ops::masked_softmax_backward(grad, fused, scale, offset);
     expect_bitwise_equal("masked_softmax_backward", separate_back, fused_back);
   }
+}
+
+LLM_TEST(Nn, MaskedSoftmaxWindowAndSoftcap) {
+  // Скользящее окно Gemma 2/3: запрос видит только последние window позиций.
+  // Сумма по видимым ключам — единица, всё вне окна и из будущего — нули.
+  const float scale = 0.4f;
+  const llm::Tensor scores = random_tensor(llm::Shape({2, 5, 7}), 911);
+  const llm::Tensor out = llm::ops::masked_softmax(scores, scale, 0, 3, 2.0f);
+  for (int64_t m = 0; m < 2; ++m) {
+    for (int64_t q = 0; q < 5; ++q) {
+      const int64_t begin = q - 3 + 1 > 0 ? q - 3 + 1 : 0;
+      const int64_t end = q + 1;
+      double sum = 0.0;
+      for (int64_t k = 0; k < 7; ++k) {
+        const float value = out(m, q, k);
+        LLM_CHECK(value >= 0.0f && value <= 1.0f);
+        if (k >= begin && k < end) {
+          sum += value;
+        } else {
+          LLM_CHECK_EQ(value, 0.0f);
+        }
+      }
+      LLM_EXPECT_NEAR(sum, 1.0, 1e-5);
+    }
+  }
+
+  // Обратный проход окна и мягкого ограничения — численной проверкой.
+  const llm::Tensor data = random_tensor(llm::Shape({1, 3, 5}), 912);
+  LLM_EXPECT_GRADCHECK(
+      [scale](const std::vector<Var>& v) {
+        return weighted_sum(
+            llm::autograd::masked_softmax(v[0], scale, 0, 2, 3.0f), 913);
+      },
+      std::vector<llm::Tensor>(1, data));
+  LLM_EXPECT_GRADCHECK(
+      [](const std::vector<Var>& v) {
+        return weighted_sum(llm::autograd::tanh_softcap(v[0], 2.5f), 914);
+      },
+      std::vector<llm::Tensor>(1, data));
+
+  // Мягкое ограничение держит логиты в [-cap, cap] и не портит знак нуля.
+  const llm::Tensor big =
+      llm::Tensor::from_values(llm::Shape({2}), {1000.0f, -1000.0f});
+  const llm::Tensor capped = llm::ops::tanh_softcap(big, 30.0f);
+  LLM_EXPECT_NEAR(capped(0), 30.0, 1e-5);
+  LLM_EXPECT_NEAR(capped(1), -30.0, 1e-5);
 }

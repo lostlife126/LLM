@@ -324,6 +324,38 @@ LLM_TEST(Lora, CheckpointKeepsAdapters) {
   std::remove(path.c_str());
 }
 
+LLM_TEST(Lora, Qwen35FreezeAndMergeKeepLogits) {
+  ModelConfig config = ModelConfig::qwen35();
+  config.vocab_size = 32;
+  config.max_seq_len = 12;
+  config.validate();
+  Model model(config, 51);
+  const std::vector<int32_t> ids = random_ids(2 * 8, config.vocab_size, 88);
+  const Var before = model.forward(ids, 2, 8);
+  const int64_t total_before = model.parameter_count();
+  LoraConfig lora;
+  lora.rank = 2;
+  lora.alpha = 4.0f;
+  lora.attention_query = true;
+  lora.attention_value = true;
+  lora.attention_output = true;
+  lora.ffn = true;
+  model.enable_lora(lora);
+  LLM_CHECK_GT(model.parameter_count(), total_before);
+  LLM_CHECK_GT(model.trainable_parameter_count(), static_cast<int64_t>(0));
+  LLM_CHECK_LT(model.trainable_parameter_count(), model.parameter_count());
+  const Var adapted = model.forward(ids, 2, 8);
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_EXPECT_NEAR(adapted.value().data()[i], before.value().data()[i],
+                    1e-6);
+  }
+  model.merge_lora();
+  const Var merged = model.forward(ids, 2, 8);
+  for (int64_t i = 0; i < before.numel(); ++i) {
+    LLM_EXPECT_NEAR(merged.value().data()[i], before.value().data()[i], 1e-6);
+  }
+}
+
 LLM_TEST(Lora, BaseCheckpointDoesNotFitLoraModel) {
   // Базовый чекпоинт не содержит адаптеров, и загрузка в модель с ними должна
   // отказать, а не молча оставить адаптеры случайными.

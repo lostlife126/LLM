@@ -154,6 +154,23 @@ LLM_TEST(Infer, StreamingCallbackSeesEveryToken) {
   LLM_CHECK(streamed == result.tokens);
 }
 
+LLM_TEST(Infer, CacheAllocatesOnlyNeededKvBuffers) {
+  // Реальная память: shared и linear_attention слои не держат K/V, локальные
+  // слои ограничены скользящим окном.
+  llm::nn::KvCache dense(llm::nn::ModelConfig::tessera(), 1);
+  LLM_CHECK_EQ(dense.kv_bytes(), static_cast<std::int64_t>(131072));
+  llm::nn::KvCache lng(llm::nn::ModelConfig::tessera_long(), 1);
+  LLM_CHECK_EQ(lng.kv_bytes(), static_cast<std::int64_t>(73728));
+  llm::nn::KvCache shared(llm::nn::ModelConfig::tessera_shared(), 1);
+  LLM_CHECK_EQ(shared.kv_bytes(), static_cast<std::int64_t>(65536));
+  llm::nn::KvCache hybrid(llm::nn::ModelConfig::tessera_hybrid(), 1);
+  LLM_CHECK_EQ(hybrid.kv_bytes(), static_cast<std::int64_t>(32768));
+  // MLA хранит только латент (16) и decoupled RoPE-ключ (16) на слой/токен:
+  // 6 слоёв * 64 позиции * (16 + 16) float * 4 байта = 49 152.
+  llm::nn::KvCache mla(llm::nn::ModelConfig::deepseek_mla(), 1);
+  LLM_CHECK_EQ(mla.kv_bytes(), static_cast<std::int64_t>(49152));
+}
+
 LLM_TEST(Infer, CacheRejectsOverflow) {
   const ModelConfig config = test_config();
   llm::nn::KvCache cache(config, 1);

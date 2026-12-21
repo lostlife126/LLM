@@ -82,12 +82,138 @@ struct TrainConfig {
 
   uint64_t seed = 1234;
   bool verbose = true;
+
+  // Длина в байтах для каждого id токена (из словаря). Нужна только для
+  // bits-per-byte; пустой вектор — BPB не считается (-1).
+  std::vector<int32_t> token_bytes;
+
+  // Косинус между градиентами соседних шагов: дешёвая оценка шума батча.
+  // Выключается, если модель настолько велика, что копия градиента дорога.
+  bool track_gradient_cosine = true;
+};
+
+// Сводка по группе параметров (embedding, Q/K/V/O, FFN, нормы, GDN, ...).
+struct GroupStats {
+  std::string name;
+  int64_t parameter_count = 0;
+  float grad_norm = 0.0f;           // на последнем шаге
+  float grad_norm_mean = 0.0f;      // среднее по шагам (RMS)
+  float grad_norm_max = 0.0f;
+  float weight_norm = 0.0f;         // L2 на конце прогона
+  float weight_change_ratio = 0.0f; // ||w_final - w_initial|| / ||w_initial||
+  float update_ratio = 0.0f;        // взвешенный RMS последнего шага
+};
+
+// Сводка по слою.
+struct LayerStats {
+  int64_t layer = 0;
+  int64_t parameter_count = 0;
+  float grad_norm = 0.0f;
+  float grad_norm_mean = 0.0f;
+  float grad_norm_max = 0.0f;
+  float weight_norm = 0.0f;
+  float weight_change_ratio = 0.0f;
+  float update_ratio = 0.0f;
+};
+
+// Подробная сводка одного замера на проверочной выборке.
+struct ValidationSummary {
+  int64_t step = 0;
+  int64_t batches = 0;
+  int64_t tokens = 0;
+  double seconds = 0.0;         // длительность самого замера
+  double elapsed_seconds = 0.0; // время от старта обучения до конца замера
+  float loss = 0.0f;
+  float batch_loss_std = 0.0f;
+  float batch_loss_min = 0.0f;
+  float batch_loss_max = 0.0f;
+  float batch_loss_p10 = 0.0f;
+  float batch_loss_p50 = 0.0f;
+  float batch_loss_p90 = 0.0f;
+  float ci95_low = 0.0f;
+  float ci95_high = 0.0f;
+  std::vector<float> batch_losses;
+  float accuracy = 0.0f;
+  float top5_accuracy = 0.0f;
+  float top10_accuracy = 0.0f;
+  float mrr = 0.0f;
+  float mean_rank = 0.0f;
+  float prediction_entropy = 0.0f;
+  float log_z = 0.0f;
+  float ece = 0.0f;
+  float brier = 0.0f;
+  float bits_per_byte = -1.0f;
+  // Потери по позициям предсказания 0..seq-2 (позиция 0 — первый токен окна,
+  // у которого контекста ещё нет).
+  std::vector<float> loss_by_position;
+  std::vector<float> loss_by_quarter;
+  // Разрез по частоте целевого токена на проверочной выборке: 10 самых
+  // частых типов токенов, следующие 90 и весь хвост.
+  float loss_top10_tokens = 0.0f;
+  float loss_top100_tokens = 0.0f;
+  float loss_tail_tokens = 0.0f;
+  float fraction_top10_tokens = 0.0f;
+  float fraction_top100_tokens = 0.0f;
+  float fraction_tail_tokens = 0.0f;
+  nn::ForwardStats stats;
 };
 
 struct TrainReport {
   std::vector<float> train_loss;  // потери на каждом шаге
   std::vector<float> grad_norm;  // норма градиента до обрезки
   std::vector<float> update_ratio;  // отношение длины шага к длине веса
+  std::vector<float> learning_rate; // скорость обучения на шаге
+  std::vector<uint8_t> grad_was_clipped;  // сработала ли обрезка на шаге
+  // Косинус сырых градиентов соседних шагов; на первом шаге 0.
+  std::vector<float> grad_cosine;
+  std::vector<float> step_seconds;
+  std::vector<float> forward_seconds;
+  std::vector<float> backward_seconds;
+  std::vector<float> optimizer_seconds;
+
+  // Группы параметров и их норма градиента по шагам ([группа][шаг]).
+  std::vector<std::string> group_names;
+  std::vector<std::vector<float>> group_grad_norms;
+  std::vector<GroupStats> groups;
+  std::vector<LayerStats> layers;
+
+  // Все замеры на проверочной выборке по шагам (включая финальный).
+  std::vector<ValidationSummary> validation_history;
+
+  // Агрегаты динамики.
+  float grad_norm_p50 = 0.0f;
+  float grad_norm_p90 = 0.0f;
+  float grad_norm_p99 = 0.0f;
+  float grad_norm_std = 0.0f;
+  float update_ratio_p50 = 0.0f;
+  float update_ratio_p90 = 0.0f;
+  float update_ratio_p99 = 0.0f;
+  float grad_cosine_mean = 0.0f;
+  float grad_cosine_final = 0.0f;
+
+  // Агрегаты по траектории потерь.
+  float train_loss_std = 0.0f;
+  float train_loss_min = 0.0f;
+  float train_loss_max = 0.0f;
+  float train_loss_median = 0.0f;
+  float train_loss_mad = 0.0f;
+  int64_t loss_spike_count = 0;
+  float loss_spike_max = 0.0f;
+  float loss_spike_recovery_steps_mean = 0.0f;
+
+  // Тайминг фаз и распределение времени шага/замера.
+  double forward_seconds_total = 0.0;
+  double backward_seconds_total = 0.0;
+  double optimizer_seconds_total = 0.0;
+  double validation_seconds_total = 0.0;
+  double checkpoint_seconds_total = 0.0;
+  double other_seconds_total = 0.0;
+  double step_time_mean = 0.0;
+  double step_time_p50 = 0.0;
+  double step_time_p95 = 0.0;
+  double step_time_max = 0.0;
+  double validation_time_mean = 0.0;
+  double validation_time_p95 = 0.0;
 
   float final_train_loss = 0.0f;
   float final_validation_loss = 0.0f;
@@ -106,6 +232,31 @@ struct TrainReport {
   // Снимок внутренностей модели на последней диагностике.
   nn::ForwardStats final_stats;
 
+  // Расширенная сводка для сравнения архитектур (Tessera metrics).
+  nn::ForwardStats final_train_stats;
+  nn::ForwardStats final_validation_stats;
+  bool has_validation_stats = false;
+  float final_train_accuracy = 0.0f;
+  float final_train_prediction_entropy = 0.0f;
+  float final_train_log_z = 0.0f;
+  float final_validation_accuracy = 0.0f;
+  float final_validation_prediction_entropy = 0.0f;
+  float final_validation_log_z = 0.0f;
+  float train_loss_first = 0.0f;
+  float train_loss_best = 0.0f;
+  int64_t train_loss_best_step = 0;
+  float grad_norm_mean = 0.0f;
+  float grad_norm_max = 0.0f;
+  float grad_norm_final = 0.0f;
+  float update_ratio_mean = 0.0f;
+  float update_ratio_max = 0.0f;
+  float update_ratio_final = 0.0f;
+  int64_t grad_clip_events = 0;
+  int64_t tokens_processed = 0;
+  double steps_per_second = 0.0;
+  double tokens_per_second = 0.0;
+  double approx_total_gflops = 0.0;
+
   double seconds = 0.0;
 };
 
@@ -119,6 +270,15 @@ struct TrainReport {
 float evaluate(nn::Model* model, const data::TokenDataset& dataset,
                int64_t batch, int64_t seq, int64_t max_batches,
                nn::ForwardStats* stats = nullptr);
+
+// Подробный замер проверочной выборки: loss, разброс по батчам,
+// bootstrap-доверительный интервал, top-k/MRR/калибровка, BPB, потери по
+// позициям и по частоте целевых токенов, плюс послойная диагностика.
+// max_batches < 0 означает «все доступные батчи».
+ValidationSummary evaluate_detailed(
+    nn::Model* model, const data::TokenDataset& dataset, int64_t batch,
+    int64_t seq, int64_t max_batches,
+    const std::vector<int32_t>& token_bytes = std::vector<int32_t>());
 
 TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
                   const TrainConfig& config);

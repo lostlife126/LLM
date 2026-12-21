@@ -74,7 +74,9 @@ Tensor gelu_backward(const Tensor& grad_output, const Tensor& input);
 // говорила бы о длине контекста, а не о поведении головы.
 //
 // weights: (матрицы, запросы, ключи) — выход softmax после каузальной маски.
-float attention_entropy(const Tensor& weights, int64_t query_offset);
+// window > 0 ограничивает видимую часть строки скользящим окном.
+float attention_entropy(const Tensor& weights, int64_t query_offset,
+                        int64_t window = 0);
 
 // Доля строго положительных значений. Для вентиля SwiGLU это доля открытых
 // каналов.
@@ -82,6 +84,46 @@ float positive_fraction(const Tensor& input);
 
 // Корень из среднего квадрата — масштаб активаций.
 float root_mean_square(const Tensor& input);
+
+// Максимум модуля и эксцесс (четвёртый стандартизованный момент минус 3).
+// Нужны для контроля выбросов и готовности весов/активаций к квантованию.
+float max_absolute(const Tensor& input);
+float kurtosis(const Tensor& input);
+
+// Доля элементов с модулем больше порога. Для вентилей FFN это доля
+// насыщенных каналов: tanh/sigmoid перестают различать входы.
+float saturated_fraction(const Tensor& input, float threshold);
+
+// Среднее значение всех элементов. Нужно для статистик GDN (alpha/beta).
+float mean_value(const Tensor& input);
+
+// Подробная диагностика матрицы внимания по головам.
+//
+// weights: (батч * головы, запросы, ключи) — выход softmax после маски.
+// heads задаёт, сколько из ведущих матриц относятся к головам одного примера;
+// матрицы идут в порядке (пример, голова).
+struct AttentionDiagnostics {
+  // Средняя по головам нормированная энтропия, а также минимум, максимум и
+  // медиана по головам. Единица — равномерное внимание.
+  float entropy_mean = 0.0f;
+  float entropy_min = 0.0f;
+  float entropy_max = 0.0f;
+  float entropy_median = 0.0f;
+  // Доля голов, у которых средняя нормированная энтропия выше 0.95, то есть
+  // голова почти не выбирает ключи.
+  float dead_head_fraction = 0.0f;
+  // Средняя позиционная дистанция «запрос минус ключ» в токенах.
+  float distance_mean = 0.0f;
+  // Средняя масса внимания на самый первый ключ (позиция 0), когда он виден.
+  float sink_mass = 0.0f;
+  // Средняя масса внимания на ключ, непосредственно предшествующий запросу.
+  float prev_token_mass = 0.0f;
+};
+
+AttentionDiagnostics attention_diagnostics(const Tensor& weights,
+                                           int64_t query_offset,
+                                           int64_t window = 0,
+                                           int64_t heads = 1);
 
 // Каузальная маска на последние две оси (запросы x ключи): позиция запроса не
 // должна видеть ключи из будущего. query_offset — номер первого запроса, он
@@ -104,14 +146,31 @@ Tensor causal_mask(const Tensor& scores, int64_t query_offset);
 // меняет ни максимум, ни сумму — а сумма считается по накопителям, номер
 // которых у элемента зависит только от его индекса, так что укорочение строки
 // не переставляет слагаемые.
-Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset);
+//
+// window > 0 включает скользящее окно (Gemma 2/3): запрос видит не дальше
+// window последних позиций. softcap > 0 применяет tanh-ограничение к оценкам
+// до маски и softmax: softcap * tanh(scores * scale / softcap).
+Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
+                      int64_t window = 0, float softcap = 0.0f);
 
 // Обратный проход слитой цепочки. Маска в нём не участвует: на закрытых
 // позициях выход нулевой, а производная softmax пропорциональна выходу,
 // поэтому там и так получается нуль.
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                float scale, int64_t query_offset);
+// Полная версия: учитывает окно/softcap. scores нужен только при softcap > 0 —
+// по нему считается производная tanh.
+Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
+                               const Tensor& scores, float scale,
+                               int64_t query_offset, int64_t window,
+                               float softcap);
 Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset);
+
+// Мягкое ограничение через tanh: cap * tanh(x / cap). Нужно для выходных
+// логитов Gemma 2 (и на случай, если у Gemma 3 оно включено конфигом).
+Tensor tanh_softcap(const Tensor& input, float cap);
+Tensor tanh_softcap_backward(const Tensor& grad_output, const Tensor& input,
+                             float cap);
 
 }  // namespace ops
 }  // namespace llm

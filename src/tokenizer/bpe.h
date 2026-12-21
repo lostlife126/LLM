@@ -61,6 +61,11 @@ class Bpe {
   // Читаемое представление токена для отладки и вывода словаря.
   std::string token_debug_string(int32_t id) const;
 
+  // Пара слияния с данным рангом — для экспорта словаря в другие форматы
+  // (например, GGUF): ранг 0 — первое слияние, его результат — токен
+  // kFirstMergeToken + rank.
+  void merge_pair(int32_t rank, int32_t* left, int32_t* right) const;
+
   void save(const std::string& path) const;
   static Bpe load(const std::string& path);
 

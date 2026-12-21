@@ -1,0 +1,815 @@
+# IDEAS.md — планы, разбор архитектур и собственные идеи механизмов
+
+Дата: 21.12.2026. Документ дополняет `PLAN.md` и
+`results/tessera_progress/README.md`: здесь собраны решения по протоколу,
+очередь экспериментов на 2000 шагов, разбор открытых архитектур и подробные
+инженерные/научные идеи (включая код-уровень).
+
+## 0. Зафиксированные решения от 21.12.2026
+
+1. **Остаёмся на протоколе 2000 шагов.** `16_protocol_steps4000_wide_hd64`
+   остаётся в архиве как отдельный результат, но новые сравнения идут только
+   на 2000 шагах (TinyShakespeare, vocab 1024, batch 16, seq 64, dropout 0,
+   `eval_batches=8`, Release AVX2, 4 потока, сиды `1234–1238`).
+2. **Детали Gemma:** отдельно проверяем только **GeGLU** (главное
+   архитектурное отличие от SwiGLU, на wide-кандидате не проверялось).
+   `scale_embeddings`, Gemma-RMSNorm `(1+w)`, окно 16→32, полный RoPE на
+   глобальном слое и softcap по отдельности сейчас не гоняем: на 2000 шагах
+   шум ±0.01, часть механизмов уже проверялась на компакте. При необходимости
+   они проверяются одним бандлом `gemma-align`.
+3. **Распределение бюджета при ~1.54M параметров — пробуем.** Приоритет:
+   `lr` 4e-4/5e-4 и `weight_decay`, глубина против ширины (8/4 слоя против
+   6), GQA/head-аллокация, shared-KV в wide, wide-версия `tessera_hybrid`,
+   GeGLU. Скрининг — 2–3 сида, приёмка — 5 сидов.
+4. **Полная валидация** (`eval_batches=-1`) — только для финалистов и
+   итоговой сверки с Gemma; для скрининга используем основной протокол с
+   8 батчами (ранжирование сохраняется, быстрее в ~1.35×).
+5. **Инженерные хвосты отложены:** chunked WY-скан GDN — если `tessera_hybrid`
+   станет главным кандидатом; векторизованный/блочный banded-attention — под
+   цель скорости/длинного контекста; `seq 256/512/1024` — отдельный протокол.
+
+## 1. Очередь экспериментов на 2000 шагов (бюджет ~1.54M)
+
+Все эксперименты — отдельные каталоги в `results/tessera_progress/`, со своим
+`experiment.md`, `experiment.json`, чекпоинтами и метриками; ничего не
+перезаписывается. Родитель по умолчанию — `13_protocol_clip5_wide_hd64`
+(3.58885 ± 0.00234, `grad_clip=5.0`, `lr=3e-4`, 2000 шагов, 5 сидов).
+
+| № | эксперимент | что меняем | как задаётся | статус / приоритет |
+|---|---|---|---|---|
+| 17 | `17_budget_lr4e4_wide_hd64` | `lr=4e-4` | `run_stage.ps1 -GradClip 5.0 -Lr 0.0004` | **готово (5/5)**: 3.49549 ± 0.00708 (Δ −0.0934 к `13`, 5/5; clip ~0%, best_step 2000) |
+| 18 | `18_budget_lr5e4_wide_hd64` | `lr=5e-4` | то же с `-Lr 0.0005` | **запущен** (скрининг 1234–1235), родитель `17` |
+| 19 | `19_budget_wd_wide_hd64` | `weight_decay` 0.05 / 0.2 | нужен env `LLM_WEIGHT_DECAY` + `-WeightDecay` | средний |
+| 20 | `20_budget_8l_wide_hd64` / `_4l` | глубина 8 / 4 слоя при ~1.54M | новый пресет/-override с пересборкой layer-массивов | высокий |
+| 21 | `21_budget_gqa_wide_hd64` | `n_kv_heads` 2→4 (MHA), head-аллокация | override `n_kv_heads=4` (проверить парсер) | средний/высокий |
+| 22 | `22_budget_wide_shared` | shared-KV в wide-бюджете | новый пресет `tessera_wide_shared` | средний |
+| 23 | `23_budget_wide_hybrid` | wide-версия `tessera_hybrid` (GDN 3:1) | новый пресет/массивы `layer_linear_attention` | средний, после 20–21 |
+| 24 | `24_geglu_wide_hd64` | `ffn=geglu` vs SwiGLU | override `ffn=geglu` (проверить парсер) | средний, дешёвая абляция |
+| 25 | `25_gemma_align_wide_hd64` | бандл: `scale_embeddings`, Gemma-RMSNorm, window 32, полный RoPE global | новый пресет/бандл-override | низкий, только если GeGLU/бюджет не дадут |
+
+Правила постановки: скрининг 2–3 сида (1234–1235/1236), затем добор до 5;
+метрики — `val loss` mean ± std, ppl/acc/top-5/MRR/BPB/ctx gain, `best_step`,
+`grad_norm`/clip/update_ratio; полная валидация — только для финалиста.
+
+### 1.1. Код-уровень для бюджета и конфигов (мои мысли)
+
+- **Overrides и layer-массивы.** `ModelConfig::by_name` умеет скалярные
+  override, но `layer_sliding`, `layer_rope_theta`, `layer_partial_rope_dim`,
+  `layer_kv_sources`, `layer_linear_attention` — векторы фиксированной длины.
+  При override `n_layers`/`d_model` их нужно пересобирать/валидировать, иначе
+  `validate()` упадёт. План: (а) для экспериментов 20–23 завести явные
+  именованные/временные пресеты в `src/nn/config.cpp` с корректными
+  массивами; (б) отдельным рефакторингом — хелпер
+  `rebuild_layer_schedules()` в `ModelConfig` + тесты на override `n_layers`;
+  (в) проверить `parameter_count()` и `validate()` тестом
+  `Model.TesseraPresetsAreConsistentAndRun`.
+- **Weight decay / протокол.** Добавить `LLM_WEIGHT_DECAY` в env-парсер
+  `apps/train.cpp` (рядом с `LLM_GRAD_CLIP`, `LLM_LR`, ...), параметр
+  `-WeightDecay` в `results/tessera_progress/run_stage.ps1` и колонку
+  `weight_decay` в `make_summary.ps1`/`metrics.json` (поле `training` уже
+  есть). Тест: env-значение попадает в `metrics.json`, дефолт 0.1 не меняется.
+- **Автоподбор конфигурации под бюджет.** Небольшая утилита/тест перебирает
+  `d_model`, `ffn_hidden`, `n_layers`, `n_heads`, `head_dim_override` и
+  печатает `parameter_count()`; цель — 1 535 878 ± 1%. Это ускорит выбор
+  кандидатов 20–21 без ручного счёта.
+- **Проверка wide-hybrid.** Для 23 нужны: корректный
+  `layer_linear_attention` длины `n_layers` (обычно 3 GDN + 1 attention или
+  7:1), проверка `validate()` (QK-норма/`v_norm=false` для full-attention),
+  тесты `TesseraForwardMatchesKvCache` (уже покрывает `tessera_hybrid`) и
+  `Infer.CacheAllocatesOnlyNeededKvBuffers` с обновлёнными байтами KV для
+  нового пресета. GDN-слои не должны резервировать KV-буфер.
+
+## 2. Разбор открытых архитектур: Mistral, DeepSeek и другие
+
+Изучать стоит **механизмы**, а не только имена: большинство открытых моделей —
+dense LLaMA-подобные (RMSNorm + RoPE + SwiGLU + GQA), они полезны рецептами
+обучения/данными, а не новой архитектурой.
+
+### 2.1. DeepSeek (V2/V3/R1/V3.2)
+
+- **MLA (Multi-head Latent Attention):** K/V сжимаются в низкоранговый
+  латент `c_kv` (rank r), затем проецируются в головы; decoupled RoPE для
+  позиционной компоненты. Прямо относится к нашей линии памяти: KV-кэш
+  хранит латент вместо полных K/V, экономия памяти при сохранении качества.
+- **DeepSeekMoE:** fine-grained эксперты (много маленьких) + общий shared
+  expert; top-k роутинг; aux-loss-free балансировка (смещение к логитам
+  роутера по знаку ошибки загрузки). Альтернатива dense FFN при фиксированном
+  compute.
+- **MTP (Multi-Token Prediction):** дополнительные головы предсказывают
+  токены t+2, t+3... из скрытого состояния; дешёвый aux-loss, ускоряет
+  декодирование, может улучшать представления.
+- **NSA/DSA (Native/DeepSeek Sparse Attention):** разреженное внимание для
+  длинного контекста; пока отложить до long-context этапа.
+
+### 2.2. Mistral
+
+- Mistral 7B: GQA + sliding-window attention (4096 в v0.1), SwiGLU, RMSNorm,
+  RoPE; у нас SWA уже реализовано через `sliding_window`/`layer_sliding`.
+- Mixtral 8x7B/8x22B: sparse top-2 MoE; интересен роутинг/балансировка (тот
+  же класс, что DeepSeekMoE).
+- Codestral Mamba / Mamba-ветка: SSM-альтернатива вниманию.
+
+### 2.3. Другие открытые/бесплатные семейства
+
+- **Llama 2/3/4:** в основном та же dense-схема (Llama 4 — MoE);
+  полезны рецепты и данные.
+- **Qwen2/2.5/3/3.5:** уже в референсе; Qwen3.5 использует Gated DeltaNet —
+  у нас это `tessera_hybrid`.
+- **Gemma 2/3/4:** уже в референсе; механизмы (sandwich, softcap, QK-norm,
+  GeGLU, shared KV, PLE) частично перенесены/отклонены.
+- **Phi-3/4, SmolLM2/3, OLMo/OLMo 2/OLMoE, Falcon/Falcon-H1, Yi, GLM-4/4.5,
+  MiniCPM, InternLM2/3, Granite, Nemotron, Kimi K2/Moonlight (MoE + Muon),
+  MiniMax, Apple OpenELM/MobileLLM, BitNet b1.58 (тернарные веса), T5/UL2
+  (encoder-decoder), диффузионные LM (LLaDA/Mercury).** Большинство — та же
+  dense-схема; выделяются OLMo (полностью открытые данные/код), MoE-семейства,
+  SSM/гибриды, BitNet (квантование) и диффузионные LM.
+- **Альтернативные последовательностные механизмы:** Mamba/Mamba-2, RWKV-7,
+  RetNet, Jamba/Zamba/Bamba, Gated DeltaNet (уже используем), Hymba.
+
+### 2.4. Что и как переносить в наш код (план)
+
+1. **MLA (первый приоритет по механизмам).** В `ModelConfig` добавить
+   `mla_kv_rank` (например, 16/32), опционально `mla_q_rank`,
+   `mla_rope_dim`. В `Attention` (или отдельный `MlaAttention` в `model.cpp`)
+   заменить `key_`/`value_` на проекции `down_kv` (d_model → r) и `up_k`/`up_v`
+   (r → n_kv_heads*head_dim); decoupled RoPE применять к отдельной
+   позиционной части. В `KvCache` хранить латент `(batch, seq, r)` и
+   rope-часть вместо K/V полной размерности; пересчитать `kv_bytes()` и
+   `metrics.json`. Тесты: `GradThroughAttentionShapedChain`/новый gradcheck
+   MLA, `TesseraForwardMatchesKvCache` (полный проход vs пошаговый),
+   `Infer.CacheAllocatesOnlyNeededKvBuffers`. Сравнение на 2000 шагах:
+   MLA vs GQA vs shared-KV при равных параметрах/памяти.
+2. **DeepSeekMoE (после MLA или параллельно).** Новый модуль
+   `MoEFeedForward` в `src/nn/model.*`: роутер `Linear(d_model, n_experts)`,
+   top-k (k=2), отдельный shared expert; выход — сумма вкладов с весами
+   softmax; опционально aux-loss-free bias-коррекция загрузки. В
+   `ModelConfig`: `n_experts`, `top_k`, `shared_experts`,
+   `moe_aux_loss_coef`/`moe_balance`. Тесты: градиенты роутера (straight
+   параметры), детерминизм, отсутствие NaN при малом батче, проверка
+   распределения экспертов. На 1.54M параметров: 4 эксперта top-2 + shared
+   (маленькие FFN) vs dense; риск коллапса роутера — логировать загрузку.
+3. **MTP.** Новый aux-голова(ы) `mtp_head` над скрытым состоянием (для
+   t+2); в `TrainConfig` — `mtp_weight`, число шагов; в `trainer.cpp` —
+   дополнительный CE-loss и отдельные поля в `metrics.json`; чекпоинт —
+   аккуратно с совместимостью (v10/v11, старые читаются). Тесты: форма
+   выхода/градиент, эквивалентность при `mtp_weight=0`. Плюс: почти без
+   параметров и кода.
+4. **Mistral SWA/MoE:** SWA уже есть (`sliding_window`, `layer_sliding`);
+   Mixtral = top-2 MoE (тот же модуль, что DeepSeekMoE, без shared).
+5. **SSM/гибриды:** Gated DeltaNet уже в `tessera_hybrid`; следующие шаги —
+   соотношение GDN:attention (3:1 vs 7:1), опционально Mamba-2-подобный слой.
+6. **Sparse/long-context:** после стабилизации 2000-шагового качества —
+   attention sinks / блочно-разреженное внимание / ring KV.
+
+Перед любым «новым» механизмом — проверка prior art (MLA, MoE, MTP и
+гибриды уже существуют; нам нужны либо перенос, либо честно новая комбинация).
+
+## 3. Творческие идеи: механизмы, которых (почти) нет в LLM сегодня
+
+Ниже 7 направлений; часть пересекается с известными работами (fast weights/TTT,
+VSA, adaptive compute, NTM), поэтому новизна — в конкретной комбинации.
+Для каждой идеи: суть → отличие → как встроить в код → тест → риски.
+
+### 3.1. Событийная консолидация памяти (surprise-gated event memory)
+
+- **Суть:** запись в низкоранговую память происходит не каждый токен, а при
+  событии: высокое удивление (`-log p(token)`), энтропия или расхождение
+  предсказаний; затем фоновая стадия сжимает/консолидирует близкие записи;
+  чтение — content-addressed по ключам.
+- **Отличие:** Gated DeltaNet/TTT обновляют состояние на каждом шаге; здесь
+  событийный триггер + двухвременная консолидация (быстрая эпизодическая +
+  медленная семантическая память).
+- **Код:** новый модуль `src/nn/event_memory.*` (или `ops/event_memory.*`):
+  состояние `(batch, slots, key_dim, value_dim)`, low-rank `W_k/W_v/W_q`,
+  гейт `g = sigmoid(a * (surprise - threshold))`, правило записи с
+  забыванием/стиранием, периодическая консолидация (порог по usage/косинусу,
+  straight-through/stop-grad на границах). Surprise берётся из уже
+  посчитанных логитов (detach, чтобы не ломать основной CE); backward — по
+  чтению и взвешенной записи, при необходимости truncated BPTT.
+- **Проверка:** ассоциативный recall/needle-in-haystack на длинном контексте,
+  метрики recall vs длина/байты памяти/скорость; сравнение с GDN и обычным
+  attention при равном бюджете. Риски: нестабильность гейта, коллапс памяти.
+- **Ожидание:** выигрыш там, где важна долговременная память без роста KV.
+
+### 3.2. Межслойная шина памяти (cross-layer memory bus)
+
+- **Суть:** ранние слои складывают сжатые представления токенов (rank r) в
+  общий банк; поздние слои достают их обучаемыми запросами (cross-attention к
+  банку), а не только к K/V своего слоя.
+- **Отличие:** обычный Transformer переиспользует признаки только через
+  глубину; shared-KV шарит K/V между слоями, но не даёт «вернуться» к
+  ранним признакам и не хранит сжатые семантические представления.
+- **Код:** `CrossLayerMemory` в `model.cpp`: в `Block::forward` после
+  нескольких ранних слоёв писать `W_write(h)` в буфер `(batch, seq, r)`;
+  поздние слои делают `memory_attn = AttentionLike(q=W_q(h), k=bank,
+  v=bank)` с маленькой головой и residual-гейтом; всё на существующих
+  `autograd::matmul`/`masked_softmax`. На инференсе — расширить `KvCache`
+  полем bank (или отдельный буфер), потом сравнить full vs step.
+- **Проверка:** head-to-head с `tessera_wide_hd64` на 2000 шагах (малый
+  overhead параметров), синтетика на композицию/копирование; мерить
+  качество/память/скорость. Риски: банк превращается в дубликат внимания.
+- **Ожидание:** дешёвая композиционность и лучшее использование ранних
+  признаков.
+
+### 3.3. Фазовое/интерференционное внимание (phasor attention)
+
+- **Суть:** Q/K несут обучаемые фазы/частоты; агрегация — комплексная
+  интерференция (поворот + сумма), а не только softmax-взвешивание;
+  амплитуда/фаза позволяют кодировать связывание «сущность–роль».
+- **Отличие:** RoPE вращает пары, но attention остаётся вещественным
+  dot-product+softmax; здесь фаза — часть механизма смешивания и
+  интерференции.
+- **Код:** `src/ops/phasor_attention.h/.cpp` + autograd-обёртка: хранить
+  пары `(re, im)` для q/k/v или вещественные 2D-блоки; обучаемые частоты
+  `theta[h, d]`; скор — `Re(<q, conj(k)>)` или сумма модулей интерференции
+  по головам; softmax по модулю/фазе (варианты), backward через комплексные
+  производные. Тест gradcheck, эквивариантность к сдвигу фазы, затем
+  маленькая LM-голова.
+- **Проверка:** ассоциативный recall, copy/permutation, systematic
+  generalization; сравнение с RoPE-вниманием на равных параметрах. Риски:
+  устойчивость, скорость, сложность backward.
+- **Ожидание:** ниша — задачи связывания и обобщения на длину, не обязательно
+  общий LM-loss.
+
+### 3.4. Ветвящееся латентное планирование (latent what-if branching)
+
+- **Суть:** на токен/сегмент порождаются K латентных гипотез-ветвей; они
+  дешёво проходят общие слои с cross-branch attention и сливаются обучаемым
+  арбитром. Модель «пробует» несколько продолжений в латентном пространстве,
+  не генерируя токены.
+- **Отличие:** MTP предсказывает несколько токенов, MoE маршрутизирует
+  экспертов, а здесь — ветвление траектории вычислений с последующей
+  консолидацией.
+- **Код:** в `Block`/`Model` добавить `n_branches` (2–4): расширить batch/ось
+  токенов, прогнать общий блок, сделать cross-branch mixing (маленькое
+  внимание между ветвями), арбитр `softmax(gate(h))` по ветвям и сумму;
+  auxiliary loss на диверсити/согласованность (не коллапсировать в одну
+  ветвь). Тесты формы/градиенты; память растёт в K раз — ограничить
+  ветвление одним блоком/слоем.
+- **Проверка:** алгоритмические/планировочные задачи, многошаговая
+  согласованность; сравнение с обычным блоком при равных параметрах.
+  Риски: compute ×K, коллапс ветвей, шум градиента.
+- **Ожидание:** качество на задачах с планированием/неоднозначностью.
+
+### 3.5. Динамическая иерархическая сегментация внутри модели
+
+- **Суть:** вместо фиксированных токенов модель учится split/merge-гейтами
+  строить сегменты (токен → фраза → абзац) и считать внимание на выбранной
+  гранулярности с обратимым пулингом.
+- **Отличие:** byte/token-level LM и фиксированные патчи (ViT/BLT) не имеют
+  обучаемых обратимых границ внутри причинного прохода; здесь границы
+  выбираются по содержанию и могут менять гранулярность.
+- **Код:** `SegmentPooler` источник `(batch, seq, d)`: boundary-логиты из
+  соседних скрытых состояний (`MLP([h_t, h_{t+1}])`), soft/straight-through
+  пулинг в сегменты (среднее/внимание), иерархия из 2 уровней, обратный
+  unpolling для residual; внимание — по сегментам/токенам. Сначала —
+  обучение на фиксированной длине 64, потом 256; тесты на причинность
+  (нельзя смотреть в будущее) и permutation/длину.
+- **Проверка:** длинный контекст, retrieval, шум/опечатки; метрики
+  качество/скорость/память. Риски: дискретные границы, сложность backward,
+  нестабильность на малых данных.
+- **Ожидание:** эффективность на длинных последовательностях (меньше
+  токенов после пулинга), потенциально лучше перенос на шум.
+
+### 3.6. Гиперсеть «контекст → low-rank веса» (context-to-weights)
+
+- **Суть:** маленькая гиперсеть превращает сжатый контекст (префикс/документ)
+  в low-rank поправки `A_l, B_l` к весам блоков **во время forward**, без
+  fine-tune и тест-тайм градиентов; адаптация под документ/задачу.
+- **Отличие:** LoRA/адаптеры обучаются офлайн, fast weights/TTT обновляют
+  веса градиентом; здесь low-rank дельты генерируются гиперсетью из
+  контекста за один проход.
+- **Код:** `ContextHyperNet` (2–3 слоя MLP/attention over summary) →
+  для каждого целевого Linear (`q/k/v/o/ffn`) генерировать `A_l (r×d)`,
+  `B_l (d×r)`; в `Linear::forward` добавить ветку
+  `y = x W^T + scale * (x B^T) A^T` (или применять к выбранным слоям);
+  контекст-саммари — пул/рекуррентное состояние предыдущего сегмента.
+  Тесты: градиенты по гиперсети/контексту, inference-кэш саммари, отсутствие
+  утечки будущего (causal).
+- **Проверка:** длинные документы, следование инструкциям/стилю, адаптация
+  к новому сегменту; сравнение с обычным attention при равных параметрах.
+  Риски: нестабильность, вырождение в обычное внимание/константу, стоимость
+  генерации дельт на сегмент.
+- **Ожидание:** ниша — адаптация под контекст без роста KV.
+
+### 3.7. Дифференцируемая регистровая машина (soft register file)
+
+- **Суть:** небольшой набор регистров обновляется выбранными через
+  Gumbel/straight-through операциями (`copy`, `add`, `compare`, `swap`),
+  встроенными в блок трансформера; регистры доступны следующим слоям.
+- **Отличие:** NTM/DNC существуют, но здесь минимальный набор операций и
+  современный блок-трансформер с обучаемым выбором операций; фокус на
+  алгоритмическом обобщении при крошечных параметрах.
+- **Код:** `RegisterFile` в `model.cpp`/`ops/register.*`: R регистров
+  `(batch, R, d)`, MLP выдаёт логиты операций и индексы (Gumbel-softmax),
+  мягкое исполнение операций (взвешенная сумма результатов), запись в
+  регистры с гейтом; чтение — cross-attention/конкатенация. Тесты:
+  причинность, градиенты через soft-операции, детерминизм inference.
+- **Проверка:** copy, сортировка, арифметика на маленьких синтетических
+  задачах; сравнение с обычным трансформером на тех же данных. Риски:
+  дискретные градиенты, хрупкость, взрыв сложности.
+- **Ожидание:** алгоритмическое обобщение/точные вычисления, не общий LM.
+
+### 3.8. Что проверить до запуска любой из идей
+
+- Патентно-литературный обзор (MLA/TTT/Titans, VSA/HRR, NTM/DNC, MoE,
+  MTP, adaptive compute, BLT/иерархическая токенизация уже существуют).
+- Минимальный прототип на синтетической задаче (unit-тест + gradcheck) до
+  обучения LM.
+- Критерий успеха: не «стало интересно», а измеримое преимущество на
+  согласованном протоколе (2000 шагов или synthetic benchmark) при
+  сопоставимых параметрах/FLOPs/памяти.
+
+## 4. Код-улучшения общего характера (без новых механизмов)
+
+- **Оценка/данные:** `eval_checkpoint` уже есть; для финалистов — полная
+  валидация и опционально второй корпус; в `metrics.json` сохранять
+  `eval_batches`, `weight_decay`, `steps`, `lr`.
+- **Бенчмарки:** `results/tessera_progress/engineering/README.md` — хранить
+  все замеры (включая negative results); для сравнения скорости делать
+  повторные замеры на одной загрузке машины, т.к. разброс 5–15%.
+- **Banded-attention:** вместо скалярного fused-цикла (не дал ускорения)
+  попробовать блочные срезы `Q_block × K_band` с вызовом существующего
+  оптимизированного GEMM и `masked_softmax`; `query_offset` для блока
+  сдвигать на `q0 - k0`; склеивать выходы `cat`; применять только при
+  `stats == nullptr` или собирать диагностику из блоков. Тест на совпадение
+  с полным путём (допуск 1e-5) и бенчмарк `wide_hd64` 200 шагов.
+- **Chunked GDN:** WY-скан по блокам (chunk 16/32) с параллельным
+  вычислением внутри блока и последовательным переносом состояния между
+  блоками; backward через сохранённые состояния/чекпойнты; тест
+  `Nn.GradGatedDeltaNet` + сравнение с текущим `ops/gdn.cpp`; включать
+  только если `tessera_hybrid` станет основным кандидатом.
+- **Тесты/сборка:** после любых правок конфигов/модели — Debug `ctest` 34/34,
+  затем Release AVX2 `train.exe`; новые пресеты — с `static_assert`/тестами
+  на `parameter_count`, валидацию и KV-cache.
+
+## 5. Что НЕ делаем сейчас
+
+- Не запускаем 4000/8000-шаговые прогоны (до отдельного решения).
+- Не гоним полную валидацию на каждый скрининг (только финалисты).
+- Не трогаем `results/reference_5seeds/` (заморожен).
+- Не начинаем chunked GDN / banded / long-context, пока не закроем бюджет
+  архитектуры на 2000 шагах (если только hybrid не станет главным кандидатом).
+
+## 6. Предложение 21.12.2026: расширенный референс Mistral/DeepSeek
+
+**Уточнение от 21.12.2026:** для Mistral главная цель — не большой
+extended-референс, а **проверка правильности нашей реализации Mistral
+загрузкой реальных весов** (маленькая модель: `Ministral 3B` 3B, при
+недоступности — `Mistral-7B-v0.3` 7.3B, `MistralForCausalLM`, Apache 2.0)
+и проверка, что модель работает (forward/generate). Extended-референс
+Mistral/DeepSeek — вторичная цель.
+
+**Решение от 21.12.2026 (память ограничена):** запускаем **Q4-версию без
+перевода в f32** — через `gguf_generate`/`GgufGemmaRunner` (mmap +
+поквантованный `matvec`, без `.llmw` во float32). Выбранный файл:
+`out/models/Ministral-3b-instruct.Q4_K_M.gguf` (~1.997 ГБ,
+`QuantFactory/Ministral-3b-instruct-GGUF`, старый Ministral 3B 2024:
+`general.architecture="llama"`, `tokenizer.ggml.model="llama"`
+(SentencePiece), 14 слоёв, hidden 4096, 32 головы / 8 KV, vocab 32000,
+`rope_theta=10000`, `output.weight` отдельно → `tie_embeddings=false`).
+
+Что уже сделано в коде под этот путь:
+- `src/serialize/gguf_import.cpp`: `read_gguf_config` принимает
+  `general.architecture="llama"` (Llama/Mistral): `kRmsNorm`, `SwiGlu`,
+  `scale_embeddings=false`, `qk_norm=false`, `attention_bias/mlp_bias=false`
+  (по отсутствию тензоров), `tie_embeddings` по наличию `output.weight`;
+- `src/infer/gguf_runner.cpp`: для `general.architecture="llama"` добавлен
+  `apply_rope_pairs_ext` — RoPE по соседним парам `(2p, 2p+1)`
+  (`LLAMA_ROPE_TYPE_NORM`; в GGUF Q/K уже переставлены конвертером llama.cpp),
+  а не по половинкам, как у Gemma/Qwen; квантованный проход поддерживает
+  `Q4_K`/`Q6_K`/`Q5_K`/`Q8_K`/`Q4_0`/`Q8_0` и др. без f32-копии;
+- Debug и Release цели `gguf_info`/`gguf_generate` собраны;
+- добавлен тест `GgufImport.ReadsLlamaMistralConfig` (синтетический GGUF
+  `general.architecture="llama"`: проверяет `kRmsNorm`, `SwiGlu`,
+  `scale_embeddings=false`, отсутствие bias/QK-нормы, `tie_embeddings=false`,
+  `head_dim`, `rope_theta`), проходит (`GgufImport` 10/10).
+
+### Проверка Q4 Ministral 3B (выполнено 21.12.2026)
+
+- **Файл:** `out/models/Ministral-3b-instruct.Q4_K_M.gguf`, 1 997 337 472
+  байт; SHA-256 `88d665cbee7f074f3b283c64d0ea5c356c5d923d635c9ab65d5c17329d41f734`
+  совпал с LFS-хэшем HF.
+- **`gguf_info`:** `general.architecture="llama"`, 14 слоёв, context 131072,
+  embedding 4096, feed_forward 14336, heads 32 / KV 8, rope.freq_base 10000,
+  rms_eps 1e-5, vocab 32000, 129 тензоров: `Q4_K` / `Q6_K` / `F32`;
+  `tokenizer.ggml.model="llama"` (SentencePiece), bos=1, eos=2.
+- **`gguf_generate --raw --threads 4`** (жадный выбор, окно 256, 12 токенов):
+  форма `vocab=32000 d_model=4096 layers=14 heads=32/8 head_dim=128
+  ffn=14336 ctx=256 norm=rms/pre pos=rope ffn_kind=swiglu untied
+  params=3315716096`; вес **1 997 337 472 байт (mmap, без float32)**; KV-кэш
+  28.0 МБ; затравка `"The capital of France is"` → 6 токенов.
+  Ответ: **`located in the heart of the French Capital of France, France`**
+  (осмысленное продолжение, жадный выбор даёт повторы — нормально для
+  temperature=0).
+- **Время:** затравка 6 ток. — 32.4 с (0.18 ток/с), генерация 12 ток. —
+  28.1 с (2339 мс/ток, 0.43 ток/с), всего 60.5 с. Медленно, потому что
+  `GgufGemmaRunner` — скалярный построчный `matvec` с деквантом на лету, а
+  не оптимизированный AVX2 GEMM; для проверки правильности это не важно,
+  для скорости — отдельная задача.
+- **Вывод:** реализация Mistral/Llama в нашем `ModelConfig`/GGUF-пути
+  корректна: реальные веса загружаются, конфиг и форма совпадают, модель
+  выдаёт связный текст. Запуск идёт **без перевода в f32 и без `.llmw`**,
+  вписывается в ограниченную память. Логи: `out/models/gguf_info.log`,
+  `out/models/ministral_smoke.log` (копии —
+  `results/tessera_progress/mistral_q4/`).
+
+HF-путь (`import_hf` с sharded safetensors) остаётся необязательным: он
+требует перевода в float32 (~12 ГБ для 3B) и при нехватке памяти не
+используется.
+
+Статус: обсуждается с пользователем. Существующий `results/reference_5seeds/`
+не трогаем; для новых архитектур заводим отдельный замороженный набор
+`results/reference_extended_5seeds/` (тот же основной протокол 2000 шагов,
+5 сидов `1234–1238`, Release AVX2).
+
+- **Состав (предложение):**
+  - `mistral_dense` — Mistral-стиль: RMSNorm, SwiGLU, RoPE, GQA, sliding
+    window (все/часть слоёв), `qk_norm=false`; масштабы ~0.26M, ~0.87M,
+    ~1.54M для сравнения с существующими бюджетами;
+  - `mixtral_moe` — top-2 MoE (4/8 экспертов) поверх Mistral-стиля;
+  - `deepseek_mla` — DeepSeek-стиль с MLA (низкоранговый латент K/V +
+    decoupled RoPE), ~0.26M и ~1.54M;
+  - `deepseek_moe` — DeepSeekMoE: fine-grained эксперты + shared expert,
+    aux-loss-free балансировка; опционально `deepseek_v3_lite` = MLA + MoE;
+  - MTP — как вспомогательный aux-loss вариант, не отдельный пресет.
+- **Этапы:** (1) Mistral dense — почти всё есть в `ModelConfig`/`Model`
+  (новые пресеты + тесты + 5 seeds); (2) MLA — новые проекции и латентный
+  `KvCache`, тесты gradcheck/cache/`kv_bytes`; (3) Mixtral/DeepSeekMoE —
+  роутер, shared expert, балансировка, тесты; (4) MTP; (5) заморозка
+  extended reference, README/сводка, обновление docs.
+- **Честность:** это маленькие синтетические пресеты (1024 vocab, seq 64,
+  d_model/FFN под ~0.26–1.54M), а не реальные веса Mistral/DeepSeek;
+  отличия от оригинальных архитектур и уровень точности фиксируем в
+  `results/reference_extended_5seeds/README.md`.
+- **Код-заметки:** Mistral — пресеты в `src/nn/config.cpp`, тесты
+  `Model.TesseraPresets...`/`ForwardMatchesKvCache`; MLA — поля
+  `mla_kv_rank`/`mla_rope_dim` в `ModelConfig`, проекции в `Attention`,
+  латент в `KvCache`, обратная совместимость чекпоинтов; MoE — новый
+  `MoEFeedForward`, поля `n_experts/top_k/shared_experts`, логирование
+  загрузки экспертов; MTP — `mtp_weight` в `TrainConfig` и aux-голова.
+- **Реальные модели Mistral (ориентир, по Mistral Docs/HF на 2026):** это не
+  одна модель, а несколько архитектурных классов: плотные decoder-only
+  трансформеры (Mistral 7B v0.1/v0.2/v0.3, Mistral NeMo 12B, Mistral Small
+  3/3.1/3.2/4, Codestral 22B/25.01, Mathstral 7B, Magistral Small, Devstral
+  Small, Ministral 3B/8B/14B), разреженные MoE (Mixtral 8x7B — top-2 из 8
+  экспертов, 46.7B total/12.9B active; Mixtral 8x22B — 141B/39B; новые
+  Mistral 5 Nano/Flash по docs — open-weight MoE), SSM/Mamba (Codestral
+  Mamba 7B), мультимодальные (Pixtral 12B/Large, Ministral 3 с vision),
+  аудио (Voxtral), OCR/embeddings/moderation/time-series (Timestral,
+  Crashstral). Крупные/коммерческие Mistral Medium/Large и часть новых
+  моделей могут быть API-only или под research-лицензией; на платформе
+  Mistral также хостятся чужие модели (DeepSeek, GLM) — это не Mistral
+  architecture. Для нашего текстового референса достаточно двух классов:
+  `mistral_dense` (аналог Mistral 7B/Small/NeMo) и `mixtral_moe` (top-2);
+  Mamba/мультимодальность — отдельные ветки, не обязательные для TinyShakespeare.
+
+## 7. DeepSeek MLA: реализовано (21.12.2026)
+
+Первый этап DeepSeek-референса — `deepseek_mla` (dense MLA без MoE).
+
+- **Конфиг** (`src/nn/config.h/.cpp`): добавлены `mla_kv_rank` и
+  `mla_rope_dim` (+ `uses_mla()`, override-ключи `mla_kv_rank`/
+  `mla_rope_dim`). Валидация MLA требует: `mla_kv_rank>0`, чётный
+  `mla_rope_dim>0`, `mla_rope_dim <= head_dim`, `n_kv_heads == n_heads`,
+  RoPE, обычный RMSNorm, SwiGLU, pre-norm, без bias/QK-нормы/V-нормы/
+  output gate/shared-KV/rope_scaling/partial_rope/sliding window/Qwen3.5/
+  Gemma4-механизмов.
+- **Пресет `deepseek_mla`**: `vocab=1024, d_model=128, n_layers=6,
+  n_heads=4, n_kv_heads=4, head_dim=64, ffn_hidden=385, mla_kv_rank=16,
+  mla_rope_dim=16, rope_theta=10000, tied embeddings` → **1 535 968
+  параметров** (паритет с `gemma3` 1 535 872 / `tessera_wide_hd64`
+  1 535 878). Имя доступно в `ModelConfig::by_name` и `train`.
+- **`Attention`** (`src/nn/model.h/.cpp`): отдельная ветка `forward_mla`:
+  - Q nope: `query_` → `n_heads * head_dim`; Q rope: `mla_q_rope_` →
+    `n_heads * mla_rope_dim` (RoPE по головам);
+  - KV: `mla_kv_down_` (`d_model → rank`) → RMSNorm (`mla_kv_norm_`) →
+    `mla_k_up_` и `mla_v_up_` (`rank → n_heads * head_dim`);
+  - K rope: `mla_k_rope_` (`d_model → mla_rope_dim`) общий на токен,
+    RoPE, broadcast на головы;
+  - scores = `q_nope·k_nope + q_rope·k_rope`, scale по умолчанию
+    `1/sqrt(head_dim + mla_rope_dim)`, causal `masked_softmax`, output
+    projection; `key_`/`value_` для MLA не создаются.
+- **`KvCache`** (`src/nn/kv_cache.h/.cpp`): для MLA-слоёв хранит только
+  латент `(batch, capacity, rank)` и общий `k_rope`
+  `(batch, capacity, mla_rope_dim)`; новый `append_mla`, `kv_bytes()`
+  учитывает только эти буферы; для `deepseek_mla` (batch=1, ctx=64) —
+  **49 152 байта** (6 × 64 × (16+16) × 4) вместо полного K/V.
+- **Чекпоинт:** формат поднят до **v11** (пишутся `mla_kv_rank`,
+  `mla_rope_dim`); старые v1–v10 читаются (тест
+  `Train.ReadsOlderCheckpointFormat` обновлён).
+- **Тесты:** `Model.DeepSeekMlaPresetAndKvCacheMatches` (форма/полный
+  forward vs пошаговый кэш/reset/prefill, отсутствие обычных key/value),
+  `Model.DeepSeekMlaBackwardIsFinite` (backward, все параметры получают
+  конечные градиенты, включая `mla_*`), `Model.DeepSeekMlaValidationRejectsBadConfigs`,
+  `Infer.CacheAllocatesOnlyNeededKvBuffers` (+49 152 байт для MLA);
+  полный Debug `ctest` — **34/34**.
+### DeepSeekMoE: реализовано (21.12.2026)
+
+- **Поля конфига:** `n_routed_experts`, `top_k_experts`, `n_shared_experts`,
+  `moe_ffn_hidden`, `moe_sigmoid_score`, `moe_aux_loss_coef`,
+  `moe_routed_scale` (+ override-ключи, `uses_moe()`, валидация).
+- **`MoEFeedForward`** (`src/nn/model.h/.cpp`): router `d_model→n_experts`
+  (без bias); top-k по логитам; softmax (V2) / sigmoid (V3); нормировка
+  выбранных весов + `moe_routed_scale`; routed-эксперты — `Mlp` (SwiGLU)
+  ширины `moe_ffn_hidden`; shared-эксперты — один `Mlp` ширины
+  `moe_ffn_hidden * n_shared_experts`; для V2 aux-loss подмешивается в
+  `Model::loss` через `std::vector<Var>* moe_aux_losses`, `stats->cross_entropy`
+  остаётся чистой CE. Параметры: `block.i.moe.router.*`,
+  `block.i.moe.experts.<e>.*`, `block.i.moe.shared.*`; dense `.mlp.` у MoE
+  отсутствует.
+- **Пресеты:**
+  - `deepseek_v2`: MLA + MoE 8 routed top-2 + 2 shared, `moe_ffn_hidden=38`,
+    softmax, `moe_aux_loss_coef=0.01`, `routed_scale=1` →
+    **1 530 592 параметра**;
+  - `deepseek_v3`: MLA + MoE 8 routed top-2 + 1 shared, `moe_ffn_hidden=41`,
+    sigmoid, `routed_scale=2.5`, `moe_balance_bias_gamma=0.001`,
+    `mtp_depth=1`, `mtp_loss_weight=0.3` → **1 538 320 параметров**
+    (в т.ч. MTP 33 024 и 6×8=48 non-trainable `balance_bias`).
+- **MTP:** поля `mtp_depth` (пока только 0/1) и `mtp_loss_weight`; в
+  `Model::forward` при переданном `moe_aux_losses` (`Model::loss`) голова
+  строит `[RMSNorm(hidden_t); RMSNorm(Emb(t+1))] → Linear(2d→d) → общая
+  выходная голова`, CE на `t+2` с весом `mtp_loss_weight` добавляется в
+  `Model::loss` (не в `stats->cross_entropy`). Параметры: `mtp_h_norm`,
+  `mtp_e_norm`, `mtp_proj.*`.
+- **Aux-loss-free bias (DeepSeek-V3):** поле `moe_balance_bias_gamma`
+  (0 — выкл., V3: 0.001, требуется sigmoid-скоринг); в `MoEFeedForward`
+  non-trainable буфер `balance_bias_` (shape `[n_routed_experts]`, нулевой
+  на старте), при выборе top-k сравнивается `sigmoid(router) + bias`
+  (в гейт bias не входит). После `optimizer.step()` вызывается
+  `Model::update_moe_balance_bias()`: по статистике последнего обучающего
+  forward bias перегруженных экспертов уменьшается на `gamma`, недогруженных
+  увеличивается на `gamma`. Буфер входит в `parameters()` и чекпоинт, но не в
+  `trainable_parameters()`.
+- **Чекпоинт:** формат **v14** (v11 MLA, v12 MoE, v13 MTP, v14 gamma);
+  старые v1–v10 читаются; тест `Train.ReadsOlderCheckpointFormat` обновлён с
+  v12/v13/v14.
+- **Тесты:** `Model.DeepSeekMoePresetsWork` (пресеты/параметры/уникальные
+  имена/отсутствие dense mlp, forward vs пошаговый KV-кэш для V2 и V3,
+  backward с конечными градиентами, aux-loss V2, MTP-потери V3 и обновление
+  `balance_bias`); `Train.DeepSeekPresetsTrainAndCheckpoint` (обучение +
+  сохранение/чтение чекпоинта + сверка логитов для
+  `deepseek_mla`/`v2`/`v3`); Model — 34/34, Train — 36/36.
+- **Текущие упрощения/отклонения (зафиксировано):**
+  - MoE-проход плотно считает всех экспертов и умножает на нулевые гейты
+    (вместо sparse-gather) — для tiny-модели проще и корректно по градиентам;
+  - aux-loss-free bias V3 — упрощённая версия (знаковый шаг ±gamma по
+    среднему числу токенов на эксперта за батч; в resume-снимке trainer не
+    сохраняется);
+  - MTP — упрощённая голова (один Linear 2d→d + общая выходная голова),
+    без полного transformer-блока MTP;
+  - aux-loss V2 — упрощённая формула
+    `coef * n_experts * Σ f_i * mean_prob_i` (f_i по top-k назначениям).
+
+### Mistral (21.12.2026)
+
+- **Пресет `mistral_dense`**: Mistral 7B-style dense —
+  `vocab=1024, d_model=128, n_layers=6, n_heads=4, n_kv_heads=2,
+  head_dim_override=64, ffn_hidden=296, RMSNorm, SwiGLU, RoPE theta=10000,
+  norm_eps=1e-5, untied embeddings (lm_head), без bias и QK-нормы` →
+  **1 535 616 параметров** (в бюджете `gemma3` 1 535 872; −256).
+  Sliding-window Mistral 7B (4096) на `ctx=64` не срабатывает → полное
+  внимание. Алиасы в `by_name`: `mistral_dense`, `mistral-dense`, `mistral`.
+- **Тесты:** `Model.MistralDensePresetAndKvCacheMatches` (параметры/алиасы/
+  forward vs пошаговый KV-кэш), `Train.MistralPresetTrainsAndCheckpoints`
+  (обучение + сохранение/чтение чекпоинта + сверка логитов).
+- **План:** прогон `22_mistral_dense` на **5 сидах 1234–1238** в общем
+  протоколе; при желании позже `mixtral_moe` (top-2 MoE на `MoEFeedForward`).
+
+### Итоги DeepSeek/Mistral на 5 сидах (21.12.2026)
+
+Все четыре прогона завершены на **5 сидах 1234–1238** (как Gemma/Qwen/Tessera
+в `reference_5seeds`); 2 сида использовались только для раннего скрининга MLA.
+Сводная таблица — `results/tessera_progress/family_comparison.md` (15 строк,
+110 прогонов; скрипты `make_summary.ps1`, `make_family_comparison.ps1`).
+
+- `19_deepseek_mla` (1 535 968): **3.71915 ± 0.01928**, ppl 41.24, acc
+  25.21%, top-5 45.85%, MRR 0.3553, BPB 2.2705, ctx 0.1229, 608.7 с — хуже
+  `gemma3`/`mistral_dense`/`tessera_wide_hd64` на +0.119…+0.131 ната; KV-кэш
+  49 152 Б.
+- `20_deepseek_v2` (1 530 592): **3.82123 ± 0.02217**, ppl 45.67, acc 23.37%,
+  BPB 2.3328, 671.1 с — MoE хуже чистой MLA на +0.1021 ната.
+- `21_deepseek_v3` (1 538 320): **3.83068 ± 0.01713**, ppl 46.10, acc 23.46%,
+  BPB 2.3385, 680.5 с — с bias+MTP не лучше V2 (+0.0094, в пределах разброса)
+  и хуже MLA на +0.1115 ната.
+- `22_mistral_dense` (1 535 616): **3.60041 ± 0.01718**, ppl 36.62, acc
+  26.80%, top-5 47.27%, MRR 0.3706, BPB 2.1980, ctx 0.1551, 429.4 с — лучшая
+  из новых: отставание от `gemma3` 3.58861 всего +0.0118 ната, от
+  `tessera_wide_hd64` 3.59115 +0.0093; заметно быстрее (429 с против 524 с).
+
+**Порядок моделей по val loss на 5 сидах (2000 шагов, default lr):**
+`gemma3` 3.58861 → `tessera_wide_hd64` 3.59115 → `mistral_dense` 3.60041 →
+`deepseek_mla` 3.71915 → `gemma2` (0.87M) 3.73043 → `deepseek_v2` 3.82123 →
+`deepseek_v3` 3.83068 → `gemma4` 4.03292 → `gemma1` 4.03702 →
+`tessera_hybrid` 4.29267 → `qwen35` 4.29797 → `qwen3` 4.32008 →
+`tessera_shared` 4.35626 → `tessera_long` 4.36638 → `qwen2` 4.37103 →
+`tessera` 4.41350. (Бюджетные `17`/`18` с lr=4e-4/5e-4 — отдельная ветка.)
+
+### Осталось по DeepSeek/Mistral
+
+- DeepSeek: опционально позже `deepseek_moe` (MoE без MLA),
+  `deepseek_v3_2_sparse` (DSA), V4/V4.1; более точная MTP-структура и
+  проверка bias на больших шагах/бюджете.
+- Mistral: опционально позже `mixtral_moe` (top-2 MoE) на 5 сидах.
+
+## 8. Альтернативное хранение эмбеддингов и приоритетный план (21.12.2026)
+
+### 8.1. Способы хранить эмбеддинги иначе
+
+- **Tied embeddings:** общая таблица `vocab×d` для входа и `lm_head`; уже
+  используется почти везде, но `mistral_dense` — untied. Вариант
+  `34_mistral_tied`: tied + `ffn_hidden=353` → ровно **1 535 872**
+  параметра (паритет с `gemma3`).
+- **Факторизованные (low-rank) tied-эмбеддинги (ALBERT-style):** хранить
+  `E_low (vocab×r)` + `V (r×d)`, вход = `lookup(E_low)@V`, выход =
+  `(hidden@V^T)@E_low^T`. На базе `28_budget_4l_wide_hd64` (`vocab=1024,
+  d=128, 1 536 132`):
+  - `r=64`: 65 536 + 8 192 = 73 728 вместо 131 072 (−57 344); `ffn_hidden`
+    657→694, бюджет ~1 535 620;
+  - `r=32`: 32 768 + 4 096 = 36 864 (−94 208); `ffn_hidden` 657→718,
+    бюджет ~1 535 620; выходная голова дешевле ~в 3 раза по FLOPs.
+  - Требуется поле конфига (например, `embedding_rank`), чекпоинт v15,
+    тесты forward/backward/cache; эксперименты `35_lowrank_emb_r64_4l` и
+    `36_lowrank_emb_r32_4l` (2 сида скрининг → 5 + fullval при пользе).
+- **Квантизация таблицы:** int8/int4 per-row/per-channel хранение, деквант
+  при lookup; экономия памяти/чекпоинта в 2–4×, для инференса/export.
+  В обучении — мастер-копия fp32 + sparse-обновления. Не уменьшает число
+  параметров, поэтому не про val loss; `40_quantized_embeddings` — после
+  фиксации архитектуры.
+- **Хеш-эмбеддинги / VQ / Product Quantization / PKM:** меньшие таблицы с
+  коллизиями/кодбуками/большими банками; полезны для `vocab` 100k+ или
+  жёсткой памяти, для `vocab=1024` ожидаемо проигрывают по качеству.
+- **Byte-level / tokenizer-free композиция:** маленькая таблица байтов/сабвордов
+  + энкодер; радикально меняет токенизацию/длину последовательности —
+  несовместимо с замороженным протоколом, отдельная ветка.
+- **Выходная голова:** adaptive/hierarchical/sampled softmax — только для
+  больших словарей; low-rank выход покрывается факторизованными tied
+  эмбеддингами.
+
+### 8.2. Отсортированный план по перспективности
+
+**Сделано / не повторяем:** 1–32; чемпион fullval — `28_budget_4l_wide_hd64`
+(3.50542 ± 0.01000), лучший 8-батчевый — `31_budget_wide_hybrid`
+(3.38994 ± 0.01063, fullval 3.52436 ± 0.00602).
+
+**Быстрые тактические добивки (дёшево, до/рядом с Tier 1):**
+`lr` 6e-4/8e-4 для `28_4l` и `31_hybrid` (2 сида); sweep глубины 3L/2L
+(`ffn_hidden≈962/1571`, ~1.536M) — если 3L продолжит тренд 8→6→4, иначе
+зафиксировать `28_4l`.
+
+**Tier 1 — новые механизмы/подходы первыми:**
+1. `34_mistral_tied` — tied + `ffn_hidden=353` (1 535 872), только пресет.
+2. `35_lowrank_emb_r64_4l` / `36_lowrank_emb_r32_4l` — факторизованные
+   tied-эмбеддинги с компенсацией в FFN; чекпоинт v15.
+3. `37_cross_layer_memory_bus` — `CrossLayerMemory`: ранние слои пишут банк
+   rank r, поздние читают cross-attention; прототип + тесты причинности/
+   cache, затем 2 сида против `28_4l`.
+
+**Tier 2 — средняя цена/риск, польза для длинного контекста/памяти:**
+4. `38_event_memory` — surprise-gated event memory (сначала synthetic recall).
+5. `39_hierarchical_segmentation` — динамические split/merge-сегменты
+   (сначала synthetic causality/длина).
+6. `40_quantized_embeddings` — int8/int4 хранение таблицы для inference/export.
+
+**Tier 3 — позже (нишевые/дорогие/рискованные):**
+7. `41_phasor_attention` — ops+backward, synthetic binding/recall.
+8. `42_context_to_weights` — гиперсеть «контекст → low-rank веса».
+9. `43_latent_branching` — K латентных ветвей (compute ×K).
+10. `44_register_file` — soft register file для алгоритмической синтетики.
+
+**Tier 4 — отложено:** hash/VQ/PQ/byte-level/PKM эмбеддинги;
+adaptive/hierarchical/sampled softmax; `33_gemma_align`; `mixtral_moe`;
+`deepseek_moe`/`v3_2_sparse`/V4; long-context `seq 256/512/1024`, chunked
+WY-скан GDN, блочный/IO-aware attention (поднять в Tier 2, если цель
+смещается в длинный контекст).
+
+## 9. Свежие идеи механизмов (22.12.2026, до prior-art проверки)
+
+Оговорка: «никем никогда не применялось» без патентно-литературного обзора
+гарантировать нельзя. У идей есть родственники (predictive coding,
+fast weights/TTT, NTM/DNC, k-WTA/sparse coding, CPC/InfoNCE, adaptive
+compute, xLSTM/SSM), но конкретные комбинации ниже — неочевидные и
+проверяемые. Перед реализацией — prior-art check, synthetic/unit-тест,
+затем 2 сида скрининга против `28_4l` (5 сидов + fullval при пользе).
+Полный согласованный протокол (по одному механизму, git-ветки от baseline,
+обязательные тесты, критерии скрининга/расширения, сравнение с Gemma/Qwen/
+DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md`,
+раздел «Протокол выполнения механизмов 45–53 (согласовано 22.12.2026)».
+
+### 9.1. Contrastive predictive coding aux-loss (`45_cpc_aux`)
+
+- **Суть:** не менять архитектуру; добавить InfoNCE между скрытым `h_t`
+  (или слоем `l`) и скрытым `h_{t+k}` как позитивом, отрицательные —
+  сдвинутые/случайные позиции того же батча. Вес 0.05–0.2.
+- **Почему может сработать:** дополнительный сигнал о долговременной
+  структуре без новых параметров на инференсе; улучшает представления
+  для BPB/context gain на маленьком корпусе.
+- **Проверка:** 2 сида против `28_4l` на 2000 шагах; смотреть val loss,
+  BPB, context gain.
+- **Риск:** шумный aux-loss, нужно temperature/нормировка.
+- **Приоритет:** 1 (самый дешёвый).
+
+### 9.2. Sparse dictionary FFN через k-WTA (`46_kwta_ffn`)
+
+- **Суть:** FFN = overcomplete словарь `D (m×d)` + разреженный код
+  `a = top-k(W h)` (k-WTA, soft-threshold/STE), `y = D a`; без отдельного
+  router/экспертов. `m ≈ 2–4×ffn_hidden`, k=4/8/16, бюджет ~1.536M.
+- **Почему может сработать:** общий словарь покрывает больше «навыков»,
+  чем dense FFN; разреженность естественна и интерпретируема.
+- **Проверка:** сравнение с dense FFN `28_4l` при равных параметрах;
+  контроль мёртвых атомов (usage-loss/инициализация).
+- **Риск:** мёртвые словарные атомы, нестабильность top-k.
+- **Приоритет:** 1–2.
+
+### 9.3. Signed / inhibitory event memory (`47_signed_event_memory`)
+
+- **Суть:** в event memory кроме возбуждающих слотов хранить тормозящие
+  (anti-events: частые шаблоны/служебные токены); чтение
+  `score = sim(q,event) − λ·sim(q,inhibitory)`, запись по surprise с
+  конкуренцией банков.
+- **Почему может сработать:** обычная память разбавляется шаблонами;
+  тормозящий банк обостряет доступ к редким событиям.
+- **Проверка:** synthetic needle-in-haystack с шумными повторами, затем
+  LM/длинный контекст.
+- **Риск:** коллапс в нулевое чтение, нужна нормировка/λ-контроль.
+- **Приоритет:** 2–3.
+
+### 9.4. Predictive-error residual stream / «delta-слои» (`48_predictive_error_residual`)
+
+- **Суть:** дешёвый предиктор `P_l` (low-rank/EMA) предсказывает выход
+  подслоя; слой работает с инновацией `e = h − P_l(h)`, остаток
+  `h' = P_l(h) + block(e)` (или attention/FFN видят дельту).
+- **Почему может сработать:** residual-поток сильно коррелирован по
+  глубине; вычитание предсказуемой части повышает контрастность признаков
+  и обусловленность без роста параметров.
+- **Проверка:** low-rank предиктор (rank 8/16) на 1–2 слоях `28_4l`;
+  контроль норм/градиентов; 2 сида.
+- **Риск:** вырождение в тождество; нужен нелинейный/EMA-вариант.
+- **Приоритет:** 2.
+
+### 9.5. Обучаемые орто-фреймы между слоями (`49_ortho_frames`)
+
+- **Суть:** перед/после блока — обучаемое почти-ортогональное
+  преобразование residual (произведение Householder-отражений или
+  Cayley-матрица низкого ранга), возможно token-conditioned через общий
+  low-rank контекст.
+- **Почему может сработать:** декорреляция каналов по глубине,
+  стабилизация норм/квантования, дёшево O(d·k).
+- **Проверка:** 1–2 транспортных слоя на `28_4l`, 2 сида, контроль
+  параметров/FLOPs.
+- **Риск:** может оказаться перепараметризацией.
+- **Приоритет:** 3.
+
+### 9.6. Per-channel multi-timescale EMA residual (`50_multiscale_ema`)
+
+- **Суть:** для каналов `d` обучаемые константы времени
+  `s_t = α_c·s_{t-1} + (1−α_c)·h_t`, `α_c=sigmoid(θ_c)` (несколько групп
+  быстрых/медленных часов); читать `h_t + W s_t`.
+- **Почему может сработать:** многомасштабная память без квадратичного
+  attention/SSM-ядра; на длинном контексте может заменить часть полного
+  внимания.
+- **Проверка:** seq 256/512/1024 (после длинного протокола); на seq64
+  эффект скорее мал.
+- **Риск:** prior art gated/EMA/SSM сильный.
+- **Приоритет:** 3 (длинный контекст).
+
+### 9.7. Adaptive latent lookahead (`51_adaptive_latent_lookahead`)
+
+- **Суть:** для неуверенных токенов (гейт по энтропии/норме/uncertainty)
+  запускать K дополнительных шагов маленького shared latent-блока над
+  скрытым состоянием, не порождая токены; для уверенных — 0 шагов.
+- **Почему может сработать:** распределение вычислений по токенам;
+  «второй проход» на структурных/алгоритмических токенах.
+- **Проверка:** сначала синтетика (копирование/сортировка/скобки/
+  арифметика), потом LM.
+- **Риск:** коллапс гейтов, compute ×K, кредит-ассайнмент; prior art
+  universal/looped transformers, Coconut.
+- **Приоритет:** 3–4.
+
+### 9.8. Writer-reader scratchpad с write-protect (`52_write_protect_scratchpad`)
+
+- **Суть:** регистровый файл/память, где у слота есть обучаемый
+  write-protect и read-before-write; мягкие операции
+  сохранить/перезаписать/стереть выбираются контрастивным гейтом.
+- **Почему может сработать:** наши прототипы 38/39/44 упрощали операции;
+  write-protect может дать устойчивую долгую память без коллапса.
+- **Проверка:** synthetic copy/associative recall, затем длинный контекст.
+- **Риск:** сложность обучения гейтов; prior art NTM/DNC сильный.
+- **Приоритет:** 4.
+
+### 9.9. Отрицательные / анти-эксперты (`53_anti_experts`)
+
+- **Суть:** в FFN/MoE кроме обычных экспертов иметь анти-эксперты, чей
+  вклад вычитается с обучаемым gate:
+  `y = Σ g_i E_i(x) − Σ g_j⁻ A_j(x)`; или знаковые router-гейты с
+  отдельной нормировкой.
+- **Почему может сработать:** модель может явно подавлять мешающие
+  шаблоны, а не только добавлять поправки.
+- **Проверка:** на базе `MoEFeedForward`, 2 сида, параметры в бюджете.
+- **Риск:** нестабильность/взрыв, нужна регуляризация.
+- **Приоритет:** 4.
+
+**Рекомендуемый порядок:** `45_cpc_aux` → `46_kwta_ffn` →
+`47_signed_event_memory` / `48_predictive_error_residual` → (длинный
+контекст) `50_multiscale_ema`, `51_adaptive_latent_lookahead` →
+`49_ortho_frames`, `52_write_protect_scratchpad`, `53_anti_experts`.

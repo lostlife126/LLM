@@ -5,7 +5,7 @@
 #include "core/check.h"
 #include "core/cpu.h"
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define LLM_HAS_X86_SIMD 1
 #else
@@ -196,8 +196,6 @@ void scalar_kernel(int64_t kc, const float* __restrict apanel,
   }
 }
 
-#if LLM_HAS_X86_SIMD
-
 // Тот же расчёт, но A читается построчно, как лежит. Указатели на строки
 // берутся заранее: недостающие показывают на последнюю действительную, и их
 // вклад в C всё равно не записывается.
@@ -239,6 +237,8 @@ void scalar_kernel_rows(int64_t kc, const float* __restrict a, int64_t lda,
     }
   }
 }
+
+#if LLM_HAS_X86_SIMD
 
 // --- AVX2 -------------------------------------------------------------------
 //

@@ -45,6 +45,7 @@ void expect_split(const std::string& text, llm::PretokenizeRule rule,
 
 const llm::PretokenizeRule kGpt2 = llm::PretokenizeRule::kGpt2;
 const llm::PretokenizeRule kGpt4 = llm::PretokenizeRule::kGpt4;
+const llm::PretokenizeRule kQwen = llm::PretokenizeRule::kQwen2;
 
 }  // namespace
 
@@ -204,6 +205,13 @@ LLM_TEST(Pretokenize, RecognizesKnownPatternsAndRefusesOthers) {
       llm::pretokenizer_pattern(llm::PretokenizeRule::kGpt4), &rule));
   LLM_CHECK(rule == llm::PretokenizeRule::kGpt4);
 
+  LLM_CHECK(llm::recognize_pretokenizer(
+      llm::pretokenizer_pattern(llm::PretokenizeRule::kQwen2), &rule));
+  LLM_CHECK(rule == llm::PretokenizeRule::kQwen2);
+  LLM_CHECK(llm::recognize_pretokenizer(
+      llm::pretokenizer_pattern(llm::PretokenizeRule::kQwen35), &rule));
+  LLM_CHECK(rule == llm::PretokenizeRule::kQwen35);
+
   // Похожее, но другое выражение узнавать нельзя: разбиение получится своё,
   // и заметить это будет нечем.
   LLM_CHECK(!llm::recognize_pretokenizer("'s|'t| ?\\p{L}+", &rule));
@@ -213,4 +221,37 @@ LLM_TEST(Pretokenize, RecognizesKnownPatternsAndRefusesOthers) {
 LLM_TEST(Pretokenize, EmptyInput) {
   LLM_CHECK_EQ(split("", kGpt2).size(), static_cast<std::size_t>(0));
   LLM_CHECK_EQ(split("", kGpt4).size(), static_cast<std::size_t>(0));
+  LLM_CHECK_EQ(split("", kQwen).size(), static_cast<std::size_t>(0));
+}
+
+LLM_TEST(Pretokenize, QwenSplitsDigitsSeparatelyLikeGpt4Otherwise) {
+  // У Qwen2/Qwen3 та же схема, что у GPT-4, но цифра всегда отдельным куском.
+  expect_split("1234567", kQwen,
+               {"1", "2", "3", "4", "5", "6", "7"});
+  expect_split("42", kQwen, {"4", "2"});
+  expect_split("Hello world", kQwen, {"Hello", " world"});
+  expect_split("don't", kQwen, {"don", "'t"});
+  expect_split("DON'T", kQwen, {"DON", "'T"});
+  expect_split(" (word", kQwen, {" (", "word"});
+  expect_split("a  \n  b", kQwen, {"a", "  \n", " ", " b"});
+
+  const std::string text = "Mixed 123, привет!\n42  end";
+  const std::vector<std::string> pieces = split(text, kQwen);
+  std::string joined;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    LLM_CHECK(!pieces[i].empty());
+    joined += pieces[i];
+  }
+  LLM_CHECK_EQ(joined, text);
+}
+
+LLM_TEST(Pretokenize, Qwen35KeepsCombiningMarksWithLetters) {
+  // У Qwen3.5 комбинирующая метка U+0301 — часть буквенного куска, а у
+  // Qwen2 она попадает в «прочие» символы.
+  const std::string decomposed = "e\xCC\x81x";
+  expect_split(decomposed, llm::PretokenizeRule::kQwen35, {decomposed});
+  expect_split(decomposed, kQwen, {"e", "\xCC\x81x"});
+  expect_split("123", llm::PretokenizeRule::kQwen35, {"1", "2", "3"});
+  expect_split("Hello world", llm::PretokenizeRule::kQwen35,
+               {"Hello", " world"});
 }

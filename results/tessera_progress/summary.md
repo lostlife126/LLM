@@ -1,0 +1,127 @@
+# Tessera progress
+
+Updated: 2026-12-22 00:09:16
+
+Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
+Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
+
+## Progress by experiment
+
+| experiment | preset | n | val loss (mean +/- std) | delta parent | delta base | delta qwen3 | delta gemma2 | ppl | acc % | top-5 % | MRR | BPB | ctx gain | sec | tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 01_vnorm_off | tessera:v_norm=false | 5 | 4.3201 +/- 0.0066 | - | -0.0934 | +0.0000 | +0.5896 | 75.20 | 17.62 | 35.47 | 0.2685 | 2.6373 | 0.0736 | 140.3 | 14681 |
+| 02_long_vnorm_off | tessera_long:v_norm=false | 5 | 4.2618 +/- 0.0074 | - | -0.1046 | -0.0583 | +0.5314 | 70.94 | 18.83 | 37.02 | 0.2813 | 2.6017 | 0.0760 | 188.4 | 10920 |
+| 03_shared_vnorm_off | tessera_shared:v_norm=false | 5 | 4.2856 +/- 0.0105 | - | -0.0706 | -0.0345 | +0.5552 | 72.65 | 18.28 | 36.43 | 0.2762 | 2.6163 | 0.0701 | 177.1 | 11609 |
+| 04_sandwich_norm | tessera:v_norm=false,sandwich_norm=true | 5 | 4.2699 +/- 0.0151 | -0.0501 | -0.1436 | -0.0501 | +0.5395 | 71.52 | 19.35 | 36.47 | 0.2830 | 2.6067 | 0.0791 | 131.2 | 15707 |
+| 05_softcap | tessera:v_norm=false,attn_logit_softcapping=50,final_logit_softcapping=30 | 5 | 4.3234 +/- 0.0057 | +0.0033 | -0.0901 | +0.0033 | +0.5930 | 75.45 | 17.45 | 35.54 | 0.2673 | 2.6393 | 0.0759 | 138.3 | 14883 |
+| 06_local_window | tessera:v_norm=false,sliding_window=32,sliding_window_pattern=2 | 5 | 4.3198 +/- 0.0032 | -0.0003 | -0.0937 | -0.0003 | +0.5894 | 75.17 | 17.73 | 35.64 | 0.2695 | 2.6371 | 0.0775 | 133.6 | 15574 |
+| 07_tessera_6l | tessera:v_norm=false,n_layers=6 | 5 | 4.2773 +/- 0.0113 | -0.0428 | -0.1362 | -0.0428 | +0.5469 | 72.05 | 18.38 | 36.71 | 0.2776 | 2.6112 | 0.0780 | 181.0 | 11381 |
+| 08_long_sandwich | tessera_long:v_norm=false,sandwich_norm=true | 5 | 4.1906 +/- 0.0141 | -0.0712 | -0.1757 | -0.1294 | +0.4602 | 66.07 | 21.23 | 38.53 | 0.3022 | 2.5583 | 0.0939 | 195.4 | 10641 |
+| 09_shared_sandwich | tessera_shared:v_norm=false,sandwich_norm=true | 5 | 4.2576 +/- 0.0099 | -0.0280 | -0.0987 | -0.0625 | +0.5272 | 70.64 | 19.35 | 36.88 | 0.2849 | 2.5992 | 0.0715 | 204.0 | 10064 |
+| 10_wide_sandwich | tessera:v_norm=false,d_model=128,ffn_hidden=352,sandwich_norm=true | 5 | 3.7230 +/- 0.0280 | -0.5469 | -0.6905 | -0.5970 | -0.0074 | 41.40 | 26.62 | 46.15 | 0.3649 | 2.2728 | 0.1274 | 351.7 | 5865 |
+| 11_wide_long_sandwich | tessera_long:v_norm=false,d_model=128,ffn_hidden=352,sandwich_norm=true | 5 | 3.6288 +/- 0.0149 | -0.0943 | -0.7376 | -0.6913 | -0.1017 | 37.67 | 28.55 | 47.80 | 0.3826 | 2.2153 | 0.1481 | 455.8 | 4568 |
+| 12_wide_long_hd64 | tessera_long:v_norm=false,d_model=128,ffn_hidden=352,sandwich_norm=true,head_dim_override=64 | 5 | 3.5911 +/- 0.0107 | -0.0376 | -0.7752 | -0.7289 | -0.1393 | 36.28 | 28.74 | 48.52 | 0.3860 | 2.1923 | 0.1676 | 656.1 | 3136 |
+| 13_protocol_clip5_wide_hd64 | tessera_wide_hd64 | 5 | 3.5889 +/- 0.0023 | -0.0023 | - | -0.7312 | -0.1416 | 36.19 | 28.75 | 48.39 | 0.3863 | 2.1909 | 0.1609 | 504.8 | 4083 |
+| 14_protocol_fullval_wide_hd64 | tessera_wide_hd64 | 5 | 3.6848 +/- 0.0041 | +0.0959 | - | -0.6353 | -0.0457 | 39.84 | 26.91 | 47.11 | 0.3705 | 2.2578 | 0.1245 | 680.3 | 3028 |
+| 15_protocol_lr2e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.7880 +/- 0.0071 | +0.1992 | - | -0.5321 | +0.0576 | 44.17 | 27.44 | 46.50 | 0.3701 | 2.3125 | 0.1257 | 517.5 | 4001 |
+| 16_protocol_steps4000_wide_hd64 | tessera_wide_hd64 | 5 | 3.4337 +/- 0.0066 | -0.1552 | - | -0.8864 | -0.2968 | 30.99 | 30.97 | 50.84 | 0.4078 | 2.0962 | 0.1701 | 1216.5 | 3382 |
+| 17_budget_lr4e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.4955 +/- 0.0071 | -0.0934 | - | -0.8246 | -0.2349 | 32.97 | 29.36 | 49.53 | 0.3941 | 2.1339 | 0.1856 | 560.8 | 3685 |
+| 18_budget_lr5e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.4497 +/- 0.0090 | -0.0458 | - | -0.8704 | -0.2807 | 31.49 | 29.58 | 50.05 | 0.3970 | 2.1060 | 0.1785 | 646.3 | 3234 |
+| 19_deepseek_mla | deepseek_mla | 5 | 3.7192 +/- 0.0193 | +0.1280 | - | -0.6009 | -0.0113 | 41.24 | 25.21 | 45.85 | 0.3553 | 2.2705 | 0.1229 | 608.7 | 3395 |
+| 20_deepseek_v2 | deepseek_v2 | 5 | 3.8212 +/- 0.0222 | +0.1021 | - | -0.4988 | +0.0908 | 45.67 | 23.37 | 43.29 | 0.3352 | 2.3328 | 0.1099 | 671.1 | 3125 |
+| 21_deepseek_v3 | deepseek_v3 | 5 | 3.8307 +/- 0.0171 | +0.0094 | - | -0.4894 | +0.1003 | 46.10 | 23.46 | 43.41 | 0.3352 | 2.3385 | 0.1219 | 680.5 | 3035 |
+| 22_mistral_dense | mistral_dense | 5 | 3.6004 +/- 0.0172 | +0.0093 | - | -0.7197 | -0.1300 | 36.62 | 26.80 | 47.27 | 0.3706 | 2.1980 | 0.1551 | 429.4 | 4791 |
+| 23_budget_wd005_wide_hd64 | tessera_wide_hd64 | 2 | 3.4653 +/- 0.0133 | +0.0156 | - | -0.8547 | -0.2651 | 31.99 | 29.53 | 49.55 | 0.3955 | 2.1155 | 0.1826 | 549.4 | 3759 |
+| 24_budget_wd02_wide_hd64 | tessera_wide_hd64 | 2 | 3.4645 +/- 0.0097 | +0.0148 | - | -0.8556 | -0.2659 | 31.96 | 29.69 | 49.79 | 0.3969 | 2.1150 | 0.1621 | 629.5 | 3255 |
+| 25_budget_lr6e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.4295 +/- 0.0142 | -0.0202 | - | -0.8906 | -0.3009 | 30.86 | 30.14 | 50.10 | 0.4009 | 2.0936 | 0.1874 | 546.2 | 3784 |
+| 26_budget_lr7e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.4133 +/- 0.0086 | -0.0162 | - | -0.9068 | -0.3171 | 30.37 | 29.91 | 50.38 | 0.4005 | 2.0837 | 0.1846 | 543.5 | 3795 |
+| 27_budget_lr8e4_wide_hd64 | tessera_wide_hd64 | 5 | 3.4194 +/- 0.0096 | +0.0061 | - | -0.9007 | -0.3111 | 30.55 | 29.95 | 50.07 | 0.3998 | 2.0875 | 0.1940 | 570.7 | 3607 |
+| 28_budget_4l_wide_hd64 | tessera_4l_wide_hd64 | 5 | 3.3971 +/- 0.0074 | -0.0161 | - | -0.9229 | -0.3333 | 29.88 | 30.31 | 50.59 | 0.4038 | 2.0739 | 0.1951 | 549.7 | 3803 |
+| 28_budget_8l_wide_hd64 | tessera_8l_wide_hd64 | 2 | 3.4422 +/- 0.0181 | +0.0289 | - | -0.8779 | -0.2882 | 31.26 | 29.57 | 49.88 | 0.3977 | 2.1014 | 0.1681 | 607.4 | 3435 |
+| 29_gqa4_wide_hd64 | tessera_wide_hd64:n_kv_heads=4,ffn_hidden=267 | 2 | 3.4217 +/- 0.0074 | +0.0084 | - | -0.8984 | -0.3088 | 30.62 | 29.67 | 50.02 | 0.3990 | 2.0889 | 0.1800 | 541.1 | 3786 |
+| 30_budget_wide_shared | tessera_wide_shared | 2 | 3.4385 +/- 0.0274 | +0.0252 | - | -0.8816 | -0.2919 | 31.15 | 29.81 | 50.01 | 0.3988 | 2.0991 | 0.1768 | 563.5 | 3635 |
+| 31_budget_wide_hybrid | tessera_wide_hybrid | 5 | 3.3899 +/- 0.0106 | -0.0233 | - | -0.9301 | -0.3405 | 29.67 | 30.68 | 50.85 | 0.4070 | 2.0695 | 0.1666 | 659.8 | 3122 |
+| 32_geglu_wide_hd64 | tessera_wide_hd64:ffn=geglu | 2 | 3.4171 +/- 0.0018 | +0.0038 | - | -0.9029 | -0.3133 | 30.48 | 30.13 | 50.25 | 0.4018 | 2.0861 | 0.1838 | 600.4 | 3414 |
+| 34_mistral_tied | mistral_dense_tied | 2 | 3.6723 +/- 0.0135 | +0.0719 | - | -0.6477 | -0.0581 | 39.35 | 26.53 | 46.57 | 0.3662 | 2.2419 | 0.1295 | 717.5 | 2914 |
+| 35_lowrank_emb_r64_4l | tessera_4l_wide_hd64:embedding_rank=64,ffn_hidden=694 | 2 | 3.4616 +/- 0.0116 | +0.0645 | - | -0.8584 | -0.2688 | 31.87 | 29.91 | 49.84 | 0.3984 | 2.1133 | 0.2023 | 479.6 | 4272 |
+| 36_lowrank_emb_r32_4l | tessera_4l_wide_hd64:embedding_rank=32,ffn_hidden=718 | 2 | 3.5466 +/- 0.0015 | +0.1495 | - | -0.7735 | -0.1838 | 34.70 | 28.64 | 48.21 | 0.3852 | 2.1651 | 0.1776 | 482.6 | 4322 |
+| 37_cross_layer_memory_bus | tessera_4l_wide_hd64:ffn_hidden=649,cross_memory_rank=32,cross_memory_source_layer=1,cross_memory_target_layer=3 | 2 | 3.3940 +/- 0.0224 | -0.0032 | - | -0.9261 | -0.3365 | 29.79 | 30.52 | 50.58 | 0.4054 | 2.0719 | 0.1754 | 474.2 | 4352 |
+| 38_event_memory | tessera_4l_wide_hd64:ffn_hidden=652,event_memory_rank=16,event_memory_layer=1 | 2 | 3.4019 +/- 0.0129 | +0.0048 | - | -0.9181 | -0.3285 | 30.02 | 30.23 | 50.76 | 0.4039 | 2.0768 | 0.1868 | 485.2 | 4264 |
+| 39_hierarchical_segmentation | tessera_4l_wide_hd64:ffn_hidden=654,segment_rank=16,segment_layer=1 | 2 | 3.4073 +/- 0.0010 | +0.0101 | - | -0.9128 | -0.3232 | 30.18 | 29.88 | 50.46 | 0.4012 | 2.0801 | 0.1771 | 534.2 | 3866 |
+| 41_phasor_attention | tessera_4l_wide_hd64:ffn_hidden=646,phasor_rank=16,phasor_layer=1 | 2 | 3.3971 +/- 0.0232 | -0.0001 | - | -0.9230 | -0.3333 | 29.88 | 30.57 | 50.91 | 0.4067 | 2.0739 | 0.1778 | 620.0 | 3330 |
+| 42_context_to_weights | tessera_4l_wide_hd64:ffn_hidden=652,hyper_rank=16,hyper_layer=1 | 2 | 3.4032 +/- 0.0122 | +0.0060 | - | -0.9169 | -0.3273 | 30.06 | 29.81 | 50.58 | 0.4018 | 2.0776 | 0.1726 | 778.9 | 2630 |
+| 43_latent_branching | tessera_4l_wide_hd64:ffn_hidden=654,branch_count=4,branch_rank=8,branch_layer=1 | 2 | 3.4000 +/- 0.0004 | +0.0029 | - | -0.9200 | -0.3304 | 29.97 | 30.14 | 50.50 | 0.4031 | 2.0757 | 0.1688 | 692.8 | 2995 |
+| 44_register_file | tessera_4l_wide_hd64:ffn_hidden=655,register_count=4,register_rank=8,register_layer=1 | 2 | 3.3982 +/- 0.0177 | +0.0011 | - | -0.9219 | -0.3322 | 29.91 | 30.28 | 50.67 | 0.4041 | 2.0745 | 0.1693 | 593.7 | 3450 |
+
+## Per-seed val loss
+
+| experiment | s1234 | s1235 | s1236 | s1237 | s1238 | mean | std |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 01_vnorm_off | 4.31711 | 4.31536 | 4.33149 | 4.31968 | 4.31674 | 4.32008 | 0.00657 |
+| 02_long_vnorm_off | 4.27260 | 4.25212 | 4.26313 | 4.26244 | 4.25875 | 4.26181 | 0.00745 |
+| 03_shared_vnorm_off | 4.28798 | 4.27645 | 4.27461 | 4.30063 | 4.28843 | 4.28562 | 0.01054 |
+| 04_sandwich_norm | 4.27551 | 4.25844 | 4.27872 | 4.28674 | 4.25024 | 4.26993 | 0.01509 |
+| 05_softcap | 4.31931 | 4.31958 | 4.33330 | 4.32280 | 4.32201 | 4.32340 | 0.00574 |
+| 06_local_window | 4.31730 | 4.31683 | 4.32252 | 4.32382 | 4.31849 | 4.31979 | 0.00318 |
+| 07_tessera_6l | 4.29538 | 4.26644 | 4.27772 | 4.27764 | 4.26932 | 4.27730 | 0.01128 |
+| 08_long_sandwich | 4.18491 | 4.19623 | 4.20007 | 4.20338 | 4.16862 | 4.19064 | 0.01414 |
+| 09_shared_sandwich | 4.26106 | 4.25246 | 4.26252 | 4.26866 | 4.24319 | 4.25758 | 0.00991 |
+| 10_wide_sandwich | 3.71711 | 3.68563 | 3.76413 | 3.72304 | 3.72526 | 3.72303 | 0.02796 |
+| 11_wide_long_sandwich | 3.62780 | 3.60561 | 3.64395 | 3.62692 | 3.63955 | 3.62877 | 0.01489 |
+| 12_wide_long_hd64 | 3.59101 | 3.57858 | 3.58360 | 3.60553 | 3.59702 | 3.59115 | 0.01068 |
+| 13_protocol_clip5_wide_hd64 | 3.58896 | 3.58898 | 3.58559 | 3.58853 | 3.59219 | 3.58885 | 0.00234 |
+| 14_protocol_fullval_wide_hd64 | 3.68992 | 3.68207 | 3.68813 | 3.68362 | 3.68009 | 3.68477 | 0.00413 |
+| 15_protocol_lr2e4_wide_hd64 | 3.79111 | 3.78859 | 3.78254 | 3.77995 | 3.79791 | 3.78802 | 0.00712 |
+| 16_protocol_steps4000_wide_hd64 | 3.42529 | 3.43809 | 3.42801 | 3.43645 | 3.44052 | 3.43367 | 0.00664 |
+| 17_budget_lr4e4_wide_hd64 | 3.49131 | 3.48852 | 3.49132 | 3.50293 | 3.50336 | 3.49549 | 0.00708 |
+| 18_budget_lr5e4_wide_hd64 | 3.44116 | 3.45652 | 3.45165 | 3.45970 | 3.43957 | 3.44972 | 0.00903 |
+| 19_deepseek_mla | 3.73525 | 3.68944 | 3.71845 | 3.73731 | 3.71531 | 3.71915 | 0.01928 |
+| 20_deepseek_v2 | 3.85310 | 3.79503 | 3.82036 | 3.80764 | 3.83004 | 3.82123 | 0.02217 |
+| 21_deepseek_v3 | 3.84431 | 3.80307 | 3.84311 | 3.82553 | 3.83737 | 3.83068 | 0.01713 |
+| 22_mistral_dense | 3.60378 | 3.59339 | 3.58471 | 3.62861 | 3.59155 | 3.60041 | 0.01718 |
+| 23_budget_wd005_wide_hd64 | 3.45595 | 3.47472 | - | - | - | 3.46534 | 0.01327 |
+| 24_budget_wd02_wide_hd64 | 3.45763 | 3.47136 | - | - | - | 3.46450 | 0.00971 |
+| 25_budget_lr6e4_wide_hd64 | 3.45262 | 3.42020 | 3.41674 | 3.43261 | 3.42536 | 3.42951 | 0.01424 |
+| 26_budget_lr7e4_wide_hd64 | 3.42560 | 3.41806 | 3.41174 | 3.40573 | 3.40533 | 3.41329 | 0.00862 |
+| 27_budget_lr8e4_wide_hd64 | 3.40792 | 3.42511 | 3.41868 | 3.43222 | 3.41294 | 3.41937 | 0.00963 |
+| 28_budget_4l_wide_hd64 | 3.39530 | 3.38752 | 3.39431 | 3.40689 | 3.40171 | 3.39715 | 0.00741 |
+| 28_budget_8l_wide_hd64 | 3.45498 | 3.42945 | - | - | - | 3.44222 | 0.01805 |
+| 29_gqa4_wide_hd64 | 3.41641 | 3.42690 | - | - | - | 3.42166 | 0.00742 |
+| 30_budget_wide_shared | 3.45791 | 3.41913 | - | - | - | 3.43852 | 0.02742 |
+| 31_budget_wide_hybrid | 3.39775 | 3.37224 | 3.39497 | 3.38786 | 3.39690 | 3.38994 | 0.01063 |
+| 32_geglu_wide_hd64 | 3.41587 | 3.41839 | - | - | - | 3.41713 | 0.00178 |
+| 34_mistral_tied | 3.68187 | 3.66281 | - | - | - | 3.67234 | 0.01348 |
+| 35_lowrank_emb_r64_4l | 3.46982 | 3.45346 | - | - | - | 3.46164 | 0.01157 |
+| 36_lowrank_emb_r32_4l | 3.54764 | 3.54556 | - | - | - | 3.54660 | 0.00147 |
+| 37_cross_layer_memory_bus | 3.40979 | 3.37815 | - | - | - | 3.39397 | 0.02237 |
+| 38_event_memory | 3.41106 | 3.39283 | - | - | - | 3.40195 | 0.01289 |
+| 39_hierarchical_segmentation | 3.40799 | 3.40653 | - | - | - | 3.40726 | 0.00103 |
+| 41_phasor_attention | 3.41347 | 3.38070 | - | - | - | 3.39709 | 0.02317 |
+| 42_context_to_weights | 3.41180 | 3.39452 | - | - | - | 3.40316 | 0.01222 |
+| 43_latent_branching | 3.39979 | 3.40030 | - | - | - | 3.40005 | 0.00036 |
+| 44_register_file | 3.41072 | 3.38573 | - | - | - | 3.39823 | 0.01767 |
+
+## Reference anchors (frozen, 5 seeds)
+
+| preset | val loss mean +/- std |
+|---|---:|
+| gemma1 | 4.0370 +/- 0.0159 |
+| gemma2 | 3.7304 +/- 0.0219 |
+| gemma3 | 3.5886 +/- 0.0098 |
+| gemma4 | 4.0329 +/- 0.0231 |
+| qwen2 | 4.3710 +/- 0.0064 |
+| qwen3 | 4.3201 +/- 0.0066 |
+| qwen35 | 4.2980 +/- 0.0111 |
+| tessera | 4.4135 +/- 0.0104 |
+| tessera_long | 4.3664 +/- 0.0087 |
+| tessera_shared | 4.3563 +/- 0.0067 |
+| tessera_hybrid | 4.2927 +/- 0.0113 |
+
+## Verification
+
+- runs: 167
+- experiments: 43 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file)
+- missing or empty required artifacts: 0
+- required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
+
+Full data: `summary.csv` (per seed), `summary_by_experiment.csv` (aggregates + deltas), experiment dirs `results/tessera_progress/<exp>/seed_<seed>/`.

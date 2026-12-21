@@ -45,6 +45,32 @@ class HfTokenizer {
   static HfTokenizer load(const std::string& path);
   static HfTokenizer parse(const std::string& text, const std::string& origin);
 
+  // Токенизатор Gemma из метаданных GGUF: tokens[id], scores[id] (оценка
+  // SentencePiece, по ней восстанавливается порядок слияний), token_types[id]
+  // (типы GGUF: 2 unknown, 3 control, 4 user defined, 5 unused, 6 byte) и
+  // unk_id. Нужен, чтобы запускать GGUF-модель без tokenizer.json.
+  static HfTokenizer from_gguf_vocab(const std::vector<std::string>& tokens,
+                                     const std::vector<float>& scores,
+                                     const std::vector<int32_t>& token_types,
+                                     int32_t unk_id);
+
+  // Словарь обычного байтового BPE из метаданных GGUF (model="gpt2"):
+  // tokens[id] — записи в байтовом алфавите GPT-2, merges — строки
+  // «левое правое» в том же алфавите, token_types — типы GGUF, rule — правило
+  // предтокенизации (для нашего .bpe это PretokenizeRule::kLlmBpe).
+  static HfTokenizer from_gguf_bpe(const std::vector<std::string>& tokens,
+                                   const std::vector<std::string>& merges,
+                                   const std::vector<int32_t>& token_types,
+                                   PretokenizeRule rule);
+
+  // Словарь Gemma 4 (tokenizer.ggml.model = "gemma4"): SentencePiece-подобные
+  // токены с «▁» и байтовым откатом <0xXX>, но слияния заданы списком merges
+  // (как в байтовом BPE), а не оценками scores.
+  static HfTokenizer from_gguf_gemma4(const std::vector<std::string>& tokens,
+                                      const std::vector<std::string>& merges,
+                                      const std::vector<int32_t>& token_types,
+                                      int32_t unk_id);
+
   // Текст -> номера токенов. Особые токены сами не добавляются: шаблон
   // начала последовательности у каждой модели свой, и подставлять его молча
   // значит менять вход модели без спроса.
@@ -54,9 +80,7 @@ class HfTokenizer {
   // теряет, поэтому decode(encode(x)) == x для любого x.
   std::string decode(const std::vector<int32_t>& ids) const;
 
-  int64_t vocab_size() const {
-    return static_cast<int64_t>(id_to_token_.size());
-  }
+  int64_t vocab_size() const { return vocab_size_; }
 
   // Номер токена по его записи в словаре (в байтовом алфавите). -1, если нет.
   int32_t token_id(const std::string& content) const;
@@ -66,6 +90,9 @@ class HfTokenizer {
 
   PretokenizeRule rule() const { return rule_; }
   bool add_prefix_space() const { return add_prefix_space_; }
+  // Словарь семейства Gemma (SentencePiece BPE с byte_fallback и «▁» вместо
+  // пробела) против обычного байтового BPE в алфавите GPT-2.
+  bool sentencepiece() const { return sentencepiece_; }
   const std::vector<HfAddedToken>& added_tokens() const {
     return added_tokens_;
   }
@@ -73,10 +100,19 @@ class HfTokenizer {
  private:
   void build_byte_alphabet();
 
-  // Применяет слияния к одному куску, уже переведённому в байтовый алфавит.
+  // Применяет слияния к одному куску, уже переведённому в байтовый алфавит
+  // (или, для SentencePiece-словаря, к последовательности символов).
   void apply_merges(std::vector<std::string>* symbols) const;
 
+  // Кодирует один отрезок текста между особыми токенами в режиме Gemma.
+  void encode_sentencepiece_segment(const std::string& segment,
+                                    std::vector<int32_t>* out) const;
+
   std::vector<std::string> id_to_token_;
+  // Размер словаря модели (по model.vocab), без добавленных токенов сверх
+  // него: у Gemma 3 образ <image_soft_token> имеет номер 262144 при словаре
+  // модели 262144, и он не должен раздувать проверку совместимости словаря.
+  int64_t vocab_size_ = 0;
   std::unordered_map<std::string, int32_t> token_to_id_;
   // Ранг пары: чем меньше, тем раньше применяется.
   std::unordered_map<std::string, int32_t> merge_rank_;
@@ -89,6 +125,15 @@ class HfTokenizer {
 
   PretokenizeRule rule_ = PretokenizeRule::kGpt2;
   bool add_prefix_space_ = false;
+  // normalizer NFC (Qwen): вход нормализуется полностью (unicode_nfc.*).
+  bool needs_nfc_ = false;
+
+  // --- Режим SentencePiece (Gemma) ---
+  bool sentencepiece_ = false;
+  bool replace_space_meta_ = false;  // normalizer: " " -> "▁"
+  bool prepend_meta_ = false;        // normalizer: Prepend "▁"
+  std::string unk_token_;
+  int32_t unk_id_ = -1;
 };
 
 }  // namespace llm

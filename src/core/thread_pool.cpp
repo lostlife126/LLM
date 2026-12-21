@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#endif
+
 #include "core/cpu.h"
 
 namespace llm {
@@ -42,7 +46,9 @@ constexpr std::chrono::microseconds kSpinWindow(200);
 // процессору, что это ожидание: она снижает энергопотребление и, что важнее,
 // освобождает исполнительные устройства другому потоку того же ядра.
 inline void spin_pause() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+  _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
   __builtin_ia32_pause();
 #else
   std::this_thread::yield();

@@ -34,6 +34,32 @@ const float* dense_data(const Tensor& tensor, Tensor* holder) {
 const float kGeluCoefficient = 0.7978845608028654f;
 const float kGeluCubic = 0.044715f;
 
+// Видимый запросу отрезок ключей [begin, end). Маска каузальная: ключ не из
+// будущего; при window > 0 ещё и не старше окна (Gemma 2/3).
+void visible_range(int64_t query, int64_t query_offset, int64_t keys,
+                   int64_t window, int64_t* begin, int64_t* end) {
+  const int64_t position = query + query_offset;
+  int64_t hi = position + 1;
+  if (hi > keys) {
+    hi = keys;
+  }
+  if (hi < 0) {
+    hi = 0;
+  }
+  int64_t lo = 0;
+  if (window > 0) {
+    lo = position - window + 1;
+    if (lo < 0) {
+      lo = 0;
+    }
+    if (lo > hi) {
+      lo = hi;
+    }
+  }
+  *begin = lo;
+  *end = hi;
+}
+
 }  // namespace
 
 Tensor rms_norm(const Tensor& input, const Tensor& weight, float eps) {
@@ -323,7 +349,8 @@ Tensor softmax(const Tensor& input) {
   return out;
 }
 
-Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
+Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
+                      int64_t window, float softcap) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
@@ -343,34 +370,41 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
   for_rows(matrices, queries * keys, [&](int64_t matrix) {
     for (int64_t query = 0; query < queries; ++query) {
       const int64_t row = matrix * queries + query;
-      // Сколько ключей видит этот запрос: себя и всё прошлое, но не больше, чем
-      // есть ключей.
-      const int64_t available = query + query_offset + 1;
-      const int64_t limit =
-          available < keys ? (available > 0 ? available : 0) : keys;
+      int64_t begin = 0;
+      int64_t end = 0;
+      visible_range(query, query_offset, keys, window, &begin, &end);
       const float* x_row = x + row * keys;
       float* y_row = y + row * keys;
 
-      // Умножение на масштаб и поиск максимума — одним проходом. Масштаб
-      // положителен, поэтому порядок «умножить, потом взять максимум» и
-      // «взять максимум, потом умножить» дали бы одно и то же; выбран первый,
-      // потому что умноженные значения всё равно нужны дальше.
+      // Умножение на масштаб, (при softcap) tanh-ограничение и поиск максимума
+      // — одним проходом. При softcap == 0 и window == 0 порядок операций
+      // прежний, поэтому результат остаётся побитово тем же.
       float maximum = -std::numeric_limits<float>::infinity();
-      for (int64_t i = 0; i < limit; ++i) {
-        y_row[i] = x_row[i] * scale;
-        if (y_row[i] > maximum) {
-          maximum = y_row[i];
+      for (int64_t i = begin; i < end; ++i) {
+        float value = x_row[i] * scale;
+        if (softcap > 0.0f) {
+          value = softcap * std::tanh(value / softcap);
+        }
+        y_row[i] = value;
+        if (value > maximum) {
+          maximum = value;
         }
       }
 
-      exp_shifted(y_row, maximum, y_row, limit);
-      const float inverse = static_cast<float>(1.0 / row_sum(y_row, limit));
-      for (int64_t i = 0; i < limit; ++i) {
-        y_row[i] *= inverse;
+      if (end > begin) {
+        exp_shifted(y_row + begin, maximum, y_row + begin, end - begin);
+        const float inverse =
+            static_cast<float>(1.0 / row_sum(y_row + begin, end - begin));
+        for (int64_t i = begin; i < end; ++i) {
+          y_row[i] *= inverse;
+        }
       }
       // Закрытые позиции: раздельная цепочка ставит туда минус бесконечность и
       // получает после экспоненты нуль. Здесь нуль пишется сразу.
-      for (int64_t i = limit; i < keys; ++i) {
+      for (int64_t i = 0; i < begin; ++i) {
+        y_row[i] = 0.0f;
+      }
+      for (int64_t i = end; i < keys; ++i) {
         y_row[i] = 0.0f;
       }
     }
@@ -380,14 +414,32 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset) {
 
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                float scale, int64_t query_offset) {
+  return masked_softmax_backward(grad_output, output, Tensor(), scale,
+                                 query_offset, 0, 0.0f);
+}
+
+Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
+                               const Tensor& scores, float scale,
+                               int64_t query_offset, int64_t window,
+                               float softcap) {
   const int64_t keys = output.dim(-1);
   const int64_t queries = output.dim(-2);
   const int64_t matrices = output.numel() / (queries * keys);
+  LLM_CHECK_MSG(
+      softcap <= 0.0f || scores.defined(),
+      "для обратного прохода с мягким ограничением нужны исходные оценки");
+  if (softcap > 0.0f) {
+    LLM_CHECK_MSG(scores.shape() == output.shape(),
+                  "оценки и выход softmax разной формы");
+  }
 
   Tensor grad_holder;
   Tensor output_holder;
+  Tensor scores_holder;
   const float* g = dense_data(grad_output, &grad_holder);
   const float* y = dense_data(output, &output_holder);
+  const float* x =
+      softcap > 0.0f ? dense_data(scores, &scores_holder) : nullptr;
 
   Tensor out = Tensor::uninitialized(output.shape());
   float* dx = out.data();
@@ -396,24 +448,62 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
   for_rows(matrices, queries * keys, [&](int64_t matrix) {
     for (int64_t query = 0; query < queries; ++query) {
       const int64_t row = matrix * queries + query;
-      const int64_t available = query + query_offset + 1;
-      const int64_t limit =
-          available < keys ? (available > 0 ? available : 0) : keys;
+      int64_t begin = 0;
+      int64_t end = 0;
+      visible_range(query, query_offset, keys, window, &begin, &end);
       const float* g_row = g + row * keys;
       const float* y_row = y + row * keys;
       float* dx_row = dx + row * keys;
 
-      const double dot = row_dot(g_row, y_row, limit);
-      for (int64_t i = 0; i < limit; ++i) {
+      const double dot = row_dot(g_row + begin, y_row + begin, end - begin);
+      for (int64_t i = begin; i < end; ++i) {
         // Порядок множителей важен: раздельная цепочка сначала считает
         // производную softmax, потом умножает её на масштаб. Другая расстановка
         // скобок дала бы другое последнее округление.
-        dx_row[i] = y_row[i] * (g_row[i] - static_cast<float>(dot)) * scale;
+        if (softcap > 0.0f) {
+          const float raw = x[row * keys + i] * scale;
+          const float t = std::tanh(raw / softcap);
+          dx_row[i] = y_row[i] * (g_row[i] - static_cast<float>(dot)) *
+                      (1.0f - t * t) * scale;
+        } else {
+          dx_row[i] = y_row[i] * (g_row[i] - static_cast<float>(dot)) * scale;
+        }
       }
-      for (int64_t i = limit; i < keys; ++i) {
+      for (int64_t i = 0; i < begin; ++i) {
+        dx_row[i] = 0.0f;
+      }
+      for (int64_t i = end; i < keys; ++i) {
         dx_row[i] = 0.0f;
       }
     }
+  });
+  return out;
+}
+
+Tensor tanh_softcap(const Tensor& input, float cap) {
+  LLM_CHECK_MSG(cap > 0.0f, "мягкое ограничение должно быть положительным");
+  Tensor holder;
+  const float* x = dense_data(input, &holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* y = out.data();
+  for_elements(input.numel(), [&](int64_t i) {
+    y[i] = cap * std::tanh(x[i] / cap);
+  });
+  return out;
+}
+
+Tensor tanh_softcap_backward(const Tensor& grad_output, const Tensor& input,
+                             float cap) {
+  LLM_CHECK_MSG(cap > 0.0f, "мягкое ограничение должно быть положительным");
+  Tensor grad_holder;
+  Tensor input_holder;
+  const float* g = dense_data(grad_output, &grad_holder);
+  const float* x = dense_data(input, &input_holder);
+  Tensor out = Tensor::uninitialized(input.shape());
+  float* dx = out.data();
+  for_elements(input.numel(), [&](int64_t i) {
+    const float t = std::tanh(x[i] / cap);
+    dx[i] = g[i] * (1.0f - t * t);
   });
   return out;
 }
@@ -523,7 +613,8 @@ Tensor gelu_backward(const Tensor& grad_output, const Tensor& input) {
   return out;
 }
 
-float attention_entropy(const Tensor& weights, int64_t query_offset) {
+float attention_entropy(const Tensor& weights, int64_t query_offset,
+                        int64_t window) {
   LLM_CHECK_MSG(weights.rank() >= 2, "матрице внимания нужны две оси");
   const int64_t keys = weights.dim(-1);
   const int64_t queries = weights.dim(-2);
@@ -539,22 +630,23 @@ float attention_entropy(const Tensor& weights, int64_t query_offset) {
   int64_t counted = 0;
   for (int64_t matrix = 0; matrix < matrices; ++matrix) {
     for (int64_t query = 0; query < queries; ++query) {
-      // Сколько ключей доступно этому запросу: он видит себя и всё прошлое.
-      const int64_t available = query + query_offset + 1;
-      if (available < 2) {
+      int64_t begin = 0;
+      int64_t end = 0;
+      visible_range(query, query_offset, keys, window, &begin, &end);
+      const int64_t count = end - begin;
+      if (count < 2) {
         // Единственный доступный ключ — энтропия ноль по построению, и делить
         // было бы не на что.
         continue;
       }
       const float* row = data + (matrix * queries + query) * keys;
       double entropy = 0.0;
-      const int64_t limit = available < keys ? available : keys;
-      for (int64_t key = 0; key < limit; ++key) {
+      for (int64_t key = begin; key < end; ++key) {
         if (row[key] > 0.0f) {
           entropy -= static_cast<double>(row[key]) * std::log(row[key]);
         }
       }
-      total += entropy / std::log(static_cast<double>(limit));
+      total += entropy / std::log(static_cast<double>(count));
       ++counted;
     }
   }
@@ -586,6 +678,190 @@ float root_mean_square(const Tensor& input) {
   const double total = row_sum_squares(data, input.numel());
   return static_cast<float>(
       std::sqrt(total / static_cast<double>(input.numel())));
+}
+
+float max_absolute(const Tensor& input) {
+  if (input.numel() == 0) {
+    return 0.0f;
+  }
+  Tensor holder;
+  const float* data = dense_data(input, &holder);
+  float maximum = 0.0f;
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    const float value = std::fabs(data[i]);
+    if (value > maximum) {
+      maximum = value;
+    }
+  }
+  return maximum;
+}
+
+float kurtosis(const Tensor& input) {
+  if (input.numel() == 0) {
+    return 0.0f;
+  }
+  Tensor holder;
+  const float* data = dense_data(input, &holder);
+  const double count = static_cast<double>(input.numel());
+  double sum = 0.0;
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    sum += data[i];
+  }
+  const double mean = sum / count;
+  double second = 0.0;
+  double fourth = 0.0;
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    const double delta = static_cast<double>(data[i]) - mean;
+    const double squared = delta * delta;
+    second += squared;
+    fourth += squared * squared;
+  }
+  second /= count;
+  fourth /= count;
+  if (second <= 0.0) {
+    return 0.0f;
+  }
+  return static_cast<float>(fourth / (second * second) - 3.0);
+}
+
+float saturated_fraction(const Tensor& input, float threshold) {
+  if (input.numel() == 0) {
+    return 0.0f;
+  }
+  Tensor holder;
+  const float* data = dense_data(input, &holder);
+  const double limit = std::fabs(static_cast<double>(threshold));
+  int64_t saturated = 0;
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    if (std::fabs(static_cast<double>(data[i])) > limit) {
+      ++saturated;
+    }
+  }
+  return static_cast<float>(static_cast<double>(saturated) /
+                            static_cast<double>(input.numel()));
+}
+
+float mean_value(const Tensor& input) {
+  if (input.numel() == 0) {
+    return 0.0f;
+  }
+  Tensor holder;
+  const float* data = dense_data(input, &holder);
+  double sum = 0.0;
+  for (int64_t i = 0; i < input.numel(); ++i) {
+    sum += data[i];
+  }
+  return static_cast<float>(sum / static_cast<double>(input.numel()));
+}
+
+AttentionDiagnostics attention_diagnostics(const Tensor& weights,
+                                           int64_t query_offset,
+                                           int64_t window, int64_t heads) {
+  LLM_CHECK_MSG(weights.rank() >= 2, "матрице внимания нужны две оси");
+  const int64_t keys = weights.dim(-1);
+  const int64_t queries = weights.dim(-2);
+  const int64_t matrices = queries == 0 || keys == 0
+                               ? 0
+                               : weights.numel() / (queries * keys);
+  AttentionDiagnostics result;
+  if (matrices == 0 || queries == 0 || keys == 0) {
+    return result;
+  }
+  int64_t head_count = heads > 0 ? heads : matrices;
+  if (head_count <= 0 || matrices % head_count != 0) {
+    head_count = matrices;
+  }
+  const int64_t batches = matrices / head_count;
+  Tensor holder;
+  const float* data = dense_data(weights, &holder);
+
+  std::vector<double> head_entropy(static_cast<std::size_t>(head_count), 0.0);
+  std::vector<int64_t> head_counted(static_cast<std::size_t>(head_count), 0);
+  double distance_total = 0.0;
+  int64_t distance_count = 0;
+  double sink_total = 0.0;
+  int64_t sink_count = 0;
+  double prev_total = 0.0;
+  int64_t prev_count = 0;
+
+  for (int64_t batch = 0; batch < batches; ++batch) {
+    for (int64_t head = 0; head < head_count; ++head) {
+      const int64_t matrix = batch * head_count + head;
+      for (int64_t query = 0; query < queries; ++query) {
+        int64_t begin = 0;
+        int64_t end = 0;
+        visible_range(query, query_offset, keys, window, &begin, &end);
+        const int64_t count = end - begin;
+        if (count <= 0) {
+          continue;
+        }
+        const float* row = data + (matrix * queries + query) * keys;
+        const int64_t position = query + query_offset;
+        if (count >= 2) {
+          double entropy = 0.0;
+          for (int64_t key = begin; key < end; ++key) {
+            if (row[key] > 0.0f) {
+              entropy -= static_cast<double>(row[key]) * std::log(row[key]);
+            }
+          }
+          head_entropy[static_cast<std::size_t>(head)] +=
+              entropy / std::log(static_cast<double>(count));
+          head_counted[static_cast<std::size_t>(head)] += 1;
+        }
+        for (int64_t key = begin; key < end; ++key) {
+          const double weight = row[key] > 0.0f ? row[key] : 0.0;
+          distance_total += weight * static_cast<double>(position - key);
+        }
+        ++distance_count;
+        if (begin == 0) {
+          sink_total += row[0] > 0.0f ? row[0] : 0.0;
+          ++sink_count;
+        }
+        if (position >= 1 && position - 1 >= begin && position - 1 < end) {
+          prev_total += row[position - 1] > 0.0f ? row[position - 1] : 0.0;
+          ++prev_count;
+        }
+      }
+    }
+  }
+
+  std::vector<float> entropies;
+  entropies.reserve(static_cast<std::size_t>(head_count));
+  double entropy_sum = 0.0;
+  int64_t dead = 0;
+  for (int64_t head = 0; head < head_count; ++head) {
+    const int64_t counted = head_counted[static_cast<std::size_t>(head)];
+    const float value =
+        counted > 0
+            ? static_cast<float>(head_entropy[static_cast<std::size_t>(head)] /
+                                 static_cast<double>(counted))
+            : 0.0f;
+    entropies.push_back(value);
+    entropy_sum += value;
+    if (value > 0.95f) {
+      ++dead;
+    }
+  }
+  std::sort(entropies.begin(), entropies.end());
+  result.entropy_mean = static_cast<float>(entropy_sum / head_count);
+  result.entropy_min = entropies.front();
+  result.entropy_max = entropies.back();
+  result.entropy_median = entropies[entropies.size() / 2];
+  result.dead_head_fraction =
+      static_cast<float>(static_cast<double>(dead) / head_count);
+  result.distance_mean =
+      distance_count > 0
+          ? static_cast<float>(distance_total / static_cast<double>(distance_count))
+          : 0.0f;
+  result.sink_mass =
+      sink_count > 0
+          ? static_cast<float>(sink_total / static_cast<double>(sink_count))
+          : 0.0f;
+  result.prev_token_mass =
+      prev_count > 0
+          ? static_cast<float>(prev_total / static_cast<double>(prev_count))
+          : 0.0f;
+  return result;
 }
 
 namespace {
