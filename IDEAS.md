@@ -784,6 +784,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   параметров/FLOPs.
 - **Риск:** может оказаться перепараметризацией.
 - **Приоритет:** 3.
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_ortho` (`ffn_hidden=656,ortho_rank=6,ortho_layers={1,2}`,
+  1 536 132 параметра): **3.39710 ± 0.00110** против `28_4l`
+  3.39141 ± 0.00550 (Δ +0.0057; оба сида хуже; BPB 2.0739, acc 30.31%,
+  update_ratio 0.00111). Ортогональность и нормы сохранены, но на
+  tiny-протоколе выигрыша нет; в 5 сидов не добираем. Ветка
+  `mech/49-ortho-frames`.
 
 ### 9.6. Per-channel multi-timescale EMA residual (`50_multiscale_ema`)
 
