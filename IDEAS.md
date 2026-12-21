@@ -708,6 +708,12 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   BPB, context gain.
 - **Риск:** шумный aux-loss, нужно temperature/нормировка.
 - **Приоритет:** 1 (самый дешёвый).
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:cpc_weight=0.1` (1 536 132 параметра),
+  `cpc_horizon=4`, `cpc_temperature=0.1`: **3.39715 ± 0.01850** против
+  `28_4l` 3.39141 ± 0.00550 (Δ +0.0057; 1235 лучше на −0.0035, 1234 хуже
+  на +0.0149; BPB/context gain не улучшились). Ничья/чуть хуже, в 5 сидов
+  не добираем; ветка `mech/45-cpc-aux`, negative result сохранён.
 
 ### 9.2. Sparse dictionary FFN через k-WTA (`46_kwta_ffn`)
 

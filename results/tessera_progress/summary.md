@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-22 00:09:16
+Updated: 2026-12-22 01:07:45
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -52,6 +52,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 42_context_to_weights | tessera_4l_wide_hd64:ffn_hidden=652,hyper_rank=16,hyper_layer=1 | 2 | 3.4032 +/- 0.0122 | +0.0060 | - | -0.9169 | -0.3273 | 30.06 | 29.81 | 50.58 | 0.4018 | 2.0776 | 0.1726 | 778.9 | 2630 |
 | 43_latent_branching | tessera_4l_wide_hd64:ffn_hidden=654,branch_count=4,branch_rank=8,branch_layer=1 | 2 | 3.4000 +/- 0.0004 | +0.0029 | - | -0.9200 | -0.3304 | 29.97 | 30.14 | 50.50 | 0.4031 | 2.0757 | 0.1688 | 692.8 | 2995 |
 | 44_register_file | tessera_4l_wide_hd64:ffn_hidden=655,register_count=4,register_rank=8,register_layer=1 | 2 | 3.3982 +/- 0.0177 | +0.0011 | - | -0.9219 | -0.3322 | 29.91 | 30.28 | 50.67 | 0.4041 | 2.0745 | 0.1693 | 593.7 | 3450 |
+| 45_cpc_aux | tessera_4l_wide_hd64:cpc_weight=0.1 | 2 | 3.3971 +/- 0.0185 | +0.0000 | - | -0.9229 | -0.3333 | 29.88 | 30.53 | 50.93 | 0.4064 | 2.0739 | 0.1963 | 529.6 | 3880 |
 
 ## Per-seed val loss
 
@@ -100,6 +101,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 42_context_to_weights | 3.41180 | 3.39452 | - | - | - | 3.40316 | 0.01222 |
 | 43_latent_branching | 3.39979 | 3.40030 | - | - | - | 3.40005 | 0.00036 |
 | 44_register_file | 3.41072 | 3.38573 | - | - | - | 3.39823 | 0.01767 |
+| 45_cpc_aux | 3.41023 | 3.38406 | - | - | - | 3.39715 | 0.01850 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -119,8 +121,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 167
-- experiments: 43 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file)
+- runs: 169
+- experiments: 44 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux)
 - missing or empty required artifacts: 0
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 
