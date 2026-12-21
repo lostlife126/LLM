@@ -804,6 +804,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   эффект скорее мал.
 - **Риск:** prior art gated/EMA/SSM сильный.
 - **Приоритет:** 3 (длинный контекст).
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1`
+  (1 536 132 параметра; 4 группы часов с α≈0.12…0.99): **3.39671 ± 0.01922**
+  против `28_4l` 3.39141 ± 0.00550 (Δ +0.0053; 1235 лучше на −0.0044,
+  1234 хуже на +0.0150; BPB 2.0736, update_ratio 0.002273). На seq64 —
+  ничья/чуть хуже; в 5 сидов не добираем, длинный контекст — отдельный
+  этап. Ветка `mech/50-multiscale-ema`.
 
 ### 9.7. Adaptive latent lookahead (`51_adaptive_latent_lookahead`)
 
