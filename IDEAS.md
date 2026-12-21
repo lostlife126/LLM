@@ -726,6 +726,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   контроль мёртвых атомов (usage-loss/инициализация).
 - **Риск:** мёртвые словарные атомы, нестабильность top-k.
 - **Приоритет:** 1–2.
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:ffn=kwta,kwta_dict=985,kwta_topk=8`
+  (1 535 620 параметров; hard top-k + STE): **3.49772 ± 0.02490** против
+  `28_4l` 3.39141 ± 0.00550 (Δ **+0.1063**; оба сида хуже; ppl 33.05,
+  acc 28.22%, BPB 2.1353, update_ratio ~0.00025 против ~0.00227).
+  Negative result: заменa dense SwiGLU на k-WTA словарь при равном бюджете
+  существенно хуже; в 5 сидов не добираем. Ветка `mech/46-kwta-ffn`.
 
 ### 9.3. Signed / inhibitory event memory (`47_signed_event_memory`)
 
