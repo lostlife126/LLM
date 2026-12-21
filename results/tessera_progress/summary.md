@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-22 02:25:25
+Updated: 2026-12-22 03:00:31
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -55,6 +55,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 45_cpc_aux | tessera_4l_wide_hd64:cpc_weight=0.1 | 2 | 3.3971 +/- 0.0185 | +0.0000 | - | -0.9229 | -0.3333 | 29.88 | 30.53 | 50.93 | 0.4064 | 2.0739 | 0.1963 | 529.6 | 3880 |
 | 46_kwta_ffn | tessera_4l_wide_hd64:ffn=kwta,kwta_dict=985,kwta_topk=8 | 2 | 3.4977 +/- 0.0249 | +0.1006 | - | -0.8224 | -0.2327 | 33.05 | 28.22 | 48.96 | 0.3854 | 2.1353 | 0.1852 | 539.9 | 3795 |
 | 47_signed_event_memory | tessera_4l_wide_hd64:ffn_hidden=649,event_memory_rank=16,event_memory_layer=1,event_memory_inhibitory=1,event_memory_lambda=1.0 | 2 | 3.3929 +/- 0.0156 | -0.0043 | - | -0.9272 | -0.3376 | 29.75 | 30.05 | 50.66 | 0.4037 | 2.0713 | 0.1905 | 578.7 | 3547 |
+| 48_predictive_error_residual | tessera_4l_wide_hd64:ffn_hidden=654,delta_rank=16,delta_layer=2 | 2 | 3.3990 +/- 0.0174 | +0.0018 | - | -0.9211 | -0.3315 | 29.94 | 30.38 | 50.45 | 0.4045 | 2.0750 | 0.1649 | 464.2 | 4412 |
 
 ## Per-seed val loss
 
@@ -106,6 +107,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 45_cpc_aux | 3.41023 | 3.38406 | - | - | - | 3.39715 | 0.01850 |
 | 46_kwta_ffn | 3.51532 | 3.48011 | - | - | - | 3.49772 | 0.02490 |
 | 47_signed_event_memory | 3.40393 | 3.38181 | - | - | - | 3.39287 | 0.01564 |
+| 48_predictive_error_residual | 3.41126 | 3.38667 | - | - | - | 3.39897 | 0.01739 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -125,8 +127,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 173
-- experiments: 46 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory)
+- runs: 175
+- experiments: 47 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual)
 - missing or empty required artifacts: 0
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 
