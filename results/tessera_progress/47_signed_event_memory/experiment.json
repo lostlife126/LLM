@@ -1,0 +1,15 @@
+﻿{
+    "id":  "47_signed_event_memory",
+    "preset":  "tessera_4l_wide_hd64:ffn_hidden=649,event_memory_rank=16,event_memory_layer=1,event_memory_inhibitory=1,event_memory_lambda=1.0",
+    "base":  "tessera_4l_wide_hd64",
+    "parent":  "28_budget_4l_wide_hd64",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe"
+}

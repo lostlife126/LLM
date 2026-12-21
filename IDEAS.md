@@ -746,6 +746,12 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   LM/длинный контекст.
 - **Риск:** коллапс в нулевое чтение, нужна нормировка/λ-контроль.
 - **Приоритет:** 2–3.
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=649,event_memory_rank=16,event_memory_layer=1,event_memory_inhibitory=1,event_memory_lambda=1.0`
+  (1 536 133 параметра): **3.39287 ± 0.01564** против `28_4l`
+  3.39141 ± 0.00550 (Δ +0.0015; 1235 лучше на −0.0057, 1234 хуже на
+  +0.0086; BPB 2.0713, acc 30.05%, update_ratio 0.00381). Ничья/чуть хуже,
+  разброс вырос; в 5 сидов не добираем. Ветка `mech/47-signed-event-memory`.
 
 ### 9.4. Predictive-error residual stream / «delta-слои» (`48_predictive_error_residual`)
 
