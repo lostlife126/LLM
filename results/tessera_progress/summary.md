@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-22 04:02:57
+Updated: 2026-12-22 04:31:23
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -58,6 +58,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 48_predictive_error_residual | tessera_4l_wide_hd64:ffn_hidden=654,delta_rank=16,delta_layer=2 | 2 | 3.3990 +/- 0.0174 | +0.0018 | - | -0.9211 | -0.3315 | 29.94 | 30.38 | 50.45 | 0.4045 | 2.0750 | 0.1649 | 464.2 | 4412 |
 | 49_ortho_frames | tessera_4l_ortho | 2 | 3.3971 +/- 0.0011 | -0.0001 | - | -0.9230 | -0.3333 | 29.88 | 30.31 | 50.61 | 0.4045 | 2.0739 | 0.2154 | 423.8 | 4833 |
 | 50_multiscale_ema | tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1 | 2 | 3.3967 +/- 0.0192 | -0.0004 | - | -0.9234 | -0.3337 | 29.87 | 30.43 | 50.72 | 0.4053 | 2.0736 | 0.1946 | 633.7 | 3377 |
+| 51_adaptive_latent_lookahead | tessera_4l_wide_hd64_lookahead | 2 | 3.4013 +/- 0.0029 | +0.0042 | - | -0.9188 | -0.3291 | 30.00 | 30.28 | 50.74 | 0.4043 | 2.0764 | 0.1578 | 621.1 | 3348 |
 
 ## Per-seed val loss
 
@@ -112,6 +113,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 48_predictive_error_residual | 3.41126 | 3.38667 | - | - | - | 3.39897 | 0.01739 |
 | 49_ortho_frames | 3.39787 | 3.39632 | - | - | - | 3.39710 | 0.00110 |
 | 50_multiscale_ema | 3.41030 | 3.38312 | - | - | - | 3.39671 | 0.01922 |
+| 51_adaptive_latent_lookahead | 3.39924 | 3.40336 | - | - | - | 3.40130 | 0.00291 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -131,8 +133,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 179
-- experiments: 49 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema)
+- runs: 181
+- experiments: 50 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead)
 - missing or empty required artifacts: 0
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 

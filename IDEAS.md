@@ -824,6 +824,14 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
 - **Риск:** коллапс гейтов, compute ×K, кредит-ассайнмент; prior art
   universal/looped transformers, Coconut.
 - **Приоритет:** 3–4.
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64_lookahead` (`ffn_hidden=654,lookahead_steps=2,lookahead_rank=17,lookahead_layer=1`;
+  1 536 005 параметров; shared low-rank residual + sigmoid per-token gate):
+  **3.40130 ± 0.00291** против `28_4l` 3.39141 ± 0.00550 (Δ +0.0099; оба
+  сида хуже; BPB 2.0764, context gain 0.1578, update_ratio 0.00344).
+  Гейт адаптивный (~11% токенов с g≥0.5, mean 0.26–0.29), но мягкая
+  реализация выполняет K шагов для всех токенов; на tiny-протоколе выигрыша
+  нет. В 5 сидов не добираем; ветка `mech/51-adaptive-latent-lookahead`.
 
 ### 9.8. Writer-reader scratchpad с write-protect (`52_write_protect_scratchpad`)
 
