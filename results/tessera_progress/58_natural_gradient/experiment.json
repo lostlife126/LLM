@@ -1,0 +1,31 @@
+﻿{
+    "id":  "58_natural_gradient",
+    "preset":  "tessera_4l_wide_hd64",
+    "base":  "tessera_4l_wide_hd64",
+    "parent":  "28_budget_4l_wide_hd64",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe",
+    "env":  {
+               "LLM_NATURAL_GRADIENT":  "1",
+               "LLM_NG_MOMENTUM":  "0.9",
+               "LLM_NG_EPS":  "1e-08",
+               "LLM_NG_SCALE":  "1.0",
+               "LLM_NG_MAX_UPDATE":  "8.0",
+               "LLM_NG_NS_STEPS":  "3",
+               "LLM_NG_UPDATE_FREQ":  "1"
+           },
+    "natural_gradient":  {
+                             "enabled":  true,
+                             "method":  "muon-like spectral polar preconditioner (Newton-Schulz 3 iters) for 2D matrices; AdamW fallback for 1D/embeddings/lm_head",
+                             "matrices":  28,
+                             "parameters":  1402368,
+                             "fallback_events":  0
+                         }
+}
