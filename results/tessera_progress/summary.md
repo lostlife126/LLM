@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-23 04:32:34
+Updated: 2026-12-23 04:58:54
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -73,7 +73,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 63_hamiltonian_residual | tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1 | 2 | 3.3885 +/- 0.0062 | -0.0086 | - | -0.9315 | -0.3419 | 29.62 | 30.23 | 50.85 | 0.4048 | 2.0686 | 0.1711 | 603.7 | 3437 |
 | 64_predictive_coding_equilibrium | tessera_4l_wide_hd64:ffn_hidden=655,pc_rank=10,pc_layer=1,pc_steps=2 | 2 | 3.3984 +/- 0.0190 | +0.0012 | - | -0.9217 | -0.3321 | 29.92 | 30.07 | 50.46 | 0.4029 | 2.0746 | 0.1924 | 525.9 | 3964 |
 | 65_kfac_natural_gradient | tessera_4l_wide_hd64 | 2 | 3.4691 +/- 0.0153 | +0.0720 | - | -0.8509 | -0.2613 | 32.11 | 29.92 | 49.84 | 0.3987 | 2.1178 | 0.1886 | 749.0 | 2735 |
-| 67_polyak_ema_selfdistill | tessera_4l_wide_hd64 | 2 | 3.3806 +/- 0.0081 | -0.0165 | - | -0.9394 | -0.3498 | 29.39 | 30.62 | 50.62 | 0.4059 | 2.0638 | 0.1973 | 600.1 | 3422 |
+| 67_polyak_ema_selfdistill | tessera_4l_wide_hd64 | 5 | 3.3876 +/- 0.0089 | -0.0095 | - | -0.9324 | -0.3428 | 29.60 | 30.57 | 50.75 | 0.4057 | 2.0681 | 0.1939 | 528.0 | 3948 |
 | 77_pure_ssm_stack | tessera_4l_pure_gdn | 2 | 3.4296 +/- 0.0022 | +0.0325 | - | -0.8905 | -0.3008 | 30.87 | 29.83 | 49.83 | 0.3994 | 2.0937 | 0.1565 | 571.0 | 3587 |
 
 ## Per-seed val loss
@@ -144,7 +144,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 63_hamiltonian_residual | 3.39289 | 3.38417 | - | - | - | 3.38853 | 0.00617 |
 | 64_predictive_coding_equilibrium | 3.41183 | 3.38492 | - | - | - | 3.39838 | 0.01903 |
 | 65_kfac_natural_gradient | 3.47996 | 3.45832 | - | - | - | 3.46914 | 0.01530 |
-| 67_polyak_ema_selfdistill | 3.38634 | 3.37493 | - | - | - | 3.38064 | 0.00807 |
+| 67_polyak_ema_selfdistill | 3.38634 | 3.37493 | 3.38563 | 3.39899 | 3.39233 | 3.38764 | 0.00892 |
 | 77_pure_ssm_stack | 3.42809 | 3.43115 | - | - | - | 3.42962 | 0.00216 |
 
 ## Reference anchors (frozen, 5 seeds)
@@ -165,7 +165,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 213
+- runs: 216
 - experiments: 66 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature, 56_sleep_replay, 57_homeostatic_synaptic_scaling, 58_natural_gradient, 59_wavelet_lifting, 60_morphogen_field, 61_neuromodulation, 62_developmental_pruning, 63_hamiltonian_residual, 64_predictive_coding_equilibrium, 65_kfac_natural_gradient, 67_polyak_ema_selfdistill, 77_pure_ssm_stack)
 - missing or empty required artifacts: 4
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
