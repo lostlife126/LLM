@@ -1,0 +1,30 @@
+﻿{
+    "id":  "62_developmental_pruning",
+    "preset":  "tessera_4l_wide_hd64",
+    "base":  "tessera_4l_wide_hd64",
+    "parent":  "28_budget_4l_wide_hd64",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe",
+    "developmental_pruning":  {
+        "enabled":  true,
+        "overgrow_hidden":  700,
+        "prune_step":  1000,
+        "prune_to_hidden":  657,
+        "overgrown_parameters":  1602180,
+        "final_parameters":  1536132,
+        "criterion":  "per-layer top-K by ||gate[:,j]||_2 + ||up[:,j]||_2 + ||down[j,:]||_2",
+        "optimizer_after_prune":  "recreated (AdamW moments reset)",
+        "env":  [
+            "LLM_DEVELOP_OVERGROW=700",
+            "LLM_DEVELOP_PRUNE_STEP=1000",
+            "LLM_DEVELOP_PRUNE_TO=657"
+        ]
+    }
+}
