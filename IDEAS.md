@@ -843,6 +843,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
 - **Проверка:** synthetic copy/associative recall, затем длинный контекст.
 - **Риск:** сложность обучения гейтов; prior art NTM/DNC сильный.
 - **Приоритет:** 4.
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=653,scratch_slots=4,scratch_rank=8,scratch_layer=1`
+  (1 536 132 параметра; read-before-write, write-protect, keep/overwrite/erase):
+  **3.39903 ± 0.00231** против `28_4l` 3.39141 ± 0.00550 (Δ +0.0076; оба
+  сида хуже; BPB 2.0750, context gain 0.1825, update_ratio 0.00329).
+  Синтетика copy/recall и `KvCache` корректны, но на tiny-протоколе выигрыша
+  нет; в 5 сидов не добираем. Ветка `mech/52-write-protect-scratchpad`.
 
 ### 9.9. Отрицательные / анти-эксперты (`53_anti_experts`)
 
