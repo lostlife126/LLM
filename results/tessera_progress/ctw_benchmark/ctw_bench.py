@@ -55,6 +55,7 @@ def pre_tokenize(text):
     i = 0
     n = len(text)
     while i < n:
+        start = i
         if text[i] == 32 and i + 1 < n and not is_space(text[i + 1]):
             i += 1  # ведущий пробел прилипает к непробельному куску
         head = text[i]
@@ -62,22 +63,22 @@ def pre_tokenize(text):
             j = i
             while j < n and is_letter(text[j]):
                 j += 1
-            chunks.append(bytes(text[i:j]))
+            chunks.append(bytes(text[start:j]))
             i = j
         elif is_digit(head):
             j = i
             while j < n and is_digit(text[j]):
                 j += 1
-            chunks.append(bytes(text[i:j]))
+            chunks.append(bytes(text[start:j]))
             i = j
         elif is_space(head):
             j = i
             while j < n and is_space(text[j]):
                 j += 1
-            chunks.append(bytes(text[i:j]))
+            chunks.append(bytes(text[start:j]))
             i = j
         else:
-            chunks.append(bytes(text[i:i + 1]))
+            chunks.append(bytes(text[start:i + 1]))
             i += 1
     return chunks
 
@@ -199,7 +200,11 @@ def eval_stream(tokens, start, length, counts, totals, uni, depths, w,
                 if p is not None:
                     psum += w[d] * p
                     wsum += w[d]
-            p = psum / wsum
+            if wsum <= 0.0:
+                # Пустой контекст в начале окна: доступна только глубина 0.
+                p = kt_prob(0, ctx, x, counts, totals, uni)
+            else:
+                p = psum / wsum
             total_nats += -math.log(p)
             bits += -math.log2(p)
             nbytes += tbytes[x]
