@@ -1295,7 +1295,7 @@ seq 64, dropout 0, `eval_batches=8`, Release AVX2, 4 потока; сиды
 | 50 | `50_multiscale_ema` | `tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1` (1 536 132), 4 группы часов, `α=sigmoid(θ)`, low-rank чтение `W s_t`, состояние в `KvCache`; чекпоинт v23 | **скрининг 2/2**: 3.39671 ± 0.01922, Δ +0.0053 к `28_4l` (1 сид лучше, 1 хуже, разброс выше; BPB 2.0736, update_ratio 0.002273) — ничья/чуть хуже на seq64, не прошёл; ветка `mech/50-multiscale-ema`, реализация/тесты v23 остаются |
 | 51 | `51_adaptive_latent_lookahead` | `tessera_4l_wide_hd64_lookahead` (`ffn_hidden=654,lookahead_steps=2,lookahead_rank=17,lookahead_layer=1`, 1 536 005), shared low-rank residual блок + per-token gate (sigmoid), K=2; чекпоинт v23 | **скрининг 2/2**: 3.40130 ± 0.00291, Δ +0.0099 к `28_4l` (оба сида хуже; BPB 2.0764, context gain 0.1578, update_ratio 0.00344; gate активен ~11%, mean ~0.26–0.29) — хуже, не прошёл; ветка `mech/51-adaptive-latent-lookahead`, реализация/тесты v23 остаются |
 | 52 | `52_write_protect_scratchpad` | `tessera_4l_wide_hd64:ffn_hidden=653,scratch_slots=4,scratch_rank=8,scratch_layer=1` (1 536 132), read-before-write, write-protect, keep/overwrite/erase softmax-гейты, состояние в `KvCache`; чекпоинт v23 | **скрининг 2/2**: 3.39903 ± 0.00231, Δ +0.0076 к `28_4l` (оба сида хуже; BPB 2.0750, context gain 0.1825, update_ratio 0.00329) — хуже, не прошёл; ветка `mech/52-write-protect-scratchpad`, реализация/тесты v23 остаются |
-| 53 | `53_anti_experts` | отрицательные/анти-эксперты в FFN/MoE (вычитаемый вклад) | новая идея; риск нестабильности |
+| 53 | `53_anti_experts` | `tessera_4l_wide_hd64_anti` (1 536 132; 2 routed top-2 + 1 shared + 1 anti, `moe_ffn_hidden=164`, `moe_anti_scale=0.5`, sigmoid-гейты), anti-router + anti-эксперт; чекпоинт v23 | **скрининг 2/2**: 3.39678 ± 0.00383, Δ +0.0054 к `28_4l` (оба сида хуже; BPB 2.0737, context gain 0.1811, update_ratio 0.00414; anti-ветка обучается) — хуже, не прошёл; ветка `mech/53-anti-experts`, реализация/тесты v23 остаются |
 | — | отложено | hash/VQ/PQ/byte-level/PKM эмбеддинги; adaptive/hierarchical/sampled softmax; `mixtral_moe`; `deepseek_moe`/`v3_2_sparse`/V4; long-context | **Tier 4**: только при смене цели/большом словаре/длинном контексте |
 
 ### Собственные мысли по улучшению кода (код-уровень)
@@ -1601,6 +1601,14 @@ acc 23.46%, BPB 2.3385, 680.5 с); `22_mistral_dense` — **3.60041 ± 0.01718**
 
 Оценка: `45` и `46` — самые дешёвые и вероятные для 2000 шагов; `47/48` —
 следом; `50/51` — только после перехода к длинному контексту/синтетике.
+
+**Итог 45–53 (22.12.2026):** все 9 механизмов реализованы, покрыты тестами
+и скринированы на 2 сидах против `28_4l`; ни один не превзошёл базу, в 5
+сидов/fullval не добирался. Δ val loss к `28_4l` (1234–1235): `47` +0.0015
+(лучший, ничья/чуть хуже), `50` +0.0053 (на seq64), `53` +0.0054, `45` +0.0057,
+`49` +0.0057, `48` +0.0076, `52` +0.0076, `51` +0.0099, `46` +0.1063.
+Реализации/тесты/отчёты/чекпоинты сохранены в ветках `mech/45-cpc-aux` …
+`mech/53-anti-experts`; `main` содержит baseline-код и сводную документацию.
 
 ### Протокол выполнения механизмов 45–53 (согласовано 22.12.2026)
 
