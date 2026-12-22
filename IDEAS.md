@@ -1096,6 +1096,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   последовательности; только потом LM/длинный протокол.
 - **Риск/приоритет:** на 4L/seq64 вероятно не окупится; **Tier C, высокая
   новизна.**
+- **Результат (22.12.2026, 2 сида 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1`
+  (1 536 070 параметров; leapfrog `(q,p)`, `V(q)=0.5||qA||²`, 2 шага):
+  **3.38853 ± 0.00617** против `28_4l` 3.39141 ± 0.00550 (Δ −0.0029; оба
+  сида чуть лучше; BPB 2.0686, context gain 0.1711). Сигнал слабый, в
+  пределах шума; 5 сидов не запускались, смысл — длинный контекст/глубина.
+  Ветка `mech/63-hamiltonian-residual`.
 
 #### `64_predictive_coding_equilibrium` — иерархический predictive coding
 - **Метафора:** кора как иерархия предсказаний и ошибок; восприятие —
