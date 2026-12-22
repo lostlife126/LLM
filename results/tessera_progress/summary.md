@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-22 13:40:49
+Updated: 2026-12-22 14:21:45
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -62,6 +62,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 52_write_protect_scratchpad | tessera_4l_wide_hd64:ffn_hidden=653,scratch_slots=4,scratch_rank=8,scratch_layer=1 | 2 | 3.3990 +/- 0.0023 | +0.0019 | - | -0.9211 | -0.3314 | 29.93 | 30.21 | 50.74 | 0.4041 | 2.0750 | 0.1825 | 703.8 | 2967 |
 | 53_anti_experts | tessera_4l_wide_hd64_anti | 2 | 3.3968 +/- 0.0038 | -0.0004 | - | -0.9233 | -0.3337 | 29.87 | 29.95 | 50.52 | 0.4022 | 2.0737 | 0.1811 | 693.2 | 2955 |
 | 54_divisive_normalization | tessera_4l_wide_hd64:ffn_hidden=656,divnorm_layers=6,divnorm_targets=3 | 2 | 3.3932 +/- 0.0115 | -0.0039 | - | -0.9269 | -0.3372 | 29.76 | 30.25 | 50.94 | 0.4050 | 2.0715 | 0.1649 | 499.9 | 4154 |
+| 55_adaptive_attention_temperature | tessera_4l_wide_hd64:ffn_hidden=656,attn_temp_layers=14,attn_temp_per_query=true | 2 | 3.3994 +/- 0.0004 | +0.0023 | - | -0.9207 | -0.3310 | 29.95 | 30.30 | 50.94 | 0.4045 | 2.0753 | 0.1751 | 641.9 | 3229 |
 
 ## Per-seed val loss
 
@@ -120,6 +121,7 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 52_write_protect_scratchpad | 3.40066 | 3.39739 | - | - | - | 3.39903 | 0.00231 |
 | 53_anti_experts | 3.39948 | 3.39407 | - | - | - | 3.39678 | 0.00383 |
 | 54_divisive_normalization | 3.40134 | 3.38509 | - | - | - | 3.39322 | 0.01149 |
+| 55_adaptive_attention_temperature | 3.39971 | 3.39911 | - | - | - | 3.39941 | 0.00042 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -139,8 +141,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 187
-- experiments: 53 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization)
+- runs: 189
+- experiments: 54 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature)
 - missing or empty required artifacts: 0
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 

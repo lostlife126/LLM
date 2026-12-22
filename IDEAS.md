@@ -927,6 +927,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   `28_4l`; контролировать энтропию/долю attention-массы, не дать схлопнуться
   в one-hot/uniform.
 - **Риск/приоритет:** коллапс температуры; **Tier A, приоритет 1–2.**
+- **Результат (22.12.2026, скрининг 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=656,attn_temp_layers=14,attn_temp_per_query=true`
+  (1 536 132 параметра; per-query `τ=exp(tanh_softcap(hW,2))` на слоях 1–3):
+  **3.39941 ± 0.00042** против `28_4l` 3.39141 ± 0.00550 (Δ +0.0080; оба
+  сида хуже; BPB 2.0753, context gain 0.1751, update_ratio 0.00377).
+  Веса `attn_temp_weight` малы (τ≈1.14–1.31), энтропия внимания почти не
+  изменилась; в 5 сидов не добираем. Ветка `mech/55-adaptive-attention-temperature`.
 
 #### `56_sleep_replay` — сон/консолидация (training-time)
 - **Метафора:** гиппокамп—неокортекс: во сне мозг повторяет значимые
