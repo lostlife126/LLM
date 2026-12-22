@@ -208,6 +208,11 @@ Mistral/DeepSeek и других открытых моделей, творчес
 | `52_write_protect_scratchpad` | `tessera_4l_wide_hd64:ffn_hidden=653,scratch_slots=4,scratch_rank=8,scratch_layer=1` (1 536 132), `lr=7e-4`, clip5; read-before-write, write-protect, keep/overwrite/erase, состояние в `KvCache`, чекпоинт v23; скрининг 1234–1235: **3.39903 ± 0.00231** (Δ +0.0076 к `28_4l` — оба сида хуже; BPB 2.0750, acc 30.21%, update_ratio 0.00329) | скрининг 2/2 (не прошёл) | `52_write_protect_scratchpad/experiment.md` |
 | `53_anti_experts` | `tessera_4l_wide_hd64_anti` (1 536 132; 2 routed top-2 + 1 shared + 1 anti, ширина 164, `moe_anti_scale=0.5`, sigmoid-гейты), `lr=7e-4`, clip5; anti-router + anti-эксперт, чекпоинт v23; скрининг 1234–1235: **3.39678 ± 0.00383** (Δ +0.0054 к `28_4l` — оба сида хуже; BPB 2.0737, context gain 0.1811, update_ratio 0.00414) | скрининг 2/2 (не прошёл) | `53_anti_experts/experiment.md` |
 
+**Все 9 идей 45–53 попробованы** (реализованы, протестированы, скринированы
+на 2 сидах против `28_4l`); ни одна не дала устойчивого улучшения и не была
+расширена до 5 сидов/fullval. Разбор попыток и причин —
+`postmortem_45_53.md`; новые принципы-кандидаты — `IDEAS.md` §10.
+
 Полная таблица прогресса и per-seed значения — в `summary.md` (обновляется
 скриптом `make_summary.ps1`). Сводное сравнение всех семейств (Qwen / Gemma /
 Tessera / Mistral / DeepSeek) на 5 сидах в одном протоколе —

@@ -1296,6 +1296,17 @@ seq 64, dropout 0, `eval_batches=8`, Release AVX2, 4 потока; сиды
 | 51 | `51_adaptive_latent_lookahead` | `tessera_4l_wide_hd64_lookahead` (`ffn_hidden=654,lookahead_steps=2,lookahead_rank=17,lookahead_layer=1`, 1 536 005), shared low-rank residual блок + per-token gate (sigmoid), K=2; чекпоинт v23 | **скрининг 2/2**: 3.40130 ± 0.00291, Δ +0.0099 к `28_4l` (оба сида хуже; BPB 2.0764, context gain 0.1578, update_ratio 0.00344; gate активен ~11%, mean ~0.26–0.29) — хуже, не прошёл; ветка `mech/51-adaptive-latent-lookahead`, реализация/тесты v23 остаются |
 | 52 | `52_write_protect_scratchpad` | `tessera_4l_wide_hd64:ffn_hidden=653,scratch_slots=4,scratch_rank=8,scratch_layer=1` (1 536 132), read-before-write, write-protect, keep/overwrite/erase softmax-гейты, состояние в `KvCache`; чекпоинт v23 | **скрининг 2/2**: 3.39903 ± 0.00231, Δ +0.0076 к `28_4l` (оба сида хуже; BPB 2.0750, context gain 0.1825, update_ratio 0.00329) — хуже, не прошёл; ветка `mech/52-write-protect-scratchpad`, реализация/тесты v23 остаются |
 | 53 | `53_anti_experts` | `tessera_4l_wide_hd64_anti` (1 536 132; 2 routed top-2 + 1 shared + 1 anti, `moe_ffn_hidden=164`, `moe_anti_scale=0.5`, sigmoid-гейты), anti-router + anti-эксперт; чекпоинт v23 | **скрининг 2/2**: 3.39678 ± 0.00383, Δ +0.0054 к `28_4l` (оба сида хуже; BPB 2.0737, context gain 0.1811, update_ratio 0.00414; anti-ветка обучается) — хуже, не прошёл; ветка `mech/53-anti-experts`, реализация/тесты v23 остаются |
+| 54 | `54_divisive_normalization` | латеральное торможение/делительная нормализация с контекстным пулом | кандидат (обсуждение, не реализован); Tier A |
+| 55 | `55_adaptive_attention_temperature` | адаптивная per-head/токенная температура/энтропия softmax | кандидат; Tier A |
+| 56 | `56_sleep_replay` | replay по surprise/loss + консолидация (training-time) | кандидат; Tier A |
+| 57 | `57_homeostatic_synaptic_scaling` | homeostatic plasticity: адаптивный масштаб/weight decay по активности | кандидат; Tier A |
+| 58 | `58_natural_gradient` | Fisher-Rao / natural gradient / K-FAC-подобное предобусловливание | кандидат; Tier A |
+| 59 | `59_wavelet_lifting` | invertible wavelet lifting / RG-грубая грануляция | кандидат; Tier B (длинный контекст) |
+| 60 | `60_morphogen_field` | reaction-diffusion / Turing-поле по позициям | кандидат; Tier B |
+| 61 | `61_neuromodulation` | глобальное low-dim состояние удивления/энтропии, модулирующее слои | кандидат; Tier B |
+| 62 | `62_developmental_pruning` | overgrowth → важностный прунинг до 1.536M | кандидат; Tier C (меняет training-бюджет) |
+| 63 | `63_hamiltonian_residual` | symplectic/Hamiltonian обратимый residual | кандидат; Tier C |
+| 64 | `64_predictive_coding_equilibrium` | итеративная релаксация иерархического predictive coding | кандидат; Tier C |
 | — | отложено | hash/VQ/PQ/byte-level/PKM эмбеддинги; adaptive/hierarchical/sampled softmax; `mixtral_moe`; `deepseek_moe`/`v3_2_sparse`/V4; long-context | **Tier 4**: только при смене цели/большом словаре/длинном контексте |
 
 ### Собственные мысли по улучшению кода (код-уровень)
@@ -1609,6 +1620,17 @@ acc 23.46%, BPB 2.3385, 680.5 с); `22_mistral_dense` — **3.60041 ± 0.01718**
 `49` +0.0057, `48` +0.0076, `52` +0.0076, `51` +0.0099, `46` +0.1063.
 Реализации/тесты/отчёты/чекпоинты сохранены в ветках `mech/45-cpc-aux` …
 `mech/53-anti-experts`; `main` содержит baseline-код и сводную документацию.
+
+**Ретроспектива 45–53 и новые принципы (22.12.2026):** разбор того, что
+именно пробовали и почему не сработало, — `results/tessera_progress/postmortem_45_53.md`.
+Новые кандидаты (обсуждение, ещё не реализованы) — карточки в `IDEAS.md` §10:
+- Tier A (текущий 2000/seq64, без кражи FFN): `54_divisive_normalization`,
+  `55_adaptive_attention_temperature`, `56_sleep_replay`,
+  `57_homeostatic_synaptic_scaling`, `58_natural_gradient`;
+- Tier B (длинный контекст/синтетика): `59_wavelet_lifting`,
+  `60_morphogen_field`, `61_neuromodulation`;
+- Tier C (смелые/высокий риск): `62_developmental_pruning`,
+  `63_hamiltonian_residual`, `64_predictive_coding_equilibrium`.
 
 ### Протокол выполнения механизмов 45–53 (согласовано 22.12.2026)
 
