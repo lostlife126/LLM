@@ -1,0 +1,42 @@
+﻿{
+    "id":  "65_kfac_natural_gradient",
+    "preset":  "tessera_4l_wide_hd64",
+    "base":  "tessera_4l_wide_hd64",
+    "parent":  "28_budget_4l_wide_hd64",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe",
+    "kfac":  {
+        "enabled":  true,
+        "matrices":  "28 (attention Q/K/V/O + FFN gate/up/down во всех 4 слоях)",
+        "parameters":  1402368,
+        "factors":  "A = EMA(E[x x^T]), G = EMA(E[delta delta^T])",
+        "factor_every":  10,
+        "inverse_every":  50,
+        "ema_decay":  0.9,
+        "damping":  0.05,
+        "damping_kind":  "relative: (S + damping*mean(diag(S))*I)^-1",
+        "momentum":  0.9,
+        "lr_scale":  1.0,
+        "normalize_update":  true,
+        "max_update":  8.0,
+        "schedule":  "lr_kfac = scheduled_lr * lr_scale; weight_decay decoupled по scheduled_lr",
+        "env":  [
+            "LLM_KFAC=1",
+            "LLM_KFAC_LR=1.0",
+            "LLM_KFAC_DAMPING=0.05",
+            "LLM_KFAC_EMA=0.9",
+            "LLM_KFAC_MOMENTUM=0.9",
+            "LLM_KFAC_FACTOR_EVERY=10",
+            "LLM_KFAC_INVERSE_EVERY=50",
+            "LLM_KFAC_MAX_UPDATE=8.0",
+            "LLM_KFAC_NORMALIZE=1"
+        ]
+    }
+}
