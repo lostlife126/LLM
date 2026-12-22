@@ -1035,6 +1035,13 @@ DeepSeek/Mistral/Tessera, сохранение negative results) — в `PLAN.md
   контекст; на seq64 может быть слабо.
 - **Риск/приоритет:** prior art conv/SSM/CA; вычислительная цена K шагов;
   **Tier B, приоритет 3.**
+- **Результат (22.12.2026, seq64-пилот 1234–1235):**
+  `tessera_4l_wide_hd64:ffn_hidden=655,morphogen_rank=8,morphogen_layer=1,morphogen_steps=2,morphogen_hidden=59`
+  (1 536 129 параметров; causal reaction-diffusion, `KvCache` +64 Б):
+  **3.39661 ± 0.01352** против `28_4l` 3.39141 ± 0.00550 (Δ +0.0052; 1234
+  хуже на +0.0109, 1235 ничья −0.0005; BPB 2.0736, context gain 0.1697).
+  На seq64 выигрыша нет; длинный контекст/волна не запускались. Ветка
+  `mech/60-morphogen-field`.
 
 #### `61_neuromodulation` — глобальное состояние / аллостаз
 - **Метафора:** дофамин/ацетилхолин/норадреналин — глобальные
