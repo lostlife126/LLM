@@ -1306,7 +1306,7 @@ seq 64, dropout 0, `eval_batches=8`, Release AVX2, 4 потока; сиды
 | 61 | `61_neuromodulation` | `tessera_4l_wide_hd64:ffn_hidden=655,nm_rank=4,nm_layer_mask=15,nm_beta=0.8` (1 535 620), causal `m_t=βm_{t-1}+(1−β)tanh(W_in h_t)`, gain `1+tanh(W_l m_t)` на всех слоях, состояние в `KvCache` (+16 Б); чекпоинт v23 | **скрининг 2/2**: 3.39978 ± 0.02449, Δ +0.0084 к `28_4l` (1234 хуже +0.0218, 1235 лучше −0.0051; BPB 2.0755, context gain 0.1880; `m_t`/gain активны) — ничья/хуже, не прошёл; ветка `mech/61-neuromodulation`, реализация/тесты v23 остаются |
 | 62 | `62_developmental_pruning` | training-time overgrowth `ffn_hidden=700` (1 602 180) → 1000 шагов → magnitude-прунинг 172 нейронов → baseline `ffn_hidden=657` (1 536 132), 1000 шагов finetune; env, финальный чекпоинт v22 | **скрининг 2/2**: 3.40497 ± 0.01335, Δ +0.0136 к `28_4l` (оба сида хуже; BPB 2.0787, context gain 0.1710; overgrown-фаза тоже без выигрыша) — хуже, не прошёл; ветка `mech/62-developmental-pruning`, реализация/тесты остаются |
 | 63 | `63_hamiltonian_residual` | `tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1` (1 536 070), symplectic leapfrog `(q,p)` с low-rank `V(q)=0.5||qA||²`, 2 шага, residual-gate; чекпоинт v23 | **скрининг 2/2**: 3.38853 ± 0.00617, Δ −0.0029 к `28_4l` (оба сида чуть лучше; BPB 2.0686, context gain 0.1711; energy drift/обратимость проверены) — слабый сигнал/ничья в пределах шума, 5 сидов не запускались; ветка `mech/63-hamiltonian-residual`, реализация/тесты v23 остаются |
-| 64 | `64_predictive_coding_equilibrium` | итеративная релаксация иерархического predictive coding | кандидат; Tier C |
+| 64 | `64_predictive_coding_equilibrium` | `tessera_4l_wide_hd64:ffn_hidden=655,pc_rank=10,pc_layer=1,pc_steps=2` (1 535 989), 2 латентных уровня, error-нейроны, precision, K=2 релаксации, token-wise; чекпоинт v23 | **скрининг 2/2**: 3.39838 ± 0.01903, Δ +0.0070 к `28_4l` (1234 хуже +0.0165, 1235 −0.0026; BPB 2.0746, context gain 0.1924) — ничья/хуже, 5 сидов не запускались; ветка `mech/64-predictive-coding-equilibrium`, реализация/тесты v23 остаются |
 | — | отложено | hash/VQ/PQ/byte-level/PKM эмбеддинги; adaptive/hierarchical/sampled softmax; `mixtral_moe`; `deepseek_moe`/`v3_2_sparse`/V4; long-context | **Tier 4**: только при смене цели/большом словаре/длинном контексте |
 
 ### Собственные мысли по улучшению кода (код-уровень)
@@ -1631,6 +1631,16 @@ acc 23.46%, BPB 2.3385, 680.5 с); `22_mistral_dense` — **3.60041 ± 0.01718**
   `60_morphogen_field`, `61_neuromodulation`;
 - Tier C (смелые/высокий риск): `62_developmental_pruning`,
   `63_hamiltonian_residual`, `64_predictive_coding_equilibrium`.
+
+**Итог серии 54–64 (22–23.12.2026):** все 11 механизмов реализованы, покрыты
+тестами и скринированы на 1234–1235 против `28_4l`; устойчивого улучшения
+нет, в 5 сидов/fullval ни один не расширялся. Δ val loss к `28_4l`:
+`58` **−0.0085** (слабый позитив, высокая дисперсия), `63` **−0.0029**
+(оба сида чуть лучше, в пределах шума), `54` +0.0018, `60` +0.0052, `57`
++0.0061, `64` +0.0070, `55` +0.0080, `59` +0.0082, `61` +0.0084, `56` +0.0085,
+`62` +0.0136. Подробный разбор — `results/tessera_progress/postmortem_54_64.md`;
+все ветки `mech/54-...` … `mech/64-...` сохранены, `main` содержит baseline-код
+и сводную документацию.
 
 ### Протокол выполнения механизмов 45–53 (согласовано 22.12.2026)
 

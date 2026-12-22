@@ -217,11 +217,19 @@ Mistral/DeepSeek и других открытых моделей, творчес
 | `61_neuromodulation` | `tessera_4l_wide_hd64:ffn_hidden=655,nm_rank=4,nm_layer_mask=15,nm_beta=0.8` (1 535 620), `lr=7e-4`, clip5; causal `m_t=βm_{t-1}+(1−β)tanh(W_in h_t)`, gain `1+tanh(W_l m_t)` на слоях 0–3, `KvCache` +16 Б, чекпоинт v23; скрининг 1234–1235: **3.39978 ± 0.02449** (Δ +0.0084 к `28_4l` — 1234 хуже/1235 лучше; BPB 2.0755, context gain 0.1880) | скрининг 2/2 (ничья/хуже, не прошёл) | `61_neuromodulation/experiment.md` |
 | `62_developmental_pruning` | `tessera_4l_wide_hd64` финал (1 536 132, v22); training-time overgrowth `ffn_hidden=700` (1 602 180) 1000 шагов → magnitude-прунинг 172 нейронов → 657 + 1000 шагов finetune, env; скрининг 1234–1235: **3.40497 ± 0.01335** (Δ +0.0136 к `28_4l` — оба сида хуже; BPB 2.0787, context gain 0.1710) | скрининг 2/2 (хуже, не прошёл) | `62_developmental_pruning/experiment.md` |
 | `63_hamiltonian_residual` | `tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1` (1 536 070), `lr=7e-4`, clip5; symplectic leapfrog `(q,p)` с low-rank `V(q)=0.5||qA||²`, 2 шага, residual-gate, чекпоинт v23; скрининг 1234–1235: **3.38853 ± 0.00617** (Δ −0.0029 к `28_4l` — оба сида чуть лучше; BPB 2.0686, context gain 0.1711) | скрининг 2/2 (слабый сигнал/ничья в шуме; 5 сидов не запускались) | `63_hamiltonian_residual/experiment.md` |
+| `64_predictive_coding_equilibrium` | `tessera_4l_wide_hd64:ffn_hidden=655,pc_rank=10,pc_layer=1,pc_steps=2` (1 535 989), `lr=7e-4`, clip5; 2 латентных уровня `z1,z2`, error-нейроны, precision, K=2 релаксации, residual-гейт, token-wise, чекпоинт v23; скрининг 1234–1235: **3.39838 ± 0.01903** (Δ +0.0070 к `28_4l` — 1234 хуже/1235 лучше; BPB 2.0746, context gain 0.1924) | скрининг 2/2 (ничья/хуже, не прошёл) | `64_predictive_coding_equilibrium/experiment.md` |
 
 **Все 9 идей 45–53 попробованы** (реализованы, протестированы, скринированы
 на 2 сидах против `28_4l`); ни одна не дала устойчивого улучшения и не была
 расширена до 5 сидов/fullval. Разбор попыток и причин —
 `postmortem_45_53.md`; новые принципы-кандидаты — `IDEAS.md` §10.
+
+**Итог новой серии 54–64:** все 11 механизмов реализованы, протестированы и
+скринированы на 2 сидах против `28_4l`; устойчивого улучшения нет, в 5
+сидов/fullval ни один не расширялся. Слабые положительные сигналы —
+`58_natural_gradient` (Δ −0.0085, высокая дисперсия) и
+`63_hamiltonian_residual` (Δ −0.0029, оба сида чуть лучше, но в пределах шума).
+Подробный итог серии — `postmortem_54_64.md`.
 
 Полная таблица прогресса и per-seed значения — в `summary.md` (обновляется
 скриптом `make_summary.ps1`). Сводное сравнение всех семейств (Qwen / Gemma /
