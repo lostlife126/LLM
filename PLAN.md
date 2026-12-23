@@ -1832,4 +1832,13 @@ fullval 3.49628, Δ −0.00914). **Комбинация `87_combined_70_67` (70+
 способ включения/воспроизведения — `results/tessera_progress/champion_70_67.md`;
 отчёт по комбинации — `results/tessera_progress/87_combined_70_67/experiment.md`.
 
+**Перенос на реальные архитектуры (отдельные ветки):** `qwen35` — ветка
+`mech/88-qwen35-ema-ppmi`: PPMI-init (70) переносится — 5 сидов
+**3.76110 ± 0.02840** против matched control 3.79288 ± 0.02186 (Δ **−0.03178**,
+5/5, t≈−5.0); fullval 3.85658 против 3.88230 (Δ **−0.02572**, 5/5, t=−7.97).
+EMA (67) на qwen35 вредит (+0.00875), both хуже PPMI. NB: reference_5seeds/qwen35
+обучен с другим lr/clip (0.0003/1) — сравнение с matched control. Отчёт —
+`results/tessera_progress/88_qwen35/experiment.md`. `gemma3`, `gemma4` — в
+работе (ветки `mech/89-gemma3-ema-ppmi`, `mech/90-gemma4-ema-ppmi`).
+
 

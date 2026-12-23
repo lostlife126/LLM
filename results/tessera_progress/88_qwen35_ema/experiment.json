@@ -1,0 +1,15 @@
+﻿{
+    "id":  "88_qwen35_ema",
+    "preset":  "qwen35",
+    "base":  "qwen35",
+    "parent":  "reference_5seeds/qwen35",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe"
+}

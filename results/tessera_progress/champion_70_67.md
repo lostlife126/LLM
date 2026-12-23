@@ -213,3 +213,51 @@ out\build\msvc-release-avx2\eval_checkpoint.exe data\tinyshakespeare.txt data\sh
   resume с EMA отклоняется; моменты оптимизатора не усредняются (усредняются
   только веса).
 - Оба механизма по умолчанию выключены (env), baseline бит-в-бит не меняется.
+
+---
+
+## 7. Перенос на реальные архитектуры: пилот `qwen35`
+
+Первый шаг проверки переносимости — архитектура **`qwen35`** (Qwen3.5-стиль:
+`d_model=64`, 4 слоя — 3 linear-attention (GDN) + 1 full attention, `qk_norm`,
+partial RoPE 8, `attn_output_gate`, tied embedding vocab×64, `params=229 948`),
+ветка `mech/88-qwen35-ema-ppmi` (`main 2aec245` + cherry-pick 67 и 70).
+
+PPMI-init для d_model=64: `results/tessera_progress/88_qwen35/emb_init_ppmi_r64.bin`
+(1024×64 float32 LE, 262 144 байта, RMS=0.02; train-only, W=8, shift 1, p=0.5;
+энергия top-64 = 0.51025; effective rank 56.79).
+
+**Важно:** `reference_5seeds/qwen35` обучен с другим протоколом (`lr=0.0003`,
+`clip=1` против скрининговых `lr=7e-4`, `clip=5`) — поэтому сравнение с
+**matched control** (те же 2000 шагов/протокол без env механизмов), а не с
+сырым reference.
+
+2 сида 1234–1235:
+
+| конфиг | val mean±std | Δ к matched control |
+|---|---:|---:|
+| matched control (без env) | 3.78320 ± 0.02283 | — |
+| EMA (67) | 3.79195 ± 0.01988 | +0.00875 (хуже) |
+| PPMI-init (70) | 3.75115 ± 0.02655 | **−0.03205** (лучше) |
+| both (70+67) | 3.75916 ± 0.02418 | −0.02404 |
+
+5 сидов 1234–1238 (PPMI-init + matched control) + fullval:
+
+| seed | control val | PPMI val | Δ | control fullval | PPMI fullval | Δ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1234 | 3.79934 | 3.76992 | −0.02942 | 3.88562 | 3.86376 | −0.02186 |
+| 1235 | 3.76705 | 3.73237 | −0.03468 | 3.86838 | 3.83150 | −0.03688 |
+| 1236 | 3.82296 | 3.80582 | −0.01714 | 3.88005 | 3.86260 | −0.01746 |
+| 1237 | 3.77654 | 3.75141 | −0.02513 | 3.88062 | 3.85432 | −0.02629 |
+| 1238 | 3.79850 | 3.74596 | −0.05254 | 3.89685 | 3.87072 | −0.02613 |
+| **mean±std** | 3.79288 ± 0.02186 | **3.76110 ± 0.02840** | **−0.03178** (5/5, t≈−5.0) | 3.88230 ± 0.01030 | **3.85658 ± 0.01518** | **−0.02572** (5/5, t=−7.97) |
+
+**Вывод по qwen35:** `70` (PPMI/SVD-init) переносится (5/5 сидов, val и
+fullval); `67` (EMA θ̄) на qwen35 **не работает и вредит** (+0.00875: θ̄ хуже θ,
+θ-траектория бит-в-бит совпадает с control); `both` = PPMI θ с отчётом по
+худшему θ̄. На qwen35 EMA не включать. Отчёт:
+`results/tessera_progress/88_qwen35/experiment.md`.
+
+Дальше: `gemma3` (ветка `mech/89-gemma3-ema-ppmi`, d_model=128 — подходит
+существующий `emb_init_ppmi.bin` 1024×128) и `gemma4` (ветка
+`mech/90-gemma4-ema-ppmi`, d_model=64 — `emb_init_ppmi_r64.bin`).
