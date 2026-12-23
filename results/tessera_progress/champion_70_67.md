@@ -292,3 +292,58 @@ sliding pattern 6, softcaps, `scale_embeddings=true`, tied,
   супераддитивен;
 - **вывод:** на gemma3 переносятся оба механизма; лучший — **both**. Отчёт:
   `results/tessera_progress/89_gemma3/experiment.md`.
+
+---
+
+## 9. Перенос на `gemma4`
+
+`gemma4` (Gemma 4-стиль: `d_model=64`, 10 слоёв, PLE `ple_dim=32`, shared KV 5,
+per-layer `head_dim` 16/32, `ffn` 128/256, `v_norm`, `layer_output_scale`,
+`final_logit_softcapping=30`, `scale_embeddings=true`, tied,
+`params=863 754`), ветка `mech/90-gemma4-ema-ppmi` (main + cherry-pick 67 и 70).
+PPMI-init для d_model=64 — `results/tessera_progress/88_qwen35/emb_init_ppmi_r64.bin`
+(1024×64, RMS=0.02; совместим с PLE — PLE `per_layer_embedding` не затрагивается).
+
+**Важно:** `reference_5seeds/gemma4` обучен с `lr=0.0003, clip=1` (mean
+4.03292 ± 0.02311) → запущен matched control (`90_gemma4_control`, тот же
+скрининговый протокол 7e-4/clip5 без механизмов).
+
+2 сида (1234,1235): control 3.55449 ± 0.01807; EMA 3.55983 (+0.0053, хуже
+0/2 → не добран, `val_gain` отрицателен); PPMI 3.52797 (−0.0406/−0.0405 к
+control, 2/2); both 3.52821 (2/2).
+
+5 сидов 1234–1238 + fullval:
+
+| конфиг | val mean±std | Δ vs control | лучше | fullval mean±std | Δ vs control | лучше |
+|---|---:|---:|---:|---:|---:|---:|
+| control | 3.55903 ± 0.01585 | — | — | 3.65838 ± 0.01553 | — | — |
+| PPMI | 3.52722 ± 0.01726 | **−0.03181** (t=−3.90) | 5/5 | 3.62673 ± 0.00738 | **−0.03165** (t=−5.90) | 5/5 |
+| both | 3.52800 ± 0.01571 | −0.03103 (t=−3.47) | 5/5 | 3.62525 ± 0.00648 | −0.03314 (t=−5.61) | 5/5 |
+
+- both vs PPMI: val +0.00078 (PPMI чуть лучше), fullval −0.00149 (3/5, в
+  пределах шума) — вклад EMA поверх PPMI отсутствует;
+- fullval-метрики: PPMI acc 0.27137 / top5 0.47341 / BPB 2.22228 / MRR 0.37292;
+  both acc 0.27159 / top5 0.47327 / BPB 2.22137 / MRR 0.37282; control acc
+  0.26455 / top5 0.46900 / BPB 2.24167 / MRR 0.36728;
+- **вывод:** PPMI-init переносится на gemma4 (−0.0318 val / −0.0317 fullval,
+  5/5); EMA — нет. Отчёт: `results/tessera_progress/90_gemma4/experiment.md`.
+
+---
+
+## 10. Итог переноса на реальные архитектуры
+
+| архитектура (d_model) | PPMI-init (70) | EMA (67) | оба (70+67) |
+|---|---|---|---|
+| `qwen35` (64) | −0.0318 val / −0.0257 fullval, 5/5 | **+0.0088 (хуже)** | −0.0240 (хуже PPMI) |
+| `gemma3` (128) | −0.0280 / −0.0278, 4–5/5 | −0.0064 / −0.0075, 5/5 | **−0.0380 / −0.0372**, 5/5 |
+| `gemma4` (64) | −0.0318 / −0.0317, 5/5 | +0.0053 (хуже) | −0.0310 / −0.0331 (вклад EMA в шуме) |
+
+- **`70_spectral_ppmi_init` (PPMI/SVD-инициализация) переносится на все три
+  архитектуры** — устойчиво (5/5 сидов) и по val, и по fullval; для d_model=64
+  нужен файл r64 (`emb_init_ppmi_r64.bin`), для d_model=128 — `emb_init_ppmi.bin`.
+- **`67_polyak_ema_selfdistill` (EMA θ̄) переносится только на gemma3** (слабо,
+  −0.006…−0.007); на qwen35 и gemma4 вредит/в пределах шума.
+- Сравнение ведётся с matched control, т.к. `reference_5seeds` обучены с
+  `lr=0.0003, clip=1`, а скрининг — `lr=7e-4, clip=5`.
+- Ветки: `mech/88-qwen35-ema-ppmi`, `mech/89-gemma3-ema-ppmi`,
+  `mech/90-gemma4-ema-ppmi`; `main` и чистые пресеты не менялись.

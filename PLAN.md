@@ -1847,7 +1847,21 @@ EMA (67) на qwen35 вредит (+0.00875), both хуже PPMI. NB: reference_
 - **both (70+67)**: **3.36602 ± 0.01193** (Δ **−0.03796**, 5/5, t=−3.39);
   fullval **3.48318 ± 0.01495** (Δ **−0.03724**, 5/5, t=−4.39); BPB 2.0549/2.1343.
 Оба механизма переносятся на gemma3; лучший — both. Отчёт —
-`results/tessera_progress/89_gemma3/experiment.md`. `gemma4` — в работе
-(ветка `mech/90-gemma4-ema-ppmi`).
+`results/tessera_progress/89_gemma3/experiment.md`.
+
+**`gemma4`** — ветка `mech/90-gemma4-ema-ppmi`, matched control (reference
+обучен с lr=0.0003/clip=1; control 5 сидов 3.55903 ± 0.01585):
+- EMA: 2 сида хуже control (+0.0053, 0/2) → не добран; `val_gain` отрицателен;
+- PPMI-init (`emb_init_ppmi_r64.bin`): 3.52722 ± 0.01726 (Δ **−0.03181**, 5/5,
+  t=−3.90); fullval 3.62673 ± 0.00738 против 3.65838 ± 0.01553 (Δ **−0.03165**,
+  5/5, t=−5.90);
+- both (70+67): 3.52800 ± 0.01571 (Δ −0.03103, 5/5); fullval 3.62525 ± 0.00648
+  (Δ −0.03314, 5/5) — вклад EMA поверх PPMI в пределах шума.
+PPMI-init переносится на gemma4; EMA — нет. Отчёт —
+`results/tessera_progress/90_gemma4/experiment.md`.
+
+**Итог переноса:** `70` (PPMI/SVD-init) переносится на все три архитектуры
+(5/5, val и fullval); `67` (EMA θ̄) — только на gemma3 (слабо); на qwen35 и
+gemma4 EMA вредит/нейтральна. См. §10 `champion_70_67.md`.
 
 
