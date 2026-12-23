@@ -1864,4 +1864,20 @@ PPMI-init переносится на gemma4; EMA — нет. Отчёт —
 (5/5, val и fullval); `67` (EMA θ̄) — только на gemma3 (слабо); на qwen35 и
 gemma4 EMA вредит/нейтральна. См. §10 `champion_70_67.md`.
 
+**Честный gemma4 (`91_gemma4_wide`):** бюджетно-выровненный пресет
+`gemma4_wide` (1 536 130 параметров; d_model=112, per-layer ffn 160/320,
+head_dim 16/24, PLE, shared KV, v_norm, layer_output_scale, partial RoPE,
+softcap 30) — ветка `mech/91-gemma4-wide` (`3f14682`). Reference-протокол
+(lr=0.0003, clip=1, warmup=101), 5 сидов 1234–1238:
+- val **3.71165 ± 0.02022** против `gemma4` 4.03292 ± 0.02311 (Δ **−0.32127**,
+  5/5, t=−20.21) и `gemma3` 3.58861 ± 0.00980 (Δ **+0.12304**, 0/5, t=+16.27);
+- fullval **3.79635 ± 0.01796** против `gemma4` 4.08327 ± 0.02165 (Δ −0.28692)
+  и `gemma3` 3.68160 ± 0.01387 (Δ +0.11475);
+вывод: бюджет объясняет ~71–72% разрыва, но при равных параметрах `gemma4` всё
+ещё статистически значимо хуже `gemma3`. Отчёт —
+`results/tessera_progress/91_gemma4_wide/experiment.md`.
+
+**Далее (в работе):** `92_gemma4_moe` — MoE-вариант gemma4 (ветка от 91-й);
+затем `93_gemma4_moe_transfer` — перепроверка 70/67 на gemma4+MoE.
+
 

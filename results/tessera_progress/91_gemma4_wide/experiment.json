@@ -1,0 +1,18 @@
+﻿{
+    "id":  "91_gemma4_wide",
+    "preset":  "gemma4_wide",
+    "base":  "gemma4",
+    "parent":  "reference_5seeds/gemma4",
+    "seeds":  [
+                  1234,
+                  1235,
+                  1236,
+                  1237,
+                  1238
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=1 lr=0.0003 warmup_steps=101",
+    "binary":  "out/build/msvc-release-avx2/train.exe"
+}
