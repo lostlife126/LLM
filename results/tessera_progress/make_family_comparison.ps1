@@ -84,7 +84,7 @@ foreach ($p in $refGroups.Keys) {
 }
 
 # New experiments 19-22.
-foreach ($dir in (Get-ChildItem -Path $root -Directory | Where-Object { $_.Name -match '^(19|20|21|22)_' -or $_.Name -eq '28_budget_4l_wide_hd64' -or $_.Name -eq '67_polyak_ema_selfdistill' -or $_.Name -eq '70_spectral_ppmi_init' } | Sort-Object Name)) {
+foreach ($dir in (Get-ChildItem -Path $root -Directory | Where-Object { $_.Name -match '^(19|20|21|22)_' -or $_.Name -eq '28_budget_4l_wide_hd64' -or $_.Name -eq '67_polyak_ema_selfdistill' -or $_.Name -eq '70_spectral_ppmi_init' -or $_.Name -eq '87_combined_70_67' } | Sort-Object Name)) {
   $files = @(Get-ChildItem -Path $dir.FullName -Recurse -Filter '*.metrics.json' -File | Where-Object { $_.FullName -match '\\seed_\d+\\' })
   if ($files.Count -eq 0) { continue }
   $list = @()

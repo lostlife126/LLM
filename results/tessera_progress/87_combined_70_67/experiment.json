@@ -1,0 +1,32 @@
+﻿{
+    "id":  "87_combined_70_67",
+    "preset":  "tessera_4l_wide_hd64",
+    "base":  "tessera_4l_wide_hd64",
+    "parent":  "28_budget_4l_wide_hd64",
+    "seeds":  [
+                  1234,
+                  1235,
+                  1236,
+                  1237,
+                  1238
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=5 lr=0.0007",
+    "binary":  "out/build/msvc-release-avx2/train.exe",
+    "branch":  "mech/87-combined-70-67",
+    "code_commits":  [
+                         "2b23223 (cherry-pick 0fc7efe, 67_polyak_ema_selfdistill)",
+                         "5855e84 (cherry-pick 45112c1, 70_spectral_ppmi_init)"
+                     ],
+    "env":  {
+                "LLM_EMA":  "1",
+                "LLM_EMA_BETA":  "0.995",
+                "LLM_EMA_START":  "0",
+                "LLM_SELF_DISTILL":  "0",
+                "LLM_EMB_INIT":  "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\70_spectral_ppmi_init\\emb_init_ppmi.bin",
+                "LLM_GRAD_CLIP":  "5",
+                "LLM_LR":  "0.0007"
+            }
+}
