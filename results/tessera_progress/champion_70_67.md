@@ -261,3 +261,34 @@ fullval); `67` (EMA θ̄) на qwen35 **не работает и вредит** 
 Дальше: `gemma3` (ветка `mech/89-gemma3-ema-ppmi`, d_model=128 — подходит
 существующий `emb_init_ppmi.bin` 1024×128) и `gemma4` (ветка
 `mech/90-gemma4-ema-ppmi`, d_model=64 — `emb_init_ppmi_r64.bin`).
+
+---
+
+## 8. Перенос на `gemma3`
+
+`gemma3` (Gemma 3-стиль: `d_model=128`, 6 слоёв, `head_dim=64`, `qk_norm`,
+sliding pattern 6, softcaps, `scale_embeddings=true`, tied,
+`params=1 535 872`), ветка `mech/89-gemma3-ema-ppmi` (main + cherry-pick 67 и
+70). PPMI-init — готовый `results/tessera_progress/70_spectral_ppmi_init/emb_init_ppmi.bin`
+(1024×128, d_model=128).
+
+**Важно:** `reference_5seeds/gemma3` обучен с `lr=0.0003, clip=1` (val
+3.58861 ± 0.00980, fullval 3.68160) — не скрининговый протокол 7e-4/clip5 →
+запущен matched control (`89_gemma3_control`, тот же протокол без механизмов).
+
+5 сидов 1234–1238 (val / fullval):
+
+| конфиг | val mean±std | Δ vs control | лучше | fullval mean±std | Δ vs control | лучше |
+|---|---:|---:|---:|---:|---:|---:|
+| control | 3.40398 ± 0.01507 | — | — | 3.52042 ± 0.00811 | — | — |
+| ema | 3.39762 ± 0.01409 | −0.00636 (t=−4.45) | 5/5 | 3.51297 ± 0.00950 | −0.00745 (t=−5.47) | 5/5 |
+| ppmi | 3.37601 ± 0.01083 | −0.02797 (t=−2.57) | 4/5 | 3.49264 ± 0.01445 | −0.02778 (t=−3.44) | 5/5 |
+| **both** | **3.36602 ± 0.01193** | **−0.03796** (t=−3.39) | 5/5 | **3.48318 ± 0.01495** | **−0.03724** (t=−4.39) | 5/5 |
+
+- 2-сидовый скрининг (1234,1235): control 3.41223; ema 3.40477 (−0.0075);
+  ppmi 3.37152 (−0.0407); both 3.36208 (−0.0502);
+- BPB both: 2.0549 (val) / 2.1343 (fullval); EMA `val_gain` положителен на
+  всех 5 сидах (+0.00293…+0.01071), в both +0.00738…+0.01301; both немного
+  супераддитивен;
+- **вывод:** на gemma3 переносятся оба механизма; лучший — **both**. Отчёт:
+  `results/tessera_progress/89_gemma3/experiment.md`.

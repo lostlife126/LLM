@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-23 20:59:07
+Updated: 2026-12-24 00:07:31
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -95,6 +95,10 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 88_qwen35_control | qwen35 | 5 | 3.7929 +/- 0.0219 | - | -0.5051 | -0.5272 | +0.0625 | 44.39 | 24.25 | 44.38 | 0.3436 | 2.3155 | 0.1182 | 164.6 | 12450 |
 | 88_qwen35_ema | qwen35 | 2 | 3.7920 +/- 0.0199 | - | -0.5060 | -0.5281 | +0.0615 | 44.35 | 24.48 | 44.41 | 0.3453 | 2.3149 | 0.1216 | 179.4 | 11423 |
 | 88_qwen35_ppmi | qwen35 | 5 | 3.7611 +/- 0.0284 | - | -0.5369 | -0.5590 | +0.0307 | 43.01 | 24.90 | 44.93 | 0.3494 | 2.2961 | 0.1081 | 171.6 | 11998 |
+| 89_gemma3_both | gemma3 | 5 | 3.3660 +/- 0.0119 | - | -0.2226 | -0.9541 | -0.3644 | 28.96 | 30.74 | 50.88 | 0.4082 | 2.0549 | 0.2006 | 569.7 | 3609 |
+| 89_gemma3_control | gemma3 | 5 | 3.4040 +/- 0.0151 | - | -0.1846 | -0.9161 | -0.3264 | 30.09 | 30.20 | 50.54 | 0.4027 | 2.0781 | 0.1920 | 520.1 | 3962 |
+| 89_gemma3_ema | gemma3 | 5 | 3.3976 +/- 0.0141 | - | -0.1910 | -0.9225 | -0.3328 | 29.90 | 30.44 | 50.48 | 0.4040 | 2.0742 | 0.1897 | 538.7 | 3834 |
+| 89_gemma3_ppmi | gemma3 | 5 | 3.3760 +/- 0.0108 | - | -0.2126 | -0.9441 | -0.3544 | 29.26 | 30.64 | 50.80 | 0.4071 | 2.0610 | 0.2023 | 522.7 | 3939 |
 
 ## Per-seed val loss
 
@@ -186,6 +190,10 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 88_qwen35_control | 3.79934 | 3.76705 | 3.82296 | 3.77654 | 3.79850 | 3.79288 | 0.02186 |
 | 88_qwen35_ema | 3.80601 | 3.77789 | - | - | - | 3.79195 | 0.01988 |
 | 88_qwen35_ppmi | 3.76992 | 3.73237 | 3.80582 | 3.75141 | 3.74596 | 3.76110 | 0.02840 |
+| 89_gemma3_both | 3.36863 | 3.35553 | 3.37173 | 3.35264 | 3.38155 | 3.36602 | 0.01193 |
+| 89_gemma3_control | 3.41946 | 3.40500 | 3.39449 | 3.41709 | 3.38385 | 3.40398 | 0.01507 |
+| 89_gemma3_ema | 3.41525 | 3.39429 | 3.38906 | 3.40858 | 3.38092 | 3.39762 | 0.01409 |
+| 89_gemma3_ppmi | 3.37644 | 3.36659 | 3.37911 | 3.36565 | 3.39224 | 3.37601 | 0.01083 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -205,8 +213,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 268
-- experiments: 86 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature, 56_sleep_replay, 57_homeostatic_synaptic_scaling, 58_natural_gradient, 59_wavelet_lifting, 60_morphogen_field, 61_neuromodulation, 62_developmental_pruning, 63_hamiltonian_residual, 64_predictive_coding_equilibrium, 65_kfac_natural_gradient, 66_gauge_fixing, 67_polyak_ema_selfdistill, 68_loss_importance_sampling, 69_multi_token_prediction, 70_spectral_ppmi_init, 71_hierarchical_softmax_spectral, 72_lowrank_tied_head_to_ffn, 73_attention_window_realloc, 74_unified_associative_memory, 75_attention_repulsion, 76_iterated_single_block, 77_pure_ssm_stack, 79_riemannian_head, 83_sketch_second_order_attention, 84_embedding_no_wd, 85_layer_order_2l2g, 86_small_dropout, 87_combined_70_67, 88_qwen35_both, 88_qwen35_control, 88_qwen35_ema, 88_qwen35_ppmi)
+- runs: 288
+- experiments: 90 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature, 56_sleep_replay, 57_homeostatic_synaptic_scaling, 58_natural_gradient, 59_wavelet_lifting, 60_morphogen_field, 61_neuromodulation, 62_developmental_pruning, 63_hamiltonian_residual, 64_predictive_coding_equilibrium, 65_kfac_natural_gradient, 66_gauge_fixing, 67_polyak_ema_selfdistill, 68_loss_importance_sampling, 69_multi_token_prediction, 70_spectral_ppmi_init, 71_hierarchical_softmax_spectral, 72_lowrank_tied_head_to_ffn, 73_attention_window_realloc, 74_unified_associative_memory, 75_attention_repulsion, 76_iterated_single_block, 77_pure_ssm_stack, 79_riemannian_head, 83_sketch_second_order_attention, 84_embedding_no_wd, 85_layer_order_2l2g, 86_small_dropout, 87_combined_70_67, 88_qwen35_both, 88_qwen35_control, 88_qwen35_ema, 88_qwen35_ppmi, 89_gemma3_both, 89_gemma3_control, 89_gemma3_ema, 89_gemma3_ppmi)
 - missing or empty required artifacts: 4
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 

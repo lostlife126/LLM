@@ -1838,7 +1838,16 @@ fullval 3.49628, Δ −0.00914). **Комбинация `87_combined_70_67` (70+
 5/5, t≈−5.0); fullval 3.85658 против 3.88230 (Δ **−0.02572**, 5/5, t=−7.97).
 EMA (67) на qwen35 вредит (+0.00875), both хуже PPMI. NB: reference_5seeds/qwen35
 обучен с другим lr/clip (0.0003/1) — сравнение с matched control. Отчёт —
-`results/tessera_progress/88_qwen35/experiment.md`. `gemma3`, `gemma4` — в
-работе (ветки `mech/89-gemma3-ema-ppmi`, `mech/90-gemma4-ema-ppmi`).
+`results/tessera_progress/88_qwen35/experiment.md`.
+
+**`gemma3`** — ветка `mech/89-gemma3-ema-ppmi`, matched control (reference
+обучен с lr=0.0003/clip=1; control 5 сидов 3.40398 ± 0.01507):
+- EMA: 3.39762 ± 0.01409 (Δ −0.00636, 5/5); fullval 3.51297 против 3.52042 (Δ −0.00745, 5/5);
+- PPMI-init (`emb_init_ppmi.bin` 1024×128): 3.37601 ± 0.01083 (Δ −0.02797, 4/5); fullval 3.49264 (Δ −0.02778, 5/5);
+- **both (70+67)**: **3.36602 ± 0.01193** (Δ **−0.03796**, 5/5, t=−3.39);
+  fullval **3.48318 ± 0.01495** (Δ **−0.03724**, 5/5, t=−4.39); BPB 2.0549/2.1343.
+Оба механизма переносятся на gemma3; лучший — both. Отчёт —
+`results/tessera_progress/89_gemma3/experiment.md`. `gemma4` — в работе
+(ветка `mech/90-gemma4-ema-ppmi`).
 
 
