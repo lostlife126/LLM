@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-24 22:03:58
+Updated: 2026-12-25 00:55:15
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
@@ -133,6 +133,13 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 97_a2_63_ham | tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1 | 5 | 3.3992 +/- 0.0160 | +0.0020 | - | -0.9209 | -0.3313 | 29.94 | 30.21 | 50.54 | 0.4033 | 2.0751 | 0.1663 | 1431.3 | 1461 |
 | 97_a2_70_58 | tessera_4l_wide_hd64 | 2 | 3.3620 +/- 0.0068 | +0.0078 | - | -0.9581 | -0.3685 | 28.85 | 31.45 | 51.97 | 0.4157 | 2.0524 | 0.1856 | 1657.7 | 1236 |
 | 97_a2_70_63 | tessera_4l_wide_hd64:ffn_hidden=656,hamiltonian_rank=23,hamiltonian_layer=1,hamiltonian_steps=2,hamiltonian_eta=0.1 | 2 | 3.3529 +/- 0.0263 | -0.0013 | - | -0.9672 | -0.3775 | 28.59 | 31.50 | 51.66 | 0.4148 | 2.0469 | 0.1774 | 1554.0 | 1322 |
+| 98_a3_3l_base | tessera_3l_wide_hd64 | 2 | 3.4173 +/- 0.0123 | +0.0201 | - | -0.9028 | -0.3132 | 30.49 | 30.08 | 50.38 | 0.4021 | 2.0862 | 0.1711 | 1144.6 | 1790 |
+| 98_a3_3l_rms2 | tessera_3l_wide_hd64 | 2 | 3.3585 +/- 0.0228 | +0.0043 | - | -0.9616 | -0.3719 | 28.75 | 30.97 | 51.23 | 0.4116 | 2.0503 | 0.2027 | 1033.1 | 1983 |
+| 98_a3_ema_rms2 | tessera_4l_wide_hd64 | 5 | 3.3354 +/- 0.0058 | -0.0188 | - | -0.9847 | -0.3950 | 28.09 | 31.40 | 51.74 | 0.4145 | 2.0362 | 0.1778 | 704.4 | 3164 |
+| 98_a3_rms2_lr1e-3 | tessera_4l_wide_hd64 | 5 | 3.3421 +/- 0.0039 | -0.0121 | - | -0.9779 | -0.3883 | 28.28 | 31.36 | 51.51 | 0.4141 | 2.0403 | 0.1923 | 958.9 | 2140 |
+| 98_a3_rms2_lr5e-4 | tessera_4l_wide_hd64 | 2 | 3.3871 +/- 0.0247 | +0.0329 | - | -0.9329 | -0.3433 | 29.59 | 30.49 | 51.22 | 0.4071 | 2.0678 | 0.1738 | 948.1 | 2163 |
+| 98_a3_rms2_lr6e-4 | tessera_4l_wide_hd64 | 2 | 3.3719 +/- 0.0008 | +0.0177 | - | -0.9482 | -0.3586 | 29.13 | 30.74 | 51.58 | 0.4103 | 2.0584 | 0.1953 | 966.1 | 2120 |
+| 98_a3_rms2_lr8e-4 | tessera_4l_wide_hd64 | 2 | 3.3468 +/- 0.0186 | -0.0074 | - | -0.9732 | -0.3836 | 28.42 | 31.22 | 51.50 | 0.4132 | 2.0432 | 0.2141 | 864.9 | 2370 |
 
 ## Per-seed val loss
 
@@ -262,6 +269,13 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 | 97_a2_63_ham | 3.39289 | 3.38417 | 3.40049 | 3.42578 | 3.39246 | 3.39916 | 0.01596 |
 | 97_a2_70_58 | 3.36678 | 3.35716 | - | - | - | 3.36197 | 0.00680 |
 | 97_a2_70_63 | 3.37147 | 3.33431 | - | - | - | 3.35289 | 0.02628 |
+| 98_a3_3l_base | 3.42595 | 3.40856 | - | - | - | 3.41726 | 0.01230 |
+| 98_a3_3l_rms2 | 3.37462 | 3.34237 | - | - | - | 3.35850 | 0.02280 |
+| 98_a3_ema_rms2 | 3.34137 | 3.33136 | 3.32940 | 3.33307 | 3.34178 | 3.33540 | 0.00579 |
+| 98_a3_rms2_lr1e-3 | 3.34479 | 3.34563 | 3.34309 | 3.33570 | 3.34145 | 3.34213 | 0.00394 |
+| 98_a3_rms2_lr5e-4 | 3.40460 | 3.36966 | - | - | - | 3.38713 | 0.02471 |
+| 98_a3_rms2_lr6e-4 | 3.37130 | 3.37241 | - | - | - | 3.37186 | 0.00078 |
+| 98_a3_rms2_lr8e-4 | 3.36000 | 3.33367 | - | - | - | 3.34684 | 0.01862 |
 
 ## Reference anchors (frozen, 5 seeds)
 
@@ -281,8 +295,8 @@ Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
 
 ## Verification
 
-- runs: 387
-- experiments: 124 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature, 56_sleep_replay, 57_homeostatic_synaptic_scaling, 58_natural_gradient, 59_wavelet_lifting, 60_morphogen_field, 61_neuromodulation, 62_developmental_pruning, 63_hamiltonian_residual, 64_predictive_coding_equilibrium, 65_kfac_natural_gradient, 66_gauge_fixing, 67_polyak_ema_selfdistill, 68_loss_importance_sampling, 69_multi_token_prediction, 70_spectral_ppmi_init, 71_hierarchical_softmax_spectral, 72_lowrank_tied_head_to_ffn, 73_attention_window_realloc, 74_unified_associative_memory, 75_attention_repulsion, 76_iterated_single_block, 77_pure_ssm_stack, 79_riemannian_head, 83_sketch_second_order_attention, 84_embedding_no_wd, 85_layer_order_2l2g, 86_small_dropout, 87_combined_70_67, 88_qwen35_both, 88_qwen35_control, 88_qwen35_ema, 88_qwen35_ppmi, 89_gemma3_both, 89_gemma3_control, 89_gemma3_ema, 89_gemma3_ppmi, 90_gemma4_both, 90_gemma4_control, 90_gemma4_ema, 90_gemma4_ppmi, 91_gemma4_wide, 92_gemma4_moe, 93_gemma4_moe_both, 93_gemma4_moe_control, 93_gemma4_moe_ema, 93_gemma4_moe_ppmi, 94_a1_k2, 94_a1_p025, 94_a1_rank96, 94_a1_rms05, 94_a1_rms2, 94_a1_w16, 94_a1_w4, 94_a1_zfill, 95_a1_initstd04, 95_a1_random_rms02, 95_a1_random_rms04, 95_a1_rms03, 95_a1_rms05, 95_a1_rms06, 96_a1_4000_base, 96_a1_4000_rms2, 96_a1_blend05, 96_a1_blend075, 96_a1_untied_base, 96_a1_untied_ppmi, 97_a2_58_ng, 97_a2_63_ham, 97_a2_70_58, 97_a2_70_63)
+- runs: 407
+- experiments: 131 (01_vnorm_off, 02_long_vnorm_off, 03_shared_vnorm_off, 04_sandwich_norm, 05_softcap, 06_local_window, 07_tessera_6l, 08_long_sandwich, 09_shared_sandwich, 10_wide_sandwich, 11_wide_long_sandwich, 12_wide_long_hd64, 13_protocol_clip5_wide_hd64, 14_protocol_fullval_wide_hd64, 15_protocol_lr2e4_wide_hd64, 16_protocol_steps4000_wide_hd64, 17_budget_lr4e4_wide_hd64, 18_budget_lr5e4_wide_hd64, 19_deepseek_mla, 20_deepseek_v2, 21_deepseek_v3, 22_mistral_dense, 23_budget_wd005_wide_hd64, 24_budget_wd02_wide_hd64, 25_budget_lr6e4_wide_hd64, 26_budget_lr7e4_wide_hd64, 27_budget_lr8e4_wide_hd64, 28_budget_4l_wide_hd64, 28_budget_8l_wide_hd64, 29_gqa4_wide_hd64, 30_budget_wide_shared, 31_budget_wide_hybrid, 32_geglu_wide_hd64, 34_mistral_tied, 35_lowrank_emb_r64_4l, 36_lowrank_emb_r32_4l, 37_cross_layer_memory_bus, 38_event_memory, 39_hierarchical_segmentation, 41_phasor_attention, 42_context_to_weights, 43_latent_branching, 44_register_file, 45_cpc_aux, 46_kwta_ffn, 47_signed_event_memory, 48_predictive_error_residual, 49_ortho_frames, 50_multiscale_ema, 51_adaptive_latent_lookahead, 52_write_protect_scratchpad, 53_anti_experts, 54_divisive_normalization, 55_adaptive_attention_temperature, 56_sleep_replay, 57_homeostatic_synaptic_scaling, 58_natural_gradient, 59_wavelet_lifting, 60_morphogen_field, 61_neuromodulation, 62_developmental_pruning, 63_hamiltonian_residual, 64_predictive_coding_equilibrium, 65_kfac_natural_gradient, 66_gauge_fixing, 67_polyak_ema_selfdistill, 68_loss_importance_sampling, 69_multi_token_prediction, 70_spectral_ppmi_init, 71_hierarchical_softmax_spectral, 72_lowrank_tied_head_to_ffn, 73_attention_window_realloc, 74_unified_associative_memory, 75_attention_repulsion, 76_iterated_single_block, 77_pure_ssm_stack, 79_riemannian_head, 83_sketch_second_order_attention, 84_embedding_no_wd, 85_layer_order_2l2g, 86_small_dropout, 87_combined_70_67, 88_qwen35_both, 88_qwen35_control, 88_qwen35_ema, 88_qwen35_ppmi, 89_gemma3_both, 89_gemma3_control, 89_gemma3_ema, 89_gemma3_ppmi, 90_gemma4_both, 90_gemma4_control, 90_gemma4_ema, 90_gemma4_ppmi, 91_gemma4_wide, 92_gemma4_moe, 93_gemma4_moe_both, 93_gemma4_moe_control, 93_gemma4_moe_ema, 93_gemma4_moe_ppmi, 94_a1_k2, 94_a1_p025, 94_a1_rank96, 94_a1_rms05, 94_a1_rms2, 94_a1_w16, 94_a1_w4, 94_a1_zfill, 95_a1_initstd04, 95_a1_random_rms02, 95_a1_random_rms04, 95_a1_rms03, 95_a1_rms05, 95_a1_rms06, 96_a1_4000_base, 96_a1_4000_rms2, 96_a1_blend05, 96_a1_blend075, 96_a1_untied_base, 96_a1_untied_ppmi, 97_a2_58_ng, 97_a2_63_ham, 97_a2_70_58, 97_a2_70_63, 98_a3_3l_base, 98_a3_3l_rms2, 98_a3_ema_rms2, 98_a3_rms2_lr1e-3, 98_a3_rms2_lr5e-4, 98_a3_rms2_lr6e-4, 98_a3_rms2_lr8e-4)
 - missing or empty required artifacts: 4
 - required per run: `<exp>_s<seed>.llmw`, `.resume`, `.metrics.json`, `.history.csv`, `.validation.csv`, `.layers.csv`, `train.log`
 
