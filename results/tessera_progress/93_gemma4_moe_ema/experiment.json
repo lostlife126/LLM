@@ -1,0 +1,15 @@
+﻿{
+    "id":  "93_gemma4_moe_ema",
+    "preset":  "gemma4_moe",
+    "base":  "gemma4_moe",
+    "parent":  "92_gemma4_moe",
+    "seeds":  [
+                  1234,
+                  1235
+              ],
+    "steps":  2000,
+    "batch":  16,
+    "dropout":  0,
+    "protocol":  "TinyShakespeare vocab=1024 steps=2000 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 4threads grad_clip=1 lr=0.0003 warmup_steps=101",
+    "binary":  "out/build/msvc-release-avx2/train.exe"
+}

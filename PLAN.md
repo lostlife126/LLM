@@ -1890,7 +1890,13 @@ sandwich norm, scale_embeddings, per-layer head_dim, softcap). Пресет
 окупается; 5 сидов/fullval не запускались. Отчёт —
 `results/tessera_progress/92_gemma4_moe/experiment.md`.
 
-**Далее (в работе):** `93_gemma4_moe_transfer` — перепроверка 70 (PPMI-init) и
-67 (EMA θ̄) на gemma4+MoE (ветка от 92-й).
+**`93_gemma4_moe_transfer`** (ветка `mech/93-gemma4-moe-transfer` = 92 + cherry-pick 67 и 70):
+PPMI-init r112 (`emb_init_ppmi_r112.bin`, 1024×112, энергия top-112 = 0.6294) —
+2 сида 3.64443 ± 0.00496 против control 3.72472 (Δ −0.08029, 2/2); 5 сидов
+**3.65295 ± 0.01121** против control 3.72818 ± 0.01598 (Δ **−0.07523**, 5/5,
+t=−15.36); fullval **3.73676 ± 0.01135** против 3.81662 ± 0.01811
+(Δ **−0.07987**, 5/5, t=−9.10) — лучше dense `gemma4_wide` (3.79635). EMA (67) на
+gemma4_moe вредит (+0.00530, 0/2); both хуже PPMI (5/5). Отчёт —
+`results/tessera_progress/93_gemma4_moe_transfer/experiment.md`.
 
 

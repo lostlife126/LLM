@@ -347,3 +347,29 @@ control, 2/2); both 3.52821 (2/2).
   `lr=0.0003, clip=1`, а скрининг — `lr=7e-4, clip=5`.
 - Ветки: `mech/88-qwen35-ema-ppmi`, `mech/89-gemma3-ema-ppmi`,
   `mech/90-gemma4-ema-ppmi`; `main` и чистые пресеты не менялись.
+
+---
+
+## 11. Перенос на `gemma4_moe` (честный gemma4 + MoE)
+
+`gemma4_moe` (1 535 090; d_model=112, 10 слоёв, PLE, shared KV, v_norm,
+layer_output_scale, partial RoPE, softcap, GeGLU-эксперты: 8 routed top-2 + 1
+shared, `moe_ffn_hidden=21`), ветка `mech/93-gemma4-moe-transfer`
+(= `mech/92-gemma4-moe` + cherry-pick 67 и 70). PPMI-init r112:
+`results/tessera_progress/93_gemma4_moe_transfer/emb_init_ppmi_r112.bin`
+(1024×112, RMS=0.02, энергия top-112 = 0.6294). Reference-протокол (lr 0.0003,
+clip 1, warmup 101), matched control `gemma4_moe`.
+
+| конфиг (5 сидов 1234–1238) | val mean±std | Δ vs control | лучше | fullval mean±std | Δ vs control | лучше |
+|---|---:|---:|---:|---:|---:|---:|
+| control | 3.72818 ± 0.01598 | — | — | 3.81662 ± 0.01811 | — | — |
+| **PPMI (r112)** | **3.65295 ± 0.01121** | **−0.07523** (t=−15.36) | **5/5** | **3.73676 ± 0.01135** | **−0.07987** (t=−9.10) | **5/5** |
+| both | 3.65668 ± 0.01053 | −0.07150 (t=−14.06) | 5/5 | 3.73918 ± 0.01105 | −0.07744 (t=−8.34) | 5/5 |
+
+- 2-сидовый скрининг: EMA +0.00530 (0/2, `val_gain` отрицателен — не добран);
+  PPMI −0.08029 (2/2); both −0.07713 (2/2).
+- **вывод:** `70` (PPMI/SVD-init) переносится на `gemma4_moe` (−0.0752 val /
+  −0.0799 fullval, 5/5) — эффект крупнее, чем на плотных gemma4/gemma3;
+  `67` (EMA θ̄) — нет. `gemma4_moe` + PPMI (fullval 3.73676) лучше dense
+  `gemma4_wide` (3.79635). Отчёт:
+  `results/tessera_progress/93_gemma4_moe_transfer/experiment.md`.
