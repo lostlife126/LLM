@@ -373,3 +373,19 @@ clip 1, warmup 101), matched control `gemma4_moe`.
   `67` (EMA θ̄) — нет. `gemma4_moe` + PPMI (fullval 3.73676) лучше dense
   `gemma4_wide` (3.79635). Отчёт:
   `results/tessera_progress/93_gemma4_moe_transfer/experiment.md`.
+
+---
+
+## 12. Тюнинг PPMI-init (A1.1, 24.12.2026)
+
+Sweep параметров PPMI (W, shift k, p, rank, RMS, zero-rows): отчёт
+`results/tessera_progress/94_a1_ppmi_sweep/experiment.md`, ветка
+`mech/94-a1-ppmi-sweep`.
+
+- **RMS = 0.04 (×2 от `init_std=0.02`)** — лучший вариант: val **3.35419 ± 0.00456**
+  (Δ к 70 −0.02597, 5/5, t=−5.63; Δ к `28_4l` −0.04296), fullval
+  **3.47758 ± 0.00410** (Δ70 −0.01449, 4/5); acc 31.00%, top5 51.63%, BPB 2.0477.
+- RMS = 0.01 — хуже (+0.041); W=4/16, p=0.25, k=2, rank96 — шум/хуже;
+  zero-fill — слабый вторичный плюс (fullval −0.00559, 5/5; val −0.00185).
+- Требуется контроль: не объясняется ли выигрыш просто масштабом
+  (random-embedding RMS 0.04; `init_std=0.04`) — следующий шаг.
