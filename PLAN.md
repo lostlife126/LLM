@@ -1877,7 +1877,20 @@ softcap 30) — ветка `mech/91-gemma4-wide` (`3f14682`). Reference-прот
 ещё статистически значимо хуже `gemma3`. Отчёт —
 `results/tessera_progress/91_gemma4_wide/experiment.md`.
 
-**Далее (в работе):** `92_gemma4_moe` — MoE-вариант gemma4 (ветка от 91-й);
-затем `93_gemma4_moe_transfer` — перепроверка 70/67 на gemma4+MoE.
+**`92_gemma4_moe`** (ветка от 91-й, `512a458`): MoE на gemma4 — `MoEFeedForward`
+переведён на GeGLU (эксперты наследуют `config.ffn`), `validate()` разрешает MoE
+с gemma4-фичами (PLE, shared KV, v_norm, layer_output_scale, rope_freqs,
+sandwich norm, scale_embeddings, per-layer head_dim, softcap). Пресет
+`gemma4_moe` = `gemma4_wide` + DeepSeek-V3-стиль MoE: 8 routed top-2 + 1 shared,
+`moe_ffn_hidden=21` (per-layer ffn → единая; −1040 от бюджета), sigmoid-скоринг,
+`moe_routed_scale=2.5`, balance bias 0.001; `params=1 535 090`. Reference-протокол,
+2 сида: val **3.72472 ± 0.02428** (1234 3.74189 / 1235 3.70755) против
+`gemma4_wide` (dense) 3.71165 ± 0.02022 (2-сид 3.71576) — **хуже на обоих сидах**
+(+0.00808/+0.00984); throughput ниже. MoE на gemma4 при равном бюджете не
+окупается; 5 сидов/fullval не запускались. Отчёт —
+`results/tessera_progress/92_gemma4_moe/experiment.md`.
+
+**Далее (в работе):** `93_gemma4_moe_transfer` — перепроверка 70 (PPMI-init) и
+67 (EMA θ̄) на gemma4+MoE (ветка от 92-й).
 
 
