@@ -186,6 +186,40 @@ Tensor sqrt(const Tensor& input) {
   return unary_op(input, [](float x) { return std::sqrt(x); });
 }
 
+Tensor absolute(const Tensor& input) {
+  return unary_op(input, [](float x) { return std::fabs(x); });
+}
+
+Tensor sign(const Tensor& input) {
+  return unary_op(input, [](float x) {
+    return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f);
+  });
+}
+
+Tensor clamp_min(const Tensor& input, float min_value) {
+  return unary_op(input, [min_value](float x) {
+    return x < min_value ? min_value : x;
+  });
+}
+
+Tensor clamp_min_grad(const Tensor& grad, const Tensor& input,
+                      float min_value) {
+  LLM_CHECK_EQ(grad.shape(), input.shape());
+  const Tensor grad_dense = grad.contiguous();
+  const Tensor input_dense = input.contiguous();
+  Tensor out = Tensor::uninitialized(input.shape());
+  const float* gp = grad_dense.data();
+  const float* ip = input_dense.data();
+  float* op = out.data();
+  const int64_t count = out.numel();
+  parallel_range(count, kElementGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      op[i] = ip[i] >= min_value ? gp[i] : 0.0f;
+    }
+  });
+  return out;
+}
+
 void copy_into(const Tensor& source, Tensor* target) {
   LLM_CHECK(target != nullptr);
   LLM_CHECK_MSG(source.shape() == target->shape(),

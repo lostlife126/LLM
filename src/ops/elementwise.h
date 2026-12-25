@@ -30,6 +30,11 @@ Tensor neg(const Tensor& input);
 Tensor exp(const Tensor& input);
 Tensor log(const Tensor& input);
 Tensor sqrt(const Tensor& input);
+Tensor absolute(const Tensor& input);
+Tensor sign(const Tensor& input);
+Tensor clamp_min(const Tensor& input, float min_value);
+// Обратный проход clamp_min: grad там, где input >= min_value, иначе 0.
+Tensor clamp_min_grad(const Tensor& grad, const Tensor& input, float min_value);
 
 // Копирует source в target на месте. Формы обязаны совпадать. В отличие от
 // присваивания тензора, пишет сквозь вид: так заполняется кусок KV-кэша, не

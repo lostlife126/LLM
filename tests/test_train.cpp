@@ -445,7 +445,8 @@ LLM_TEST(Train, ReadsOlderCheckpointFormat) {
   const std::size_t v20_fields = 16;     // hyper_rank/hyper_layer
   const std::size_t v21_fields = 24;     // branch count/rank/layer
   const std::size_t v22_fields = 24;     // register count/rank/layer
-  const std::size_t v24_fields = 28;     // Qwen4 core (12) + HC (2 x int64)
+  const std::size_t v24_fields =
+      28 + 68;  // Qwen4 core (12) + HC (16) + PLE (8 x int64 + count)
   const std::size_t added = v2_fields + v3_fields + v4_fields + v5_fields +
                             v6_fields + v7_fields + v8_fields + v9_fields +
                             v10_fields + v11_fields + v12_fields + v13_fields +

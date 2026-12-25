@@ -32,6 +32,9 @@ Var neg(const Var& input);
 Var exp(const Var& input);
 Var log(const Var& input);
 Var sqrt(const Var& input);
+Var absolute(const Var& input);
+Var sign(const Var& input);
+Var clamp_min(const Var& input, float min_value);
 
 // --- Редукции ---
 Var sum(const Var& input, const std::vector<int>& axes, bool keepdim);

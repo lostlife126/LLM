@@ -358,7 +358,8 @@ GatedDeltaNetResult gated_delta_net(const Var& q, const Var& k, const Var& v,
 }
 
 CausalConv1dSiluResult causal_conv1d_silu(const Var& input, const Var& weight,
-                                          const Tensor& initial_state) {
+                                          const Tensor& initial_state,
+                                          int64_t dilation) {
   const bool needs_grad =
       grad_enabled() && (input.requires_grad() || weight.requires_grad());
   const Tensor input_saved = input.value().contiguous();
@@ -367,7 +368,7 @@ CausalConv1dSiluResult causal_conv1d_silu(const Var& input, const Var& weight,
       initial_state.defined() ? initial_state.contiguous() : Tensor();
 
   ops::CausalConv1dSiluForward forward = ops::causal_conv1d_silu_forward(
-      input_saved, weight_saved, init_saved);
+      input_saved, weight_saved, init_saved, dilation);
   Tensor final_state = std::move(forward.final_state);
   if (!needs_grad) {
     CausalConv1dSiluResult result;
@@ -384,13 +385,13 @@ CausalConv1dSiluResult causal_conv1d_silu(const Var& input, const Var& weight,
 
   Var output = Var::from_op(
       std::move(forward.output), "causal_conv1d_silu", std::move(parents),
-      [input_node, weight_node, input_saved, weight_saved,
-       init_saved](const Tensor& grad) {
+      [input_node, weight_node, input_saved, weight_saved, init_saved,
+       dilation](const Tensor& grad) {
         Tensor grad_input;
         Tensor grad_weight;
         ops::causal_conv1d_silu_backward(grad, input_saved, weight_saved,
-                                         init_saved, &grad_input,
-                                         &grad_weight);
+                                         init_saved, &grad_input, &grad_weight,
+                                         dilation);
         if (input_node) input_node->accumulate(std::move(grad_input));
         if (weight_node) weight_node->accumulate(std::move(grad_weight));
       });

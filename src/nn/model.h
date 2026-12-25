@@ -154,6 +154,56 @@ class GatedResidual {
   Linear block_inject_weight_;
 };
 
+// Qwen4 PLE / hashed n-gram embedding (modeling_qwen4_moe.py
+// Qwen4MoeTextNGramEmbedding L789-901, Qwen4MoeTextPLELayer L905-985).
+//
+// Для слоёв из ple_layer_ids (1-based): n-граммный эмбеддинг (биграммы и
+// триграммы, детерминированные простые размеры голов и splitmix64-множители,
+// сброс контекста на EOS), проекции key/value, grouped RMSNorm (1+w),
+// гейт sign(g)*sqrt(max(|g|,1e-6)), sigmoid(gate)*value, dilated depthwise
+// conv (dilation = ngram_size) + SiLU и residual. Выход (B,S,hc*d).
+class Qwen4Ple {
+ public:
+  Qwen4Ple() {}
+  Qwen4Ple(const ModelConfig& config, int64_t layer, int64_t ple_layer_index,
+           Rng* rng);
+
+  autograd::Var forward(const autograd::Var& hidden_states,
+                        const std::vector<int32_t>& ids, int64_t batch,
+                        int64_t seq, KvCache* cache) const;
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out);
+  void freeze();
+
+ private:
+  int64_t layer_ = 0;
+  int64_t ple_layer_index_ = 0;
+  int64_t ngram_size_ = 0;
+  int64_t context_len_ = 0;
+  int64_t heads_per_ngram_ = 0;
+  int64_t ngram_heads_ = 0;
+  int64_t head_dim_ = 0;
+  int64_t embed_dim_ = 0;
+  int64_t hidden_size_ = 0;
+  int64_t hc_count_ = 0;
+  int64_t hc_dim_ = 0;
+  int64_t conv_kernel_ = 0;
+  int64_t conv_dilation_ = 0;
+  int64_t conv_state_len_ = 0;
+  int64_t eos_token_id_ = 0;
+  int32_t eos_fill_ = 0;
+  float eps_ = 1e-6f;
+  std::vector<int64_t> head_vocab_sizes_;
+  std::vector<int64_t> head_offsets_;
+  std::vector<uint64_t> layer_multipliers_;
+  autograd::Var ngram_embedding_;
+  Linear key_proj_;
+  Linear value_proj_;
+  autograd::Var norm_key_;
+  autograd::Var norm_query_;
+  autograd::Var norm_conv_;
+  autograd::Var conv_weight_;
+};
+
 // Размножение голов ключей и значений для GQA.
 //
 // Вынесено из класса и открыто ради тестов: раскладка голов — это то место,
@@ -374,7 +424,8 @@ class Block {
                         std::vector<SharedKvState>* kv_states = nullptr,
                         const autograd::Var* ple_input = nullptr,
                         std::vector<autograd::Var>* moe_aux_losses = nullptr,
-                        std::vector<MoEAuxLayerStats>* moe_aux_stats = nullptr) const;
+                        std::vector<MoEAuxLayerStats>* moe_aux_stats = nullptr,
+                         const std::vector<int32_t>* token_ids = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
@@ -404,6 +455,8 @@ class Block {
   Linear ple_inp_gate_;
   Linear ple_proj_;
   Norm ple_post_norm_;
+  // Qwen4 PLE / n-gram: существует только на слоях из ple_layer_ids.
+  Qwen4Ple qwen4_ple_;
   // Обучаемый скаляр layer_output_scale (Gemma 4).
   autograd::Var layer_output_scale_;
 };

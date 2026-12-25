@@ -145,6 +145,32 @@ Var sqrt(const Var& input) {
                     });
 }
 
+Var absolute(const Var& input) {
+  const Tensor saved = input.value();
+  return make_unary(
+      input, "absolute", ops::absolute(saved), [saved](const Tensor& grad) {
+        // d/dx |x| = sign(x).
+        return ops::mul(grad, ops::sign(saved));
+      });
+}
+
+Var sign(const Var& input) {
+  return make_unary(input, "sign", ops::sign(input.value()),
+                    [](const Tensor& grad) {
+                      // Производная sign почти всюду нулевая.
+                      return Tensor::zeros(grad.shape());
+                    });
+}
+
+Var clamp_min(const Var& input, float min_value) {
+  const Tensor saved = input.value();
+  return make_unary(
+      input, "clamp_min", ops::clamp_min(saved, min_value),
+      [saved, min_value](const Tensor& grad) {
+        return ops::clamp_min_grad(grad, saved, min_value);
+      });
+}
+
 Var sum(const Var& input, const std::vector<int>& axes, bool keepdim) {
   const Shape input_shape = input.shape();
   // Форма с сохранёнными осями нужна обратному проходу: растянуть (b, t) до

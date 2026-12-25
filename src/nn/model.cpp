@@ -68,6 +68,28 @@ float residual_init_std(const ModelConfig& config) {
          std::sqrt(2.0f * static_cast<float>(config.n_layers));
 }
 
+// Grouped RMSNorm с весом (1 + w) (Qwen4MoeTextRMSNorm, group_size=d_model):
+// вход (B,S,hc*d) делится на hc групп по d_model, каждая нормируется по RMS,
+// затем поэлементно умножается на (1 + weight). Используется PLE-слоем
+// (norm_key, norm_query, norm_conv); арифметика та же, что в GatedResidual.
+Var grouped_rms_norm_one_plus_w(const Var& input, const Var& weight,
+                                int64_t hc_count, int64_t d_model, float eps) {
+  const int64_t batch = input.shape().dim(0);
+  const int64_t seq = input.shape().dim(1);
+  LLM_CHECK_MSG(input.shape().rank() == 3 &&
+                    input.shape().dim(2) == hc_count * d_model,
+                "grouped_rms_norm: ожидается (batch, seq, hc*d_model)");
+  Var grouped =
+      autograd::reshape(input, Shape({batch, seq, hc_count, d_model}));
+  const Var sq = autograd::mul(grouped, grouped);
+  const Var variance = autograd::mean(sq, {3}, true);
+  const Var denom = autograd::sqrt(autograd::add_scalar(variance, eps));
+  grouped = autograd::div(grouped, denom);
+  const Var flat = autograd::reshape(
+      grouped, Shape({batch, seq, hc_count * d_model}));
+  return autograd::mul(flat, autograd::add_scalar(weight, 1.0f));
+}
+
 }  // namespace
 
 Norm::Norm(const ModelConfig& config, Rng* rng)
@@ -333,6 +355,242 @@ void GatedResidual::freeze() {
   if (use_combine_) {
     block_inject_weight_.freeze();
   }
+}
+
+Qwen4Ple::Qwen4Ple(const ModelConfig& config, int64_t layer,
+                   int64_t ple_layer_index, Rng* rng)
+    : layer_(layer), ple_layer_index_(ple_layer_index) {
+  ngram_size_ = config.ngram_size;
+  context_len_ = ngram_size_ - 1;
+  heads_per_ngram_ = config.heads_per_ngram;
+  ngram_heads_ = config.ngram_heads();
+  embed_dim_ = config.qwen4_ple_embed_dim();
+  head_dim_ = config.ngram_head_dim();
+  hidden_size_ = config.d_model;
+  hc_count_ = config.hc_count;
+  hc_dim_ = hc_count_ * hidden_size_;
+  conv_kernel_ = config.ple_conv_kernel_size;
+  conv_dilation_ = ngram_size_;
+  conv_state_len_ = config.qwen4_ple_conv_state_len();
+  eos_token_id_ = config.ple_eos_token_id;
+  eos_fill_ = static_cast<int32_t>(config.qwen4_ple_eos_fill());
+  eps_ = config.norm_eps;
+
+  config.ngram_head_layout(ple_layer_index_, &head_vocab_sizes_,
+                           &head_offsets_);
+  layer_multipliers_ = config.ngram_layer_multipliers(ple_layer_index_);
+  const int64_t padded_vocab = config.qwen4_ple_padded_vocab(ple_layer_index_);
+
+  // HF _init_weights: nn.Embedding/Linear — normal(std=initializer_range);
+  // RMSNorm — zeros ((1+w)); PLE conv1d.weight — zeros (L1031-1032).
+  ngram_embedding_ = Var::leaf(
+      normal_tensor(Shape({padded_vocab, head_dim_}), config.init_std, rng),
+      true, "ngram_embedding.weight");
+  key_proj_ = Linear(embed_dim_, hc_dim_, config.init_std, rng, false);
+  value_proj_ = Linear(embed_dim_, hidden_size_, config.init_std, rng, false);
+  norm_key_ = Var::leaf(Tensor::zeros(Shape({hc_dim_})), true,
+                        "norm_key.weight");
+  norm_query_ = Var::leaf(Tensor::zeros(Shape({hc_dim_})), true,
+                          "norm_query.weight");
+  norm_conv_ = Var::leaf(Tensor::zeros(Shape({hc_dim_})), true,
+                         "norm_conv.weight");
+  conv_weight_ = Var::leaf(
+      Tensor::zeros(Shape({hc_dim_, conv_kernel_})), true, "conv1d.weight");
+}
+
+Var Qwen4Ple::forward(const Var& hidden_states,
+                      const std::vector<int32_t>& ids, int64_t batch,
+                      int64_t seq, KvCache* cache) const {
+  LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
+                "Qwen4 PLE: ids.size() != batch*seq");
+  LLM_CHECK_MSG(hidden_states.shape() ==
+                    Shape({batch, seq, hc_dim_}),
+                "Qwen4 PLE: ожидается (batch, seq, hc_count*d_model)");
+  LLM_CHECK_MSG(ngram_size_ >= 2 && conv_kernel_ >= 1 && ngram_heads_ > 0,
+                "Qwen4 PLE: некорректные параметры конфигурации");
+
+  // Предыдущий n-граммный контекст (context_len id) на батч.
+  std::vector<int32_t> previous;
+  if (cache != nullptr) {
+    LLM_CHECK_MSG(cache->batch() == batch,
+                  "Qwen4 PLE: батч кэша не совпадает с батчем входа");
+    cache->read_ple_token_state(layer_, &previous);
+  } else {
+    previous.assign(static_cast<std::size_t>(batch * context_len_), eos_fill_);
+  }
+
+  // token_history = [previous_context, ids] (B, L), L = context_len + seq.
+  const int64_t history_len = context_len_ + seq;
+  std::vector<int32_t> history(
+      static_cast<std::size_t>(batch * history_len));
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t c = 0; c < context_len_; ++c) {
+      history[static_cast<std::size_t>(b * history_len + c)] =
+          previous[static_cast<std::size_t>(b * context_len_ + c)];
+    }
+    for (int64_t t = 0; t < seq; ++t) {
+      history[static_cast<std::size_t>(b * history_len + context_len_ + t)] =
+          ids[static_cast<std::size_t>(b * seq + t)];
+    }
+  }
+
+  // _shift_right_ignore_eos для shift = 0..ngram_size-1. Нужны только
+  // выходные позиции p = context_len + t (последние seq позиций истории).
+  std::vector<int32_t> shifted(
+      static_cast<std::size_t>(batch * seq * ngram_size_));
+  for (int64_t b = 0; b < batch; ++b) {
+    const int32_t* row =
+        history.data() + static_cast<std::size_t>(b * history_len);
+    int64_t last_eos_before = -1;
+    for (int64_t p = 0; p < history_len; ++p) {
+      if (p >= context_len_) {
+        const int64_t t = p - context_len_;
+        const int64_t position_in_segment =
+            p - (last_eos_before + 1);
+        for (int64_t shift = 0; shift < ngram_size_; ++shift) {
+          int32_t value = eos_fill_;
+          if (shift == 0) {
+            value = row[p];
+          } else {
+            const int64_t source = p - shift;
+            const bool valid = position_in_segment >= shift && source >= 0;
+            value = valid ? row[source] : eos_fill_;
+          }
+          shifted[static_cast<std::size_t>(
+              (b * seq + t) * ngram_size_ + shift)] = value;
+        }
+      }
+      if (eos_token_id_ >= 0 && row[p] == eos_token_id_) {
+        last_eos_before = p;
+      }
+    }
+  }
+
+  // Хэш n-грамм: биграммы (heads 0..heads_per_ngram-1), триграммы и т.д.
+  // shifted[0] * mult[0] XOR shifted[1] * mult[1] ...; затем id = mixed mod
+  // size_h + offset_h (int64-арифметика, произведение < 2^63).
+  std::vector<int32_t> ngram_ids(static_cast<std::size_t>(
+      batch * seq * ngram_heads_));
+  for (int64_t b = 0; b < batch; ++b) {
+    for (int64_t t = 0; t < seq; ++t) {
+      const int32_t* sh = shifted.data() +
+                          static_cast<std::size_t>(
+                              (b * seq + t) * ngram_size_);
+      int32_t* out = ngram_ids.data() +
+                     static_cast<std::size_t>((b * seq + t) * ngram_heads_);
+      for (int64_t ngram = 2; ngram <= ngram_size_; ++ngram) {
+        const int64_t start = (ngram - 2) * heads_per_ngram_;
+        uint64_t mixed = static_cast<uint64_t>(
+                             static_cast<int64_t>(sh[0])) *
+                         layer_multipliers_[0];
+        for (int64_t position = 1; position < ngram; ++position) {
+          mixed ^= static_cast<uint64_t>(
+                       static_cast<int64_t>(sh[position])) *
+                   layer_multipliers_[static_cast<std::size_t>(position)];
+        }
+        for (int64_t head = 0; head < heads_per_ngram_; ++head) {
+          const int64_t global_head = start + head;
+          const uint64_t size = static_cast<uint64_t>(
+              head_vocab_sizes_[static_cast<std::size_t>(global_head)]);
+          const int64_t id =
+              static_cast<int64_t>(mixed % size) +
+              head_offsets_[static_cast<std::size_t>(global_head)];
+          out[global_head] = static_cast<int32_t>(id);
+        }
+      }
+    }
+  }
+
+  if (cache != nullptr) {
+    std::vector<int32_t> next(static_cast<std::size_t>(batch * context_len_));
+    for (int64_t b = 0; b < batch; ++b) {
+      const int32_t* row =
+          history.data() + static_cast<std::size_t>(b * history_len);
+      for (int64_t c = 0; c < context_len_; ++c) {
+        next[static_cast<std::size_t>(b * context_len_ + c)] =
+            row[history_len - context_len_ + c];
+      }
+    }
+    cache->write_ple_token_state(layer_, next);
+  }
+
+  const Var flat_embedding =
+      autograd::embedding(ngram_embedding_, ngram_ids);
+  const Var embeddings =
+      autograd::reshape(flat_embedding, Shape({batch, seq, embed_dim_}));
+
+  const Var key_normed = grouped_rms_norm_one_plus_w(
+      key_proj_.forward(embeddings), norm_key_, hc_count_, hidden_size_, eps_);
+  const Var value = value_proj_.forward(embeddings);
+  const Var query_normed = grouped_rms_norm_one_plus_w(
+      hidden_states, norm_query_, hc_count_, hidden_size_, eps_);
+
+  const Var key4 = autograd::reshape(
+      key_normed, Shape({batch, seq, hc_count_, hidden_size_}));
+  const Var query4 = autograd::reshape(
+      query_normed, Shape({batch, seq, hc_count_, hidden_size_}));
+  const Var dot = autograd::sum(autograd::mul(key4, query4), {3}, true);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hidden_size_));
+  Var gate = autograd::mul_scalar(dot, scale);
+  // gate = sign(g) * sqrt(max(|g|, 1e-6)) (HF L976).
+  gate = autograd::mul(autograd::sqrt(autograd::clamp_min(
+                           autograd::absolute(gate), 1.0e-6f)),
+                       autograd::sign(gate));
+  const Var gated = autograd::mul(
+      autograd::sigmoid(gate),
+      autograd::reshape(value, Shape({batch, seq, 1, hidden_size_})));
+  const Var gated_flat = autograd::reshape(
+      gated, Shape({batch, seq, hc_dim_}));
+  const Var gated_normed = grouped_rms_norm_one_plus_w(
+      gated_flat, norm_conv_, hc_count_, hidden_size_, eps_);
+
+  Tensor conv_state;
+  if (cache != nullptr) {
+    conv_state = cache->ple_conv_state(layer_);
+  }
+  const autograd::CausalConv1dSiluResult conv =
+      autograd::causal_conv1d_silu(gated_normed, conv_weight_, conv_state,
+                                   conv_dilation_);
+  if (cache != nullptr) {
+    cache->write_ple_conv_state(layer_, conv.final_state);
+  }
+  return autograd::add(gated_flat, conv.output);
+}
+
+void Qwen4Ple::collect(const std::string& prefix,
+                       std::vector<NamedParameter>* out) {
+  NamedParameter embedding;
+  embedding.name = prefix + ".ple_embedding.ngram_embedding.weight";
+  embedding.value = &ngram_embedding_;
+  out->push_back(embedding);
+  key_proj_.collect(prefix + ".key_proj", out);
+  value_proj_.collect(prefix + ".value_proj", out);
+  NamedParameter norm_key;
+  norm_key.name = prefix + ".norm_key.weight";
+  norm_key.value = &norm_key_;
+  out->push_back(norm_key);
+  NamedParameter norm_query;
+  norm_query.name = prefix + ".norm_query.weight";
+  norm_query.value = &norm_query_;
+  out->push_back(norm_query);
+  NamedParameter norm_conv;
+  norm_conv.name = prefix + ".norm_conv.weight";
+  norm_conv.value = &norm_conv_;
+  out->push_back(norm_conv);
+  NamedParameter conv;
+  conv.name = prefix + ".conv1d.weight";
+  conv.value = &conv_weight_;
+  out->push_back(conv);
+}
+
+void Qwen4Ple::freeze() {
+  ngram_embedding_ = Var::constant(ngram_embedding_.value());
+  key_proj_.freeze();
+  value_proj_.freeze();
+  norm_key_ = Var::constant(norm_key_.value());
+  norm_query_ = Var::constant(norm_query_.value());
+  norm_conv_ = Var::constant(norm_conv_.value());
+  conv_weight_ = Var::constant(conv_weight_.value());
 }
 
 Attention::Attention(const ModelConfig& config, Rng* rng)
@@ -1445,6 +1703,12 @@ Block::Block(const ModelConfig& config, int64_t layer, Rng* rng)
   } else {
     attention_ = Attention(config, layer, rng);
   }
+  if (config.uses_qwen4_ple()) {
+    const int64_t ple_index = config.qwen4_ple_layer_index(layer);
+    if (ple_index >= 0) {
+      qwen4_ple_ = Qwen4Ple(config, layer, ple_index, rng);
+    }
+  }
   if (config.sandwich_norm) {
     post_attention_norm_ = Norm(config, rng);
     post_mlp_norm_ = Norm(config, rng);
@@ -1467,7 +1731,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    std::vector<SharedKvState>* kv_states,
                    const Var* ple_input,
                    std::vector<Var>* moe_aux_losses,
-                   std::vector<MoEAuxLayerStats>* moe_aux_stats) const {
+                   std::vector<MoEAuxLayerStats>* moe_aux_stats,
+                   const std::vector<int32_t>* token_ids) const {
   Var output;
   const bool is_linear_attention = config_.layer_is_linear_attention(layer);
   if (stats != nullptr) {
@@ -1526,10 +1791,22 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
           Shape({batch, seq, config_.hc_count * config_.d_model}));
       return autograd::add(residual, injection);
     };
+    // Qwen4 PLE: hidden_states += ple(hidden_states, ids) до attention-HC
+    // (HF Qwen4MoeTextDecoderLayer.forward L1567-1572).
+    Var trunk = input;
+    if (config_.uses_qwen4_ple() &&
+        config_.qwen4_ple_layer_index(layer) >= 0) {
+      LLM_CHECK_MSG(token_ids != nullptr,
+                    "Qwen4 PLE: не переданы token_ids");
+      const int64_t batch = trunk.shape().dim(0);
+      const int64_t seq = trunk.shape().dim(1);
+      trunk = autograd::add(
+          trunk, qwen4_ple_.forward(trunk, *token_ids, batch, seq, cache));
+    }
     Var residual_attn;
     Var injection_attn;
     const Var mixed_attn = attn_hyper_connection_.forward_combine(
-        input, &residual_attn, &injection_attn);
+        trunk, &residual_attn, &injection_attn);
     const Var attended = run_attention(mixed_attn);
     const Var after_attention =
         inject(residual_attn, attended, injection_attn);
@@ -1657,6 +1934,10 @@ void Block::freeze() {
     ple_proj_.freeze();
     ple_post_norm_.freeze();
   }
+  if (config_.uses_qwen4_ple() &&
+      config_.qwen4_ple_layer_index(layer_) >= 0) {
+    qwen4_ple_.freeze();
+  }
   if (config_.layer_output_scale) {
     layer_output_scale_ = Var::constant(layer_output_scale_.value());
   }
@@ -1700,6 +1981,10 @@ void Block::collect(const std::string& prefix,
     ple_inp_gate_.collect(prefix + ".ple_inp_gate", out);
     ple_proj_.collect(prefix + ".ple_proj", out);
     ple_post_norm_.collect(prefix + ".ple_post_norm", out);
+  }
+  if (config_.uses_qwen4_ple() &&
+      config_.qwen4_ple_layer_index(layer_) >= 0) {
+    qwen4_ple_.collect(prefix + ".ple", out);
   }
   if (config_.layer_output_scale) {
     NamedParameter scale;
@@ -2436,7 +2721,7 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
         config_.ple_dim > 0 ? &ple_inputs[layer] : nullptr;
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     layer_id, stats, &kv_states, ple_input,
-                                    moe_aux_losses, &moe_aux_stats);
+                                    moe_aux_losses, &moe_aux_stats, &ids);
     if (config_.cross_memory_rank > 0 &&
         layer_id == config_.cross_memory_source_layer) {
       const Var bank = cross_memory_write_.forward(hidden);

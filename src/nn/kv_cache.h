@@ -125,6 +125,16 @@ class KvCache {
   void write_linear_state(int64_t layer, const Tensor& conv_state,
                           const Tensor& recurrent_state);
 
+  // Qwen4 PLE: история dilated depthwise conv
+  // (batch, (ple_conv_kernel_size - 1) * ngram_size, hc_count * d_model) и
+  // последние ngram_size - 1 id токенов (batch * context_len) для PLE-слоя.
+  bool has_ple_state(int64_t layer) const;
+  const Tensor& ple_conv_state(int64_t layer) const;
+  void write_ple_conv_state(int64_t layer, const Tensor& state);
+  void read_ple_token_state(int64_t layer, std::vector<int32_t>* state) const;
+  void write_ple_token_state(int64_t layer,
+                             const std::vector<int32_t>& state);
+
  private:
   std::vector<Tensor> keys_;
   std::vector<Tensor> values_;
@@ -149,6 +159,11 @@ class KvCache {
   std::vector<Tensor> linear_conv_states_;
   std::vector<Tensor> linear_recurrent_states_;
   std::vector<uint8_t> has_linear_state_;
+  // Qwen4 PLE: состояние свёртки и n-граммный контекст по слоям.
+  std::vector<Tensor> ple_conv_states_;
+  std::vector<std::vector<int32_t>> ple_token_states_;
+  int64_t ple_context_len_ = 0;
+  int32_t ple_eos_fill_ = 0;
   // Есть ли у слоя собственный KV-буфер (не shared, не linear_attention, не MLA).
   std::vector<uint8_t> has_own_kv_;
   std::vector<uint8_t> has_mla_;

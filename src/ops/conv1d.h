@@ -25,13 +25,17 @@ struct CausalConv1dSiluForward {
   Tensor final_state;  // (batch, kernel - 1, channels)
 };
 
+// dilation > 1 (Qwen4 PLE: dilation = ngram_size): история хранит
+// (kernel - 1) * dilation сырых значений, шаг k-го тапа равен dilation.
 CausalConv1dSiluForward causal_conv1d_silu_forward(
-    const Tensor& input, const Tensor& weight, const Tensor& initial_state);
+    const Tensor& input, const Tensor& weight, const Tensor& initial_state,
+    int64_t dilation = 1);
 
 void causal_conv1d_silu_backward(const Tensor& grad_output,
                                  const Tensor& input, const Tensor& weight,
                                  const Tensor& initial_state,
-                                 Tensor* grad_input, Tensor* grad_weight);
+                                 Tensor* grad_input, Tensor* grad_weight,
+                                 int64_t dilation = 1);
 
 }  // namespace ops
 }  // namespace llm

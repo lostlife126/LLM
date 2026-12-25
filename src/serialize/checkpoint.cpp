@@ -218,6 +218,19 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   // Версия 24 (этап 2): Qwen4 HC / Gated Residual.
   write_pod<int64_t>(file, config.hc_count);
   write_pod<int64_t>(file, config.hc_lowrank);
+  // Версия 24 (этап 3): Qwen4 PLE / hashed n-gram embeddings.
+  write_pod<int64_t>(file, config.ngram_size);
+  write_pod<int64_t>(file, config.heads_per_ngram);
+  write_pod<int64_t>(file, config.ngram_vocab_size_base);
+  write_pod<int64_t>(file, config.ngram_vocab_divisor);
+  write_pod<int64_t>(file, config.ple_embed_dim);
+  write_pod<int64_t>(file, config.ple_conv_kernel_size);
+  write_pod<int64_t>(file, config.ple_seed);
+  write_pod<int64_t>(file, config.ple_eos_token_id);
+  write_pod<uint32_t>(file, static_cast<uint32_t>(config.ple_layer_ids.size()));
+  for (std::size_t i = 0; i < config.ple_layer_ids.size(); ++i) {
+    write_pod<int64_t>(file, config.ple_layer_ids[i]);
+  }
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -418,6 +431,20 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     const uint8_t gate = read_pod<uint8_t>(file, path);
     config.hc_count = read_pod<int64_t>(file, path);
     config.hc_lowrank = read_pod<int64_t>(file, path);
+    config.ngram_size = read_pod<int64_t>(file, path);
+    config.heads_per_ngram = read_pod<int64_t>(file, path);
+    config.ngram_vocab_size_base = read_pod<int64_t>(file, path);
+    config.ngram_vocab_divisor = read_pod<int64_t>(file, path);
+    config.ple_embed_dim = read_pod<int64_t>(file, path);
+    config.ple_conv_kernel_size = read_pod<int64_t>(file, path);
+    config.ple_seed = read_pod<int64_t>(file, path);
+    config.ple_eos_token_id = read_pod<int64_t>(file, path);
+    const uint32_t ple_layer_count = read_pod<uint32_t>(file, path);
+    LLM_CHECK_MSG(ple_layer_count <= 1024,
+                  "чекпоинт " << path << ": слишком много ple_layer_ids");
+    for (uint32_t i = 0; i < ple_layer_count; ++i) {
+      config.ple_layer_ids.push_back(read_pod<int64_t>(file, path));
+    }
     LLM_CHECK_MSG(gate <= 1,
                   "неизвестная активация выходного гейта GDN в " << path);
     config.linear_output_gate = static_cast<nn::OutputGateAct>(gate);

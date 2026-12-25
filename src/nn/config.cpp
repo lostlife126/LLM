@@ -11,6 +11,110 @@
 namespace llm {
 namespace nn {
 
+namespace {
+
+// Qwen4 PLE: константы n-граммного хэша (modeling_qwen4_moe.py L743-747).
+const uint64_t kSplitmixGamma = 0x9E3779B97F4A7C15ULL;
+const uint64_t kSplitmixM1 = 0xBF58476D1CE4E5B9ULL;
+const uint64_t kSplitmixM2 = 0x94D049BB133111EBULL;
+const int64_t kPrime1 = 10007;
+
+uint64_t splitmix64(uint64_t value) {
+  value += kSplitmixGamma;
+  value = (value ^ (value >> 30)) * kSplitmixM1;
+  value = (value ^ (value >> 27)) * kSplitmixM2;
+  return value ^ (value >> 31);
+}
+
+bool is_prime64(int64_t value) {
+  if (value < 2) {
+    return false;
+  }
+  if (value % 2 == 0) {
+    return value == 2;
+  }
+  for (int64_t divisor = 3; divisor <= value / divisor; divisor += 2) {
+    if (value % divisor == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int64_t find_nth_prime_after(int64_t start, int64_t count) {
+  int64_t prime = start;
+  for (int64_t i = 0; i < count; ++i) {
+    ++prime;
+    while (!is_prime64(prime)) {
+      ++prime;
+    }
+  }
+  return prime;
+}
+
+}  // namespace
+
+int64_t ModelConfig::qwen4_ple_layer_index(int64_t layer) const {
+  for (std::size_t i = 0; i < ple_layer_ids.size(); ++i) {
+    if (ple_layer_ids[i] - 1 == layer) {
+      return static_cast<int64_t>(i);
+    }
+  }
+  return -1;
+}
+
+void ModelConfig::ngram_head_layout(int64_t ple_layer_index,
+                                    std::vector<int64_t>* sizes,
+                                    std::vector<int64_t>* offsets) const {
+  LLM_CHECK(sizes != nullptr && offsets != nullptr);
+  sizes->clear();
+  offsets->clear();
+  const int64_t heads = ngram_heads();
+  int64_t total = 0;
+  for (int64_t head = 0; head < heads; ++head) {
+    const int64_t global_head = ple_layer_index * heads + head;
+    const int64_t size = find_nth_prime_after(ngram_vocab_size_base - 1,
+                                              global_head + 1);
+    sizes->push_back(size);
+    offsets->push_back(total);
+    total += size;
+  }
+}
+
+int64_t ModelConfig::qwen4_ple_padded_vocab(int64_t ple_layer_index) const {
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> offsets;
+  ngram_head_layout(ple_layer_index, &sizes, &offsets);
+  int64_t total = 0;
+  for (std::size_t i = 0; i < sizes.size(); ++i) {
+    total += sizes[i];
+  }
+  const int64_t divisor = ngram_vocab_divisor > 0 ? ngram_vocab_divisor : 1;
+  return ((total + divisor - 1) / divisor) * divisor;
+}
+
+std::vector<uint64_t> ModelConfig::ngram_layer_multipliers(
+    int64_t ple_layer_index) const {
+  std::vector<uint64_t> multipliers;
+  const int64_t max_long = 0x7fffffffffffffffLL;
+  const int64_t vocab = vocab_size > 0 ? vocab_size : 1;
+  const int64_t multiplier_max = max_long / vocab;
+  const int64_t half_floor = multiplier_max / 2;
+  const int64_t half_bound = half_floor > 1 ? half_floor : 1;
+  const uint64_t base_seed =
+      static_cast<uint64_t>(ple_seed) +
+      static_cast<uint64_t>(kPrime1) *
+          static_cast<uint64_t>(ple_layer_index);
+  for (int64_t index = 0; index < ngram_size; ++index) {
+    const uint64_t value =
+        base_seed + kSplitmixGamma * static_cast<uint64_t>(index + 1);
+    const uint64_t mixed = splitmix64(value);
+    multipliers.push_back(
+        2ULL * (mixed % static_cast<uint64_t>(half_bound)) + 1ULL);
+  }
+  return multipliers;
+}
+
 void ModelConfig::validate() const {
   LLM_CHECK_GT(vocab_size, static_cast<int64_t>(0));
   LLM_CHECK_GT(d_model, static_cast<int64_t>(0));
@@ -522,6 +626,48 @@ void ModelConfig::validate() const {
                       rope_freqs.empty() && !has_gemma4_features(),
                   "HC несовместим с Gemma4/shared-KV/per-layer RoPE");
   }
+  // Qwen4 PLE / n-gram (этап 3): поля проверяются при включённом механизме.
+  LLM_CHECK_MSG(ple_embed_dim >= 0, "PLE: ple_embed_dim отрицателен");
+  LLM_CHECK_MSG(ple_conv_kernel_size > 0,
+                "PLE: ple_conv_kernel_size должен быть > 0");
+  LLM_CHECK_MSG(ngram_size >= 0 && heads_per_ngram >= 0,
+                "PLE: отрицательные ngram_size/heads_per_ngram");
+  LLM_CHECK_MSG(ngram_vocab_size_base >= 2,
+                "PLE: ngram_vocab_size_base должен быть >= 2");
+  LLM_CHECK_MSG(ngram_vocab_divisor > 0,
+                "PLE: ngram_vocab_divisor должен быть > 0");
+  if (uses_qwen4_ple()) {
+    LLM_CHECK_MSG(uses_hc(), "Qwen4 PLE требует hc_count > 1 (HC-транк)");
+    LLM_CHECK_MSG(ngram_size >= 2, "Qwen4 PLE: ngram_size должен быть >= 2");
+    LLM_CHECK_MSG(heads_per_ngram > 0,
+                  "Qwen4 PLE: heads_per_ngram должен быть > 0");
+    LLM_CHECK_MSG(qwen4_ple_embed_dim() > 0 &&
+                      qwen4_ple_embed_dim() % ngram_heads() == 0,
+                  "Qwen4 PLE: ple_embed_dim=" << qwen4_ple_embed_dim()
+                                              << " не делится на ngram_heads="
+                                              << ngram_heads());
+    LLM_CHECK_MSG(ple_eos_token_id == -1 ||
+                      (ple_eos_token_id >= 0 && ple_eos_token_id < vocab_size),
+                  "Qwen4 PLE: ple_eos_token_id=" << ple_eos_token_id
+                                                 << " вне [-1, " << vocab_size
+                                                 << ")");
+    int64_t previous_layer = 0;
+    for (std::size_t i = 0; i < ple_layer_ids.size(); ++i) {
+      const int64_t layer_id = ple_layer_ids[i];
+      LLM_CHECK_MSG(layer_id > previous_layer && layer_id <= n_layers,
+                    "Qwen4 PLE: ple_layer_ids должны быть строго возрастающими "
+                    "1-based id в [1, "
+                        << n_layers << "], получено " << layer_id);
+      previous_layer = layer_id;
+      LLM_CHECK_MSG(has_qwen35_features() &&
+                        layer_is_linear_attention(layer_id - 1),
+                    "Qwen4 PLE: слой " << layer_id
+                                       << " должен быть linear_attention");
+      LLM_CHECK_MSG(qwen4_ple_padded_vocab(static_cast<int64_t>(i)) <=
+                        2147483647LL,
+                    "Qwen4 PLE: слишком большая n-граммная таблица");
+    }
+  }
   if (has_qwen4_features()) {
     LLM_CHECK_MSG(ffn == FfnKind::kSwiGlu && position == PositionKind::kRope,
                   "Qwen4 требует SwiGLU и RoPE");
@@ -727,6 +873,20 @@ int64_t ModelConfig::parameter_count() const {
       total += ple_dim * d_model;                // proj
       total += d_model;                          // post_norm
     }
+    if (uses_qwen4_ple()) {
+      const int64_t ple_index = qwen4_ple_layer_index(layer);
+      if (ple_index >= 0) {
+        const int64_t ple_dim_eff = qwen4_ple_embed_dim();
+        const int64_t head_dim = ngram_head_dim();
+        const int64_t padded = qwen4_ple_padded_vocab(ple_index);
+        const int64_t hc_dim = hc_count * d_model;
+        total += padded * head_dim;              // ngram_embedding.weight
+        total += ple_dim_eff * hc_dim;           // key_proj.weight
+        total += ple_dim_eff * d_model;          // value_proj.weight
+        total += 3 * hc_dim;                     // norm_key/query/conv
+        total += hc_dim * ple_conv_kernel_size;  // conv1d.weight
+      }
+    }
   }
   if (cross_memory_rank > 0) {
     total += 3 * d_model * cross_memory_rank;  // write, query, out
@@ -891,6 +1051,17 @@ std::string ModelConfig::to_string() const {
   }
   if (uses_hc()) {
     oss << " hc=" << hc_count << "/lr" << hc_lowrank;
+  }
+  if (uses_qwen4_ple()) {
+    oss << " ple_ngram=" << ngram_size << "x" << heads_per_ngram
+        << "/dim" << qwen4_ple_embed_dim() << "/base" << ngram_vocab_size_base
+        << "/k" << ple_conv_kernel_size << "/eos" << ple_eos_token_id << "@";
+    for (std::size_t i = 0; i < ple_layer_ids.size(); ++i) {
+      if (i != 0) {
+        oss << ",";
+      }
+      oss << ple_layer_ids[i];
+    }
   }
   if (uses_mtp()) {
     oss << " mtp=" << mtp_depth << "/w" << mtp_loss_weight;
@@ -1611,6 +1782,15 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
           lhs.linear_output_gate == rhs.linear_output_gate &&
           lhs.hc_count == rhs.hc_count &&
           lhs.hc_lowrank == rhs.hc_lowrank &&
+          lhs.ple_layer_ids == rhs.ple_layer_ids &&
+          lhs.ple_embed_dim == rhs.ple_embed_dim &&
+          lhs.ple_conv_kernel_size == rhs.ple_conv_kernel_size &&
+          lhs.ngram_size == rhs.ngram_size &&
+          lhs.heads_per_ngram == rhs.heads_per_ngram &&
+          lhs.ngram_vocab_size_base == rhs.ngram_vocab_size_base &&
+          lhs.ngram_vocab_divisor == rhs.ngram_vocab_divisor &&
+          lhs.ple_seed == rhs.ple_seed &&
+          lhs.ple_eos_token_id == rhs.ple_eos_token_id &&
           lhs.mtp_depth == rhs.mtp_depth &&
           lhs.mtp_loss_weight == rhs.mtp_loss_weight &&
           lhs.cross_memory_rank == rhs.cross_memory_rank &&
@@ -1816,6 +1996,43 @@ void apply_config_override(ModelConfig* config, const std::string& key,
     config->hc_count = parse_override_int(key, value);
   } else if (key == "hc_lowrank") {
     config->hc_lowrank = parse_override_int(key, value);
+  } else if (key == "ple_layer_ids") {
+    // Список 1-based id слоёв через '+' (',' занят разделителем overrides):
+    // например "ple_layer_ids=2" или "ple_layer_ids=1+2".
+    std::vector<int64_t> ids;
+    const std::string text = trim_copy(value);
+    if (!text.empty()) {
+      std::size_t start = 0;
+      while (start <= text.size()) {
+        std::size_t separator = text.find_first_of("+;|", start);
+        if (separator == std::string::npos) {
+          separator = text.size();
+        }
+        const std::string item =
+            trim_copy(text.substr(start, separator - start));
+        if (!item.empty()) {
+          ids.push_back(parse_override_int(key, item));
+        }
+        start = separator + 1;
+      }
+    }
+    config->ple_layer_ids = ids;
+  } else if (key == "ple_embed_dim") {
+    config->ple_embed_dim = parse_override_int(key, value);
+  } else if (key == "ple_conv_kernel_size") {
+    config->ple_conv_kernel_size = parse_override_int(key, value);
+  } else if (key == "ngram_size") {
+    config->ngram_size = parse_override_int(key, value);
+  } else if (key == "heads_per_ngram") {
+    config->heads_per_ngram = parse_override_int(key, value);
+  } else if (key == "ngram_vocab_size_base") {
+    config->ngram_vocab_size_base = parse_override_int(key, value);
+  } else if (key == "ngram_vocab_divisor") {
+    config->ngram_vocab_divisor = parse_override_int(key, value);
+  } else if (key == "ple_seed") {
+    config->ple_seed = parse_override_int(key, value);
+  } else if (key == "ple_eos_token_id") {
+    config->ple_eos_token_id = parse_override_int(key, value);
   } else if (key == "mtp_depth") {
     config->mtp_depth = parse_override_int(key, value);
   } else if (key == "mtp_loss_weight") {

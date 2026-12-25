@@ -105,6 +105,19 @@ KvCache::KvCache(const ModelConfig& config, int64_t batch)
       linear_conv_states_.push_back(Tensor());
       linear_recurrent_states_.push_back(Tensor());
     }
+    if (config.uses_qwen4_ple() && config.qwen4_ple_layer_index(layer) >= 0) {
+      const int64_t conv_len = config.qwen4_ple_conv_state_len();
+      const int64_t hc_dim = config.hc_count * config.d_model;
+      ple_conv_states_.push_back(
+          Tensor::zeros(Shape({batch_, conv_len, hc_dim})));
+      ple_context_len_ = config.ngram_size - 1;
+      ple_eos_fill_ = static_cast<int32_t>(config.qwen4_ple_eos_fill());
+      ple_token_states_.push_back(std::vector<int32_t>(
+          static_cast<std::size_t>(batch_ * ple_context_len_), ple_eos_fill_));
+    } else {
+      ple_conv_states_.push_back(Tensor());
+      ple_token_states_.push_back(std::vector<int32_t>());
+    }
   }
 }
 
@@ -140,6 +153,14 @@ void KvCache::reset() {
                 linear_recurrent_states_[layer].data() +
                     linear_recurrent_states_[layer].numel(),
                 0.0f);
+    }
+    if (ple_conv_states_[layer].defined()) {
+      std::fill(ple_conv_states_[layer].data(),
+                ple_conv_states_[layer].data() +
+                    ple_conv_states_[layer].numel(),
+                0.0f);
+      std::fill(ple_token_states_[layer].begin(),
+                ple_token_states_[layer].end(), ple_eos_fill_);
     }
   }
 }
@@ -188,6 +209,52 @@ int64_t KvCache::key_offset(int64_t layer) const {
   LLM_CHECK_GE(layer, static_cast<int64_t>(0));
   LLM_CHECK_LT(layer, static_cast<int64_t>(layer_bases_.size()));
   return layer_bases_[static_cast<std::size_t>(layer)];
+}
+
+bool KvCache::has_ple_state(int64_t layer) const {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(ple_conv_states_.size()));
+  return ple_conv_states_[static_cast<std::size_t>(layer)].defined();
+}
+
+const Tensor& KvCache::ple_conv_state(int64_t layer) const {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(ple_conv_states_.size()));
+  LLM_CHECK_MSG(ple_conv_states_[static_cast<std::size_t>(layer)].defined(),
+                "PLE-состояние свёртки не создано для слоя " << layer);
+  return ple_conv_states_[static_cast<std::size_t>(layer)];
+}
+
+void KvCache::write_ple_conv_state(int64_t layer, const Tensor& state) {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(ple_conv_states_.size()));
+  Tensor& slot = ple_conv_states_[static_cast<std::size_t>(layer)];
+  LLM_CHECK_MSG(slot.defined(),
+                "PLE-состояние свёртки не создано для слоя " << layer);
+  LLM_CHECK_EQ(state.shape(), slot.shape());
+  const Tensor dense = state.contiguous();
+  ops::copy_into(dense, &slot);
+}
+
+void KvCache::read_ple_token_state(int64_t layer,
+                                   std::vector<int32_t>* state) const {
+  LLM_CHECK(state != nullptr);
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(ple_token_states_.size()));
+  LLM_CHECK_MSG(!ple_token_states_[static_cast<std::size_t>(layer)].empty(),
+                "PLE-контекст не создан для слоя " << layer);
+  *state = ple_token_states_[static_cast<std::size_t>(layer)];
+}
+
+void KvCache::write_ple_token_state(int64_t layer,
+                                    const std::vector<int32_t>& state) {
+  LLM_CHECK_GE(layer, static_cast<int64_t>(0));
+  LLM_CHECK_LT(layer, static_cast<int64_t>(ple_token_states_.size()));
+  std::vector<int32_t>& slot =
+      ple_token_states_[static_cast<std::size_t>(layer)];
+  LLM_CHECK_MSG(!slot.empty(), "PLE-контекст не создан для слоя " << layer);
+  LLM_CHECK_EQ(state.size(), slot.size());
+  slot = state;
 }
 
 const Tensor& KvCache::linear_conv_state(int64_t layer) const {

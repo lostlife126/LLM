@@ -56,7 +56,8 @@ struct CausalConv1dSiluResult {
 };
 
 CausalConv1dSiluResult causal_conv1d_silu(const Var& input, const Var& weight,
-                                          const Tensor& initial_state);
+                                          const Tensor& initial_state,
+                                          int64_t dilation = 1);
 
 // Маска «не смотреть в будущее» на последние две оси.
 Var causal_mask(const Var& scores, int64_t query_offset);

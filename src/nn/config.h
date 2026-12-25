@@ -257,6 +257,55 @@ struct ModelConfig {
   int64_t hc_lowrank = 0;
   bool uses_hc() const { return hc_count > 1; }
 
+  // --- Qwen4: PLE / hashed n-gram embeddings (по умолчанию выключены) ---
+  // ple_layer_ids — 1-based id слоёв (HF Qwen4MoeTextConfig.ple_layer_ids),
+  // строго возрастающие; HF допускает PLE только на linear_attention-слоях.
+  // Пустой список выключает механизм (старые пресеты не затронуты).
+  // PLE-слой HF Qwen4MoeTextPLELayer работает с HC-транком (B,S,hc*d),
+  // поэтому требует uses_hc().
+  std::vector<int64_t> ple_layer_ids;
+  // Ширина n-граммного эмбеддинга; 0 означает d_model (как HF None ->
+  // hidden_size).
+  int64_t ple_embed_dim = 0;
+  int64_t ple_conv_kernel_size = 4;
+  int64_t ngram_size = 3;
+  int64_t heads_per_ngram = 8;
+  int64_t ngram_vocab_size_base = 20000000;
+  int64_t ngram_vocab_divisor = 128;
+  int64_t ple_seed = 1234;
+  // Токен сброса n-граммного контекста (HF eos_token_id). Для нашей
+  // 1024-лексики Bpe::kEos = 257; -1 отключает сброс внутри последовательности
+  // (контекст сбрасывается только на начале сегмента; заполнитель = 0).
+  int64_t ple_eos_token_id = 257;
+  bool uses_qwen4_ple() const { return !ple_layer_ids.empty(); }
+  int64_t qwen4_ple_embed_dim() const {
+    return ple_embed_dim > 0 ? ple_embed_dim : d_model;
+  }
+  int64_t ngram_heads() const {
+    return (ngram_size - 1) * heads_per_ngram;
+  }
+  int64_t ngram_head_dim() const {
+    const int64_t heads = ngram_heads();
+    return heads > 0 ? qwen4_ple_embed_dim() / heads : 0;
+  }
+  int64_t qwen4_ple_conv_state_len() const {
+    return (ple_conv_kernel_size - 1) * ngram_size;
+  }
+  int64_t qwen4_ple_eos_fill() const {
+    return ple_eos_token_id >= 0 ? ple_eos_token_id : 0;
+  }
+  // 0-based индекс слоя -> ple_layer_index (позиция в ple_layer_ids) или -1.
+  int64_t qwen4_ple_layer_index(int64_t layer) const;
+  // Размеры и накопительные офсеты голов n-грамм для данного ple_layer_index.
+  void ngram_head_layout(int64_t ple_layer_index,
+                         std::vector<int64_t>* sizes,
+                         std::vector<int64_t>* offsets) const;
+  // padded_vocab_size = ceil(total / divisor) * divisor.
+  int64_t qwen4_ple_padded_vocab(int64_t ple_layer_index) const;
+  // Множители хэша n-грамм (splitmix64, нечётные 64-битные).
+  std::vector<uint64_t> ngram_layer_multipliers(
+      int64_t ple_layer_index) const;
+
   // DeepSeek-V3 MTP (Multi-Token Prediction): одна дополнительная aux-голова,
   // предсказывающая токен t+2 по hidden_t и embedding(t+1). 0 — выключено.
   int64_t mtp_depth = 0;
@@ -391,7 +440,8 @@ struct ModelConfig {
   // существующие пресеты не попадают в Qwen4-ветки validate().
   bool has_qwen4_features() const {
     return moe_shared_sigmoid_gate || moe_norm_topk_prob ||
-           linear_output_gate == OutputGateAct::kSigmoid || uses_hc();
+           linear_output_gate == OutputGateAct::kSigmoid || uses_hc() ||
+           uses_qwen4_ple();
   }
 
   int64_t head_dim() const {
