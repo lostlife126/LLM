@@ -36,6 +36,7 @@ const uint32_t kVersion =
          // 23 — зарезервирована веткой 63 (hamiltonian residual),
          // 24 — Qwen4 core (MoE shared sigmoid gate, norm_topk_prob,
          //      shared_expert_hidden, aux-loss global, GDN output gate)
+         //      + Qwen4 HC / Gated Residual (hc_count, hc_lowrank)
 
 // Метка представления чисел. Если файл читают на машине с другим порядком
 // байтов или другим форматом float, эти два значения не совпадут, и загрузка
@@ -214,6 +215,9 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   write_pod<int64_t>(file, config.shared_expert_hidden);
   write_pod<uint8_t>(file, config.moe_aux_loss_global ? 1 : 0);
   write_pod<uint8_t>(file, static_cast<uint8_t>(config.linear_output_gate));
+  // Версия 24 (этап 2): Qwen4 HC / Gated Residual.
+  write_pod<int64_t>(file, config.hc_count);
+  write_pod<int64_t>(file, config.hc_lowrank);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -412,6 +416,8 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     config.shared_expert_hidden = read_pod<int64_t>(file, path);
     config.moe_aux_loss_global = read_pod<uint8_t>(file, path) != 0;
     const uint8_t gate = read_pod<uint8_t>(file, path);
+    config.hc_count = read_pod<int64_t>(file, path);
+    config.hc_lowrank = read_pod<int64_t>(file, path);
     LLM_CHECK_MSG(gate <= 1,
                   "неизвестная активация выходного гейта GDN в " << path);
     config.linear_output_gate = static_cast<nn::OutputGateAct>(gate);

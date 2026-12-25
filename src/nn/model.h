@@ -115,6 +115,45 @@ class Linear {
   bool has_bias_ = false;
 };
 
+// Qwen4 Gated Residual / hyper-connection (modeling_qwen4_moe.py
+// Qwen4MoeTextGatedResidual, L1511-1539).
+//
+// На вход получает trunk (batch, seq, hc_count * d_model), группированно
+// нормирует каждый из hc_count потоков RMSNorm с весом (1 + w), затем
+// low-rank mixer:
+//   mix = sigmoid(up(silu(down(hn) / hc_count)))
+//   mixed_input = mean_s(mix_s * hn_s)
+// При use_combine=true дополнительно возвращает residual (входной trunk) и
+// injection_weights = 2 * sigmoid(block_inject(hn) / hc_count).
+class GatedResidual {
+ public:
+  GatedResidual() {}
+  GatedResidual(const ModelConfig& config, bool use_combine, Rng* rng);
+
+  // use_combine=true: mixed_input + residual + injection_weights.
+  autograd::Var forward_combine(const autograd::Var& hyper_input,
+                                autograd::Var* residual,
+                                autograd::Var* injection_weights) const;
+  // use_combine=false: только mixed_input (финальный mixer перед lm_head).
+  autograd::Var forward_mixer(const autograd::Var& hyper_input) const;
+
+  void collect(const std::string& prefix, std::vector<NamedParameter>* out);
+  void freeze();
+
+ private:
+  autograd::Var normalize(const autograd::Var& hyper_input) const;
+  autograd::Var mix_from_normalized(const autograd::Var& normalized) const;
+
+  bool use_combine_ = true;
+  int64_t hc_count_ = 0;
+  int64_t d_model_ = 0;
+  float eps_ = 1e-6f;
+  autograd::Var norm_weight_;
+  Linear input_mix_weight_down_;
+  Linear input_mix_weight_up_;
+  Linear block_inject_weight_;
+};
+
 // Размножение голов ключей и значений для GQA.
 //
 // Вынесено из класса и открыто ради тестов: раскладка голов — это то место,
@@ -348,6 +387,10 @@ class Block {
   int64_t layer_ = 0;
   Norm attention_norm_;
   Norm mlp_norm_;
+  // Qwen4 HC: существуют только при hc_count > 1; заменяют attention_norm_ и
+  // mlp_norm_ (в HC-режиме отдельные pre-нормы слоя не создаются).
+  GatedResidual attn_hyper_connection_;
+  GatedResidual mlp_hyper_connection_;
   // Существуют только при сэндвич-нормировке Gemma 2/3/4: нормировка выхода
   // внимания до прибавления к остатку и нормировка выхода FFN.
   Norm post_attention_norm_;
@@ -440,6 +483,8 @@ class Model {
   autograd::Var per_layer_proj_norm_;
   std::vector<Block> blocks_;
   Norm final_norm_;
+  // Qwen4 HC: финальный mixer вместо final_norm_ (существует при hc_count > 1).
+  GatedResidual hyper_connection_mixer_;
   Linear lm_head_;  // не используется при связанных эмбеддингах
   // Cross-layer memory bus (существует при config_.cross_memory_rank > 0).
   Linear cross_memory_write_;

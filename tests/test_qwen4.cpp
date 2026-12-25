@@ -1,6 +1,7 @@
 // Qwen4 core (этап 1): конфиг, инициализация, golden-сверка с Python-
 // эталоном, градиенты, KV-кэш, чекпоинт (v24 + чтение v22).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,15 @@ ModelConfig golden_config() {
   return c;
 }
 
+// Та же конфигурация + HC, что в qwen4_hc_golden.py.
+ModelConfig hc_golden_config() {
+  ModelConfig c = golden_config();
+  c.hc_count = 4;
+  c.hc_lowrank = 4;
+  c.validate();
+  return c;
+}
+
 uint64_t fnv1a64(const std::string& text) {
   uint64_t hash = 14695981039346656037ULL;
   for (std::size_t i = 0; i < text.size(); ++i) {
@@ -114,6 +124,25 @@ static const double kGoldenLogits[44] = {
     0.190448680, -0.226289067, 0.250521625, 0.312585015, 0.408768263,
     0.444588864, 0.137417738, -0.079665222, 0.004383952};
 static const double kGoldenLoss = 2.354246668;
+
+// Эталон из qwen4_hc_golden.py (HC: hc_count=4, hc_lowrank=4, ids = {1,3,7,2}).
+static const double kHcGoldenLogits[44] = {
+    0.05948176375726733,   -0.21488901509256364, -0.10207285338668043,
+    -0.1834421219289111,    0.0917278127653984,  -0.20045118427609473,
+    -0.030328843319057015, -0.043415261676040436, -0.3237453033166457,
+    0.05295110732291679,   -0.039273779785215936, -0.0972285911481379,
+    -0.022513864014523065,  0.0959562595019927,   0.11352087053282295,
+    -0.13473430820710083,   0.15898998645800438,  0.23448014074743323,
+    0.3360335620783117,    -0.051154631381111385, 0.19634458997449508,
+    0.03435685657263595,   -0.41578379609116417,  0.07191784884763663,
+    -0.08339230231175758,   0.07471002889883155,  0.09158328505373468,
+    -0.004076820058269866, -0.11548517871814962, -0.049008582447391875,
+    0.10855214253080732,    0.30358496956702646, -0.14152133162925506,
+    0.38115517629470475,    0.11176933224255757,  0.061614983633140386,
+    -0.16715973044744187,   0.2498738604443222,   0.12058724755846173,
+    0.19408305846779453,    0.1990850338598784,   0.14579326565727868,
+    0.05107540880231364,   -0.05194389138914405};
+static const double kHcGoldenLoss = 2.380793763340525;
 
 const Tensor* find_param_tensor(
     const std::vector<llm::nn::NamedParameter>& params,
@@ -235,10 +264,14 @@ LLM_TEST(Qwen4, ExistingPresetsStayNeutral) {
     LLM_CHECK_EQ(presets[i].shared_expert_hidden, static_cast<int64_t>(0));
     LLM_CHECK(!presets[i].moe_aux_loss_global);
     LLM_CHECK(presets[i].linear_output_gate == OutputGateAct::kSilu);
+    LLM_CHECK(!presets[i].uses_hc());
+    LLM_CHECK_EQ(presets[i].hc_count, static_cast<int64_t>(0));
+    LLM_CHECK_EQ(presets[i].hc_lowrank, static_cast<int64_t>(0));
     const std::string text = presets[i].to_string();
     LLM_CHECK(text.find("shared_sigmoid_gate") == std::string::npos);
     LLM_CHECK(text.find("norm_topk") == std::string::npos);
     LLM_CHECK(text.find("linear_gate=sigmoid") == std::string::npos);
+    LLM_CHECK(text.find("hc=") == std::string::npos);
   }
 }
 
@@ -481,8 +514,8 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
     std::remove(v24_path.c_str());
 
     // Конфиг qwen35 в v24 занимает 507 байт, последние 12 — поля v24.
-    const std::size_t config_end = 16 + 507;
-    LLM_CHECK_GT(bytes.size(), config_end + 12);
+    const std::size_t config_end = 16 + 523;
+    LLM_CHECK_GT(bytes.size(), config_end + 28);
     LLM_CHECK_MSG(bytes[config_end + 0] == 5 && bytes[config_end + 1] == 0 &&
                       bytes[config_end + 2] == 0 && bytes[config_end + 3] == 0,
                   "смещение конца конфигурации изменилось");
@@ -490,7 +523,7 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
     bytes[5] = 0;
     bytes[6] = 0;
     bytes[7] = 0;
-    bytes.erase(config_end - 12, 12);
+    bytes.erase(config_end - 28, 28);
     {
       std::ofstream out(old_path.c_str(), std::ios::binary);
       out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -507,6 +540,368 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
     for (int64_t i = 0; i < a.numel(); ++i) {
       LLM_CHECK_EQ(a.data()[i], b.data()[i]);
     }
+  }
+  std::remove(path.c_str());
+  std::remove(old_path.c_str());
+}
+
+LLM_TEST(Qwen4, HcConfigValidateAndParams) {
+  const ModelConfig config = hc_golden_config();
+  LLM_CHECK(config.uses_hc());
+  LLM_CHECK(config.has_qwen4_features());
+  LLM_CHECK_EQ(config.hc_count, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.hc_lowrank, static_cast<int64_t>(4));
+  LLM_CHECK(!golden_config().uses_hc());
+
+  const std::string text = config.to_string();
+  LLM_CHECK(text.find("hc=4/lr4") != std::string::npos);
+  LLM_CHECK(config.to_string().find("params=") != std::string::npos);
+
+  Model model(config, 1);
+  LLM_CHECK_MSG(model.parameter_count() == config.parameter_count(),
+                "Qwen4 HC: по факту " << model.parameter_count()
+                                     << ", по расчёту "
+                                     << config.parameter_count());
+
+  ModelConfig changed = config;
+  changed.hc_count = 3;
+  LLM_CHECK(config != changed);
+  changed = config;
+  changed.hc_lowrank = 2;
+  LLM_CHECK(config != changed);
+
+  // Негативные проверки validate().
+  ModelConfig bad = config;
+  bad.hc_lowrank = 0;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.hc_count = 1;  // hc_lowrank задан без HC
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.hc_count = -1;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.hc_lowrank = -1;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.cross_memory_rank = 4;
+  bad.cross_memory_source_layer = 0;
+  bad.cross_memory_target_layer = 1;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.mla_kv_rank = 16;
+  bad.mla_rope_dim = 4;
+  bad.n_kv_heads = bad.n_heads;
+  LLM_EXPECT_THROWS(bad.validate());
+  bad = config;
+  bad.ple_dim = 4;
+  LLM_EXPECT_THROWS(bad.validate());
+
+  // hc_count=0/1 без hc_lowrank — старый путь, Qwen4 core остаётся валиден.
+  bad = config;
+  bad.hc_count = 0;
+  bad.hc_lowrank = 0;
+  LLM_CHECK(!bad.uses_hc());
+  LLM_CHECK(bad.has_qwen4_features());
+  bad.validate();
+  bad = config;
+  bad.hc_count = 1;
+  bad.hc_lowrank = 0;
+  LLM_CHECK(!bad.uses_hc());
+  bad.validate();
+
+  // Override-парсер.
+  const ModelConfig parsed = ModelConfig::by_name(
+      "qwen35:norm=gemma_rmsnorm,tie_embeddings=false,"
+      "linear_num_value_heads=4,linear_output_gate=sigmoid,"
+      "n_routed_experts=4,top_k_experts=2,n_shared_experts=1,"
+      "moe_ffn_hidden=24,shared_expert_hidden=24,"
+      "moe_shared_sigmoid_gate=true,moe_norm_topk_prob=true,"
+      "moe_aux_loss_global=true,moe_aux_loss_coef=0.001,"
+      "hc_count=4,hc_lowrank=8");
+  LLM_CHECK(parsed.uses_hc());
+  LLM_CHECK_EQ(parsed.hc_count, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(parsed.hc_lowrank, static_cast<int64_t>(8));
+  Model parsed_model(parsed, 5);
+  LLM_CHECK_EQ(parsed_model.parameter_count(), parsed.parameter_count());
+}
+
+LLM_TEST(Qwen4, HcInitWeightsAndInjection) {
+  const ModelConfig config = hc_golden_config();
+  Model model(config, 9);
+  const std::vector<llm::nn::NamedParameter> params = model.parameters();
+  const int64_t hc_dim = config.hc_count * config.d_model;
+
+  // В HC-режиме отдельных pre-норм слоёв и final_norm нет.
+  LLM_CHECK(find_param_tensor(params, "block.0.attention_norm.weight") ==
+            nullptr);
+  LLM_CHECK(find_param_tensor(params, "block.0.mlp_norm.weight") == nullptr);
+  LLM_CHECK(find_param_tensor(params, "final_norm.weight") == nullptr);
+
+  for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+    const std::string modules[2] = {".attn_hyper_connection",
+                                    ".mlp_hyper_connection"};
+    for (int m = 0; m < 2; ++m) {
+      const std::string base =
+          "block." + std::to_string(layer) + modules[m];
+      const Tensor* norm = find_param_tensor(params, base + ".hc_norm.weight");
+      const Tensor* down =
+          find_param_tensor(params, base + ".input_mix_weight_down.weight");
+      const Tensor* up =
+          find_param_tensor(params, base + ".input_mix_weight_up.weight");
+      const Tensor* inject =
+          find_param_tensor(params, base + ".block_inject_weight.weight");
+      LLM_CHECK(norm != nullptr && down != nullptr && up != nullptr &&
+                inject != nullptr);
+      LLM_CHECK_EQ(norm->numel(), hc_dim);
+      for (int64_t i = 0; i < norm->numel(); ++i) {
+        LLM_CHECK_EQ(norm->data()[i], 0.0f);  // (1 + w), w стартует с нуля
+      }
+      LLM_CHECK_EQ(down->dim(0), hc_dim);
+      LLM_CHECK_EQ(down->dim(1), config.hc_lowrank);
+      LLM_CHECK_EQ(up->dim(0), config.hc_lowrank);
+      LLM_CHECK_EQ(up->dim(1), hc_dim);
+      LLM_CHECK_EQ(inject->dim(0), hc_dim);
+      LLM_CHECK_EQ(inject->dim(1), config.hc_count);
+      LLM_CHECK(tensor_sum_abs(*inject) > 0.0);
+    }
+  }
+  const Tensor* mix_norm =
+      find_param_tensor(params, "hyper_connection_mixer.hc_norm.weight");
+  const Tensor* mix_down = find_param_tensor(
+      params, "hyper_connection_mixer.input_mix_weight_down.weight");
+  const Tensor* mix_up = find_param_tensor(
+      params, "hyper_connection_mixer.input_mix_weight_up.weight");
+  LLM_CHECK(mix_norm != nullptr && mix_down != nullptr && mix_up != nullptr);
+  LLM_CHECK_EQ(mix_norm->numel(), hc_dim);
+  for (int64_t i = 0; i < mix_norm->numel(); ++i) {
+    LLM_CHECK_EQ(mix_norm->data()[i], 0.0f);
+  }
+  LLM_CHECK(find_param_tensor(
+                params,
+                "hyper_connection_mixer.block_inject_weight.weight") ==
+            nullptr);
+
+  // 2 * sigmoid(0) = 1.0: при нулевом block_inject_weight веса инъекции
+  // ровно 1.0 (старт HF до обучения: bias нет, логиты ~0).
+  {
+    llm::Rng rng(77);
+    llm::nn::GatedResidual residual(config, true, &rng);
+    std::vector<llm::nn::NamedParameter> gr_params;
+    residual.collect("gr", &gr_params);
+    for (std::size_t i = 0; i < gr_params.size(); ++i) {
+      if (gr_params[i].name == "gr.block_inject_weight.weight") {
+        Tensor& values = gr_params[i].value->value();
+        for (int64_t k = 0; k < values.numel(); ++k) {
+          values.data()[k] = 0.0f;
+        }
+      }
+    }
+    const Var input = Var::constant(
+        Tensor::full(llm::Shape({1, 2, hc_dim}), 0.5f));
+    Var res;
+    Var inj;
+    const Var mixed = residual.forward_combine(input, &res, &inj);
+    LLM_CHECK_EQ(mixed.shape().dim(2), config.d_model);
+    LLM_CHECK_EQ(inj.shape().dim(2), config.hc_count);
+    for (int64_t i = 0; i < inj.value().numel(); ++i) {
+      LLM_EXPECT_NEAR(inj.value().data()[i], 1.0f, 1e-6f);
+    }
+  }
+
+  // Детерминизм инициализации по seed.
+  Model twin(config, 9);
+  const std::vector<llm::nn::NamedParameter> twin_params =
+      twin.parameters();
+  LLM_CHECK_EQ(twin_params.size(), params.size());
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    LLM_CHECK(params[i].name == twin_params[i].name);
+    LLM_CHECK_EQ(params[i].value->numel(), twin_params[i].value->numel());
+    const Tensor a = params[i].value->value().contiguous();
+    const Tensor b = twin_params[i].value->value().contiguous();
+    for (int64_t k = 0; k < a.numel(); ++k) {
+      LLM_CHECK_EQ(a.data()[k], b.data()[k]);
+    }
+  }
+}
+
+LLM_TEST(Qwen4, HcGoldensMatchPythonReference) {
+  const ModelConfig config = hc_golden_config();
+  Model model(config, 123);
+  fill_lcg(&model.parameters());
+
+  const std::vector<int32_t> ids = {1, 3, 7, 2};
+  const Var logits = model.forward(ids, 1, 4);
+  const Tensor dense = logits.value().contiguous();
+  LLM_CHECK_EQ(dense.numel(), static_cast<int64_t>(44));
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    LLM_EXPECT_NEAR(dense.data()[i], kHcGoldenLogits[i], 2e-4);
+  }
+  const Var loss = model.loss(ids, 1, 4);
+  LLM_EXPECT_NEAR(*loss.value().data(), kHcGoldenLoss, 2e-4);
+
+  // Детерминизм прохода и второй модели с теми же весами.
+  const Tensor again = model.forward(ids, 1, 4).value().contiguous();
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    LLM_CHECK_EQ(again.data()[i], dense.data()[i]);
+  }
+  Model twin(config, 999);
+  fill_lcg(&twin.parameters());
+  const Tensor twin_logits = twin.forward(ids, 1, 4).value().contiguous();
+  for (int64_t i = 0; i < dense.numel(); ++i) {
+    LLM_CHECK_EQ(twin_logits.data()[i], dense.data()[i]);
+  }
+
+  // KV-кэш: пошаговый forward_last совпадает с полным forward.
+  llm::nn::KvCache cache(config, 1);
+  llm::autograd::NoGradGuard no_grad;
+  for (int64_t pos = 0; pos < 4; ++pos) {
+    const Tensor step =
+        model
+            .forward_last(std::vector<int32_t>{ids[static_cast<std::size_t>(pos)]},
+                          1, 1, pos, &cache)
+            .value()
+            .contiguous();
+    LLM_CHECK_EQ(step.numel(), config.vocab_size);
+    for (int64_t v = 0; v < config.vocab_size; ++v) {
+      LLM_EXPECT_NEAR(step.data()[v], dense.data()[pos * config.vocab_size + v],
+                      2e-4);
+    }
+  }
+}
+
+LLM_TEST(Qwen4, HcBackwardFiniteAndNumeric) {
+  const ModelConfig config = hc_golden_config();
+  Model model(config, 17);
+  fill_lcg(&model.parameters());
+  const std::vector<int32_t> ids = {1, 3, 7, 2};
+  Var loss = model.loss(ids, 1, 4);
+  loss.backward();
+
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  bool saw_down = false;
+  bool saw_up = false;
+  bool saw_inject = false;
+  bool saw_norm = false;
+  bool saw_mixer_norm = false;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const Tensor& grad = params[i].value->grad();
+    LLM_CHECK_MSG(grad.defined(), "нет градиента у " << params[i].name);
+    for (int64_t k = 0; k < grad.numel(); ++k) {
+      LLM_CHECK_MSG(std::isfinite(static_cast<double>(grad.data()[k])),
+                    "нефинитный градиент у " << params[i].name);
+    }
+    if (params[i].name ==
+        "block.0.attn_hyper_connection.input_mix_weight_down.weight") {
+      saw_down = tensor_sum_abs(grad) > 0.0;
+    }
+    if (params[i].name ==
+        "block.0.attn_hyper_connection.input_mix_weight_up.weight") {
+      saw_up = tensor_sum_abs(grad) > 0.0;
+    }
+    if (params[i].name ==
+        "block.0.attn_hyper_connection.block_inject_weight.weight") {
+      saw_inject = tensor_sum_abs(grad) > 0.0;
+    }
+    if (params[i].name == "block.0.attn_hyper_connection.hc_norm.weight") {
+      saw_norm = tensor_sum_abs(grad) > 0.0;
+    }
+    if (params[i].name == "hyper_connection_mixer.hc_norm.weight") {
+      saw_mixer_norm = tensor_sum_abs(grad) > 0.0;
+    }
+    params[i].value->zero_grad();
+  }
+  LLM_CHECK(saw_down && saw_up && saw_inject && saw_norm && saw_mixer_norm);
+
+  // Численная сверка градиентов HC-параметров (analytic уже в zero_grad).
+  const std::vector<std::string> target_names = {
+      "block.0.attn_hyper_connection.hc_norm.weight",
+      "block.0.attn_hyper_connection.input_mix_weight_down.weight",
+      "block.0.attn_hyper_connection.input_mix_weight_up.weight",
+      "block.0.attn_hyper_connection.block_inject_weight.weight",
+      "block.1.mlp_hyper_connection.hc_norm.weight",
+      "hyper_connection_mixer.input_mix_weight_down.weight",
+      "hyper_connection_mixer.hc_norm.weight"};
+  const float step = 1e-2f;
+  int checked = 0;
+  for (std::size_t t = 0; t < target_names.size(); ++t) {
+    std::size_t param_index = params.size();
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      if (params[i].name == target_names[t]) {
+        param_index = i;
+        break;
+      }
+    }
+    LLM_CHECK(param_index < params.size());
+    llm::nn::NamedParameter& parameter = params[param_index];
+    Tensor& values = parameter.value->value();
+    for (int64_t index = 0; index < values.numel(); index += 7) {
+      // Аналитический градиент заново (после zero_grad).
+      Var l = model.loss(ids, 1, 4);
+      l.backward();
+      const float analytic = parameter.value->grad().data()[index];
+      for (std::size_t p = 0; p < params.size(); ++p) {
+        params[p].value->zero_grad();
+      }
+
+      const float original = values.data()[index];
+      double plus = 0.0;
+      double minus = 0.0;
+      {
+        llm::autograd::NoGradGuard no_grad;
+        values.data()[index] = original + step;
+        plus = *model.loss(ids, 1, 4).value().data();
+        values.data()[index] = original - step;
+        minus = *model.loss(ids, 1, 4).value().data();
+        values.data()[index] = original;
+      }
+      const double numeric =
+          (plus - minus) / (2.0 * static_cast<double>(step));
+      const double scale =
+          std::max(1.0, std::fabs(static_cast<double>(analytic)));
+      const double error =
+          std::fabs(numeric - static_cast<double>(analytic)) / scale;
+      LLM_CHECK_MSG(error < 5e-3,
+                    "HC gradcheck " << parameter.name << "[" << index
+                                    << "]: analytic=" << analytic
+                                    << " numeric=" << numeric
+                                    << " error=" << error);
+      ++checked;
+    }
+  }
+  LLM_CHECK(checked > 0);
+}
+
+LLM_TEST(Qwen4, HcCheckpointRoundTripV24) {
+  const ModelConfig config = hc_golden_config();
+  const std::string path = "test_qwen4_hc_v24.llmw";
+  const std::string old_path = "test_qwen4_hc_old.llmw";
+  const std::vector<int32_t> ids = {1, 3, 7, 2};
+  {
+    Model saved(config, 77);
+    fill_lcg(&saved.parameters());
+    llm::serialize::save_checkpoint(path, &saved, 33);
+    const Tensor a = saved.forward(ids, 1, 4).value().contiguous();
+    const ModelConfig loaded_config = llm::serialize::read_config(path);
+    LLM_CHECK(loaded_config == config);
+    LLM_CHECK(loaded_config.uses_hc());
+    LLM_CHECK_EQ(loaded_config.hc_count, static_cast<int64_t>(4));
+    LLM_CHECK_EQ(loaded_config.hc_lowrank, static_cast<int64_t>(4));
+    Model loaded(config, 555);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                 static_cast<int64_t>(33));
+    const Tensor b = loaded.forward(ids, 1, 4).value().contiguous();
+    LLM_CHECK_EQ(a.numel(), b.numel());
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      LLM_CHECK_EQ(a.data()[i], b.data()[i]);
+    }
+    std::ifstream in(path.c_str(), std::ios::binary);
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    in.read(reinterpret_cast<char*>(&magic), 4);
+    in.read(reinterpret_cast<char*>(&version), 4);
+    LLM_CHECK_EQ(magic, 0x574d4c4cu);
+    LLM_CHECK_EQ(version, 24u);
   }
   std::remove(path.c_str());
   std::remove(old_path.c_str());

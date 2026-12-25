@@ -246,6 +246,17 @@ struct ModelConfig {
   // Qwen4), а не среднее per-layer потерь. При false — прежняя формула.
   bool moe_aux_loss_global = false;
 
+  // --- Qwen4: Hyper-connections / Gated Residual (по умолчанию выключены) ---
+  // Число потоков residual-trunk: hc_count <= 1 — обычный путь (прежние
+  // пресеты бит-в-бит); hc_count > 1 — trunk ширины hc_count * d_model с
+  // grouped RMSNorm (1+w), low-rank mixer и inject-гейтом на каждый подслой
+  // (modeling_qwen4_moe.py Qwen4MoeTextGatedResidual, L1511-1539).
+  int64_t hc_count = 0;
+  // Ранг low-rank mixer (input_mix_weight_down/up); обязателен > 0 при
+  // hc_count > 1 (у HF Qwen4: hc_count=4, hc_lowrank=256 = d/8).
+  int64_t hc_lowrank = 0;
+  bool uses_hc() const { return hc_count > 1; }
+
   // DeepSeek-V3 MTP (Multi-Token Prediction): одна дополнительная aux-голова,
   // предсказывающая токен t+2 по hidden_t и embedding(t+1). 0 — выключено.
   int64_t mtp_depth = 0;
@@ -380,7 +391,7 @@ struct ModelConfig {
   // существующие пресеты не попадают в Qwen4-ветки validate().
   bool has_qwen4_features() const {
     return moe_shared_sigmoid_gate || moe_norm_topk_prob ||
-           linear_output_gate == OutputGateAct::kSigmoid;
+           linear_output_gate == OutputGateAct::kSigmoid || uses_hc();
   }
 
   int64_t head_dim() const {

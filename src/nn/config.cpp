@@ -501,6 +501,27 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(linear_output_gate == OutputGateAct::kSilu ||
                     linear_output_gate == OutputGateAct::kSigmoid,
                 "GDN: неизвестная активация выходного гейта");
+  LLM_CHECK_MSG(hc_count >= 0 && hc_lowrank >= 0,
+                "HC: отрицательные hc_count/hc_lowrank");
+  if (!uses_hc()) {
+    LLM_CHECK_MSG(hc_lowrank == 0,
+                  "HC: hc_lowrank задан без hc_count > 1");
+  } else {
+    LLM_CHECK_MSG(hc_lowrank > 0,
+                  "HC: hc_lowrank должен быть > 0 при hc_count > 1");
+    LLM_CHECK_MSG(!uses_mla(), "HC несовместим с MLA");
+    LLM_CHECK_MSG(cross_memory_rank == 0 && event_memory_rank == 0 &&
+                      segment_rank == 0 && phasor_rank == 0 &&
+                      hyper_rank == 0 && branch_count == 0 &&
+                      register_count == 0,
+                  "HC несовместим с механизмами Tessera");
+    LLM_CHECK_MSG(shared_kv_layers == 0 && layer_kv_sources.empty() &&
+                      shared_kv_rank == 0 && layer_rope_theta.empty() &&
+                      layer_partial_rope_dim.empty() &&
+                      layer_head_dim.empty() && layer_ffn_hidden.empty() &&
+                      rope_freqs.empty() && !has_gemma4_features(),
+                  "HC несовместим с Gemma4/shared-KV/per-layer RoPE");
+  }
   if (has_qwen4_features()) {
     LLM_CHECK_MSG(ffn == FfnKind::kSwiGlu && position == PositionKind::kRope,
                   "Qwen4 требует SwiGLU и RoPE");
@@ -609,7 +630,9 @@ int64_t ModelConfig::parameter_count() const {
     const int64_t layer_head = layer_head_dim_at(layer);
     const int64_t layer_ffn = layer_ffn_hidden_at(layer);
     int64_t attention = 0;
-    int64_t norms = (sandwich_norm ? 4 : 2) * norm_parameter_count();
+    // В HC-режиме pre-attn/pre-mlp нормы входят в GatedResidual (hc_norm),
+    // отдельных attention_norm/mlp_norm у слоя нет (HF DecoderLayer).
+    int64_t norms = uses_hc() ? 0 : (sandwich_norm ? 4 : 2) * norm_parameter_count();
     if (has_qwen35_features() && layer_is_linear_attention(layer)) {
       const int64_t conv_dim = linear_conv_dim();
       const int64_t value_dim = linear_value_dim();
@@ -691,6 +714,14 @@ int64_t ModelConfig::parameter_count() const {
       }
     }
     total += attention + ffn_weights + norms + ffn_bias;
+    if (uses_hc()) {
+      // Два GatedResidual на слой (attention и MLP):
+      // hc_norm (hc*d) + down (hc*d x hc_lowrank) + up (hc_lowrank x hc*d)
+      // + block_inject (hc*d x hc).
+      const int64_t hc_dim = hc_count * d_model;
+      total += 2 * (hc_dim + hc_dim * hc_lowrank + hc_lowrank * hc_dim +
+                    hc_dim * hc_count);
+    }
     if (ple_dim > 0) {
       total += d_model * ple_dim;                // inp_gate
       total += ple_dim * d_model;                // proj
@@ -731,7 +762,13 @@ int64_t ModelConfig::parameter_count() const {
     total += register_rank * d_model;  // чтение из регистров
     total += 1;                        // read gate scalar
   }
-  total += norm_parameter_count();  // финальная нормировка
+  if (uses_hc()) {
+    // Финальный hyper_connection_mixer без block_inject; финальной RMSNorm нет.
+    const int64_t hc_dim = hc_count * d_model;
+    total += hc_dim + hc_dim * hc_lowrank + hc_lowrank * hc_dim;
+  } else {
+    total += norm_parameter_count();  // финальная нормировка
+  }
   if (mtp_depth > 0) {
     total += 2 * d_model;                    // mtp_h_norm, mtp_e_norm
     total += 2 * d_model * d_model;          // mtp_proj (2*d_model -> d_model)
@@ -851,6 +888,9 @@ std::string ModelConfig::to_string() const {
     if (moe_aux_loss_global) {
       oss << "/aux_global";
     }
+  }
+  if (uses_hc()) {
+    oss << " hc=" << hc_count << "/lr" << hc_lowrank;
   }
   if (uses_mtp()) {
     oss << " mtp=" << mtp_depth << "/w" << mtp_loss_weight;
@@ -1569,6 +1609,8 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
           lhs.shared_expert_hidden == rhs.shared_expert_hidden &&
           lhs.moe_aux_loss_global == rhs.moe_aux_loss_global &&
           lhs.linear_output_gate == rhs.linear_output_gate &&
+          lhs.hc_count == rhs.hc_count &&
+          lhs.hc_lowrank == rhs.hc_lowrank &&
           lhs.mtp_depth == rhs.mtp_depth &&
           lhs.mtp_loss_weight == rhs.mtp_loss_weight &&
           lhs.cross_memory_rank == rhs.cross_memory_rank &&
@@ -1770,6 +1812,10 @@ void apply_config_override(ModelConfig* config, const std::string& key,
       LLM_CHECK_MSG(false, "неизвестный linear_output_gate '" << value
                                                               << "'");
     }
+  } else if (key == "hc_count") {
+    config->hc_count = parse_override_int(key, value);
+  } else if (key == "hc_lowrank") {
+    config->hc_lowrank = parse_override_int(key, value);
   } else if (key == "mtp_depth") {
     config->mtp_depth = parse_override_int(key, value);
   } else if (key == "mtp_loss_weight") {

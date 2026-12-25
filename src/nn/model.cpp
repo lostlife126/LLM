@@ -227,6 +227,114 @@ void Linear::collect(const std::string& prefix,
   }
 }
 
+GatedResidual::GatedResidual(const ModelConfig& config, bool use_combine,
+                             Rng* rng)
+    : use_combine_(use_combine),
+      hc_count_(config.hc_count),
+      d_model_(config.d_model),
+      eps_(config.norm_eps) {
+  LLM_CHECK_MSG(hc_count_ > 1 && config.hc_lowrank > 0,
+                "GatedResidual требует hc_count > 1 и hc_lowrank > 0");
+  const int64_t hc_dim = hc_count_ * d_model_;
+  // HF Qwen4MoeTextRMSNorm: weight zeros, forward умножает на (1 + weight).
+  norm_weight_ = Var::leaf(Tensor::zeros(Shape({hc_dim})), true,
+                           "hc_norm.weight");
+  // Все проекции — nn.Linear(..., bias=False) с generic init HF (normal,
+  // std=initializer_range=config.init_std).
+  input_mix_weight_down_ =
+      Linear(hc_dim, config.hc_lowrank, config.init_std, rng, false);
+  input_mix_weight_up_ =
+      Linear(config.hc_lowrank, hc_dim, config.init_std, rng, false);
+  if (use_combine_) {
+    block_inject_weight_ =
+        Linear(hc_dim, hc_count_, config.init_std, rng, false);
+  }
+}
+
+Var GatedResidual::normalize(const Var& hyper_input) const {
+  const int64_t batch = hyper_input.shape().dim(0);
+  const int64_t seq = hyper_input.shape().dim(1);
+  LLM_CHECK_MSG(hyper_input.shape().rank() == 3 &&
+                    hyper_input.shape().dim(2) == hc_count_ * d_model_,
+                "GatedResidual: ожидается (batch, seq, hc_count*d_model)");
+  // Grouped RMSNorm: нормировка отдельно по каждому потоку (group_size=d),
+  // затем масштаб (1+w) поэлементно по hc*d.
+  Var grouped = autograd::reshape(
+      hyper_input, Shape({batch, seq, hc_count_, d_model_}));
+  const Var sq = autograd::mul(grouped, grouped);
+  const Var variance = autograd::mean(sq, {3}, true);
+  const Var denom =
+      autograd::sqrt(autograd::add_scalar(variance, eps_));
+  grouped = autograd::div(grouped, denom);
+  const Var flat = autograd::reshape(
+      grouped, Shape({batch, seq, hc_count_ * d_model_}));
+  const Var gamma = autograd::add_scalar(norm_weight_, 1.0f);
+  return autograd::mul(flat, gamma);
+}
+
+Var GatedResidual::mix_from_normalized(const Var& normalized) const {
+  const int64_t batch = normalized.shape().dim(0);
+  const int64_t seq = normalized.shape().dim(1);
+  Var low = input_mix_weight_down_.forward(normalized);
+  low = autograd::mul_scalar(low, 1.0f / static_cast<float>(hc_count_));
+  const Var up = input_mix_weight_up_.forward(autograd::silu(low));
+  const Var mix = autograd::sigmoid(up);
+  const Var hn4 = autograd::reshape(
+      normalized, Shape({batch, seq, hc_count_, d_model_}));
+  const Var mix4 =
+      autograd::reshape(mix, Shape({batch, seq, hc_count_, d_model_}));
+  const Var weighted = autograd::mul(mix4, hn4);
+  return autograd::mean(weighted, {2}, false);
+}
+
+Var GatedResidual::forward_combine(const Var& hyper_input, Var* residual,
+                                   Var* injection_weights) const {
+  LLM_CHECK_MSG(use_combine_,
+                "forward_combine вызван у финального mixer без inject");
+  const Var normalized = normalize(hyper_input);
+  const Var mixed = mix_from_normalized(normalized);
+  if (residual != nullptr) {
+    *residual = hyper_input;
+  }
+  if (injection_weights != nullptr) {
+    Var logits = block_inject_weight_.forward(normalized);
+    logits =
+        autograd::mul_scalar(logits, 1.0f / static_cast<float>(hc_count_));
+    *injection_weights =
+        autograd::mul_scalar(autograd::sigmoid(logits), 2.0f);
+  }
+  return mixed;
+}
+
+Var GatedResidual::forward_mixer(const Var& hyper_input) const {
+  LLM_CHECK_MSG(!use_combine_,
+                "forward_mixer вызван у GatedResidual с use_combine=true");
+  const Var normalized = normalize(hyper_input);
+  return mix_from_normalized(normalized);
+}
+
+void GatedResidual::collect(const std::string& prefix,
+                            std::vector<NamedParameter>* out) {
+  NamedParameter norm;
+  norm.name = prefix + ".hc_norm.weight";
+  norm.value = &norm_weight_;
+  out->push_back(norm);
+  input_mix_weight_down_.collect(prefix + ".input_mix_weight_down", out);
+  input_mix_weight_up_.collect(prefix + ".input_mix_weight_up", out);
+  if (use_combine_) {
+    block_inject_weight_.collect(prefix + ".block_inject_weight", out);
+  }
+}
+
+void GatedResidual::freeze() {
+  norm_weight_ = Var::constant(norm_weight_.value());
+  input_mix_weight_down_.freeze();
+  input_mix_weight_up_.freeze();
+  if (use_combine_) {
+    block_inject_weight_.freeze();
+  }
+}
+
 Attention::Attention(const ModelConfig& config, Rng* rng)
     : Attention(config, 0, rng) {}
 
@@ -1318,9 +1426,15 @@ Block::Block(const ModelConfig& config, Rng* rng)
 
 Block::Block(const ModelConfig& config, int64_t layer, Rng* rng)
     : config_(config),
-      layer_(layer),
-      attention_norm_(config, rng),
-      mlp_norm_(config, rng) {
+      layer_(layer) {
+  if (config.uses_hc()) {
+    // Qwen4 Gated Residual: pre-нормы подслоёв живут внутри HC-модулей.
+    attn_hyper_connection_ = GatedResidual(config, true, rng);
+    mlp_hyper_connection_ = GatedResidual(config, true, rng);
+  } else {
+    attention_norm_ = Norm(config, rng);
+    mlp_norm_ = Norm(config, rng);
+  }
   if (config.uses_moe()) {
     moe_ = MoEFeedForward(config, layer, rng);
   } else {
@@ -1394,7 +1508,38 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
     }
     return mlp_.forward(value, stats);
   };
-  if (config_.sandwich_norm) {
+  if (config_.uses_hc()) {
+    // Qwen4 Gated Residual (HC): trunk (B,S,hc*d); каждый подслой читает
+    // mixed_input из потоков, а его выход инжектируется во все потоки с
+    // весами injection_weights (modeling L1572-1591).
+    const auto inject = [&](const Var& residual, const Var& update,
+                            const Var& weights) -> Var {
+      const int64_t batch = residual.shape().dim(0);
+      const int64_t seq = residual.shape().dim(1);
+      const Var update4 = autograd::reshape(
+          update, Shape({batch, seq, 1, config_.d_model}));
+      const Var weights4 = autograd::reshape(
+          weights, Shape({batch, seq, config_.hc_count, 1}));
+      const Var product = autograd::mul(update4, weights4);
+      const Var injection = autograd::reshape(
+          product,
+          Shape({batch, seq, config_.hc_count * config_.d_model}));
+      return autograd::add(residual, injection);
+    };
+    Var residual_attn;
+    Var injection_attn;
+    const Var mixed_attn = attn_hyper_connection_.forward_combine(
+        input, &residual_attn, &injection_attn);
+    const Var attended = run_attention(mixed_attn);
+    const Var after_attention =
+        inject(residual_attn, attended, injection_attn);
+    Var residual_mlp;
+    Var injection_mlp;
+    const Var mixed_mlp = mlp_hyper_connection_.forward_combine(
+        after_attention, &residual_mlp, &injection_mlp);
+    const Var transformed = run_mlp(mixed_mlp);
+    output = inject(residual_mlp, transformed, injection_mlp);
+  } else if (config_.sandwich_norm) {
     // Gemma 2/3/4: вход внимания нормируется, затем нормируется его выход —
     // до прибавления к остатку; то же для FFN. Нормировка стоит на обоих
     // концах подслоя, а не только на входе.
@@ -1486,8 +1631,13 @@ void Block::merge_lora() {
 }
 
 void Block::freeze() {
-  attention_norm_.freeze();
-  mlp_norm_.freeze();
+  if (config_.uses_hc()) {
+    attn_hyper_connection_.freeze();
+    mlp_hyper_connection_.freeze();
+  } else {
+    attention_norm_.freeze();
+    mlp_norm_.freeze();
+  }
   if (config_.sandwich_norm) {
     post_attention_norm_.freeze();
     post_mlp_norm_.freeze();
@@ -1520,7 +1670,11 @@ void Block::update_moe_balance_bias() {
 
 void Block::collect(const std::string& prefix,
                     std::vector<NamedParameter>* out) {
-  attention_norm_.collect(prefix + ".attention_norm", out);
+  if (config_.uses_hc()) {
+    attn_hyper_connection_.collect(prefix + ".attn_hyper_connection", out);
+  } else {
+    attention_norm_.collect(prefix + ".attention_norm", out);
+  }
   if (config_.sandwich_norm) {
     post_attention_norm_.collect(prefix + ".post_attention_norm", out);
   }
@@ -1529,7 +1683,11 @@ void Block::collect(const std::string& prefix,
   } else {
     attention_.collect(prefix + ".attention", out);
   }
-  mlp_norm_.collect(prefix + ".mlp_norm", out);
+  if (config_.uses_hc()) {
+    mlp_hyper_connection_.collect(prefix + ".mlp_hyper_connection", out);
+  } else {
+    mlp_norm_.collect(prefix + ".mlp_norm", out);
+  }
   if (config_.sandwich_norm) {
     post_mlp_norm_.collect(prefix + ".post_mlp_norm", out);
   }
@@ -1603,7 +1761,13 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
     blocks_.push_back(Block(config, layer, &rng));
   }
 
-  final_norm_ = Norm(config, &rng);
+  if (config.uses_hc()) {
+    // Финальный hyper_connection_mixer (use_combine=false) заменяет
+    // финальную RMSNorm (в HF Qwen4MoeTextModel финальной norm нет).
+    hyper_connection_mixer_ = GatedResidual(config, false, &rng);
+  } else {
+    final_norm_ = Norm(config, &rng);
+  }
 
   if (config.cross_memory_rank > 0) {
     cross_memory_write_ =
@@ -2236,6 +2400,16 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   // Состояния shared-KV: слой с собственным KV складывает сюда ключи и
   // значения, следующие за ним shared-слои читают их (при обучении — граф
   // целиком, при генерации — через KV-кэш).
+  if (config_.uses_hc()) {
+    // Qwen4: старт HC-транка — repeat эмбеддинга по hc_count потоков:
+    // (B,S,d) -> (B,S,hc_count*d), поток s занимает срез [s*d,(s+1)*d).
+    std::vector<Var> streams;
+    streams.reserve(static_cast<std::size_t>(config_.hc_count));
+    for (int64_t stream = 0; stream < config_.hc_count; ++stream) {
+      streams.push_back(hidden);
+    }
+    hidden = autograd::cat(streams, 2);
+  }
   std::vector<SharedKvState> kv_states(
       static_cast<std::size_t>(config_.n_layers));
   // Qwen4: статистика MoE-слоёв для глобальной нормировки aux-loss.
@@ -2350,7 +2524,11 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
             static_cast<float>(n_experts));
     moe_aux_losses->push_back(aux);
   }
-  hidden = final_norm_.forward(hidden);
+  if (config_.uses_hc()) {
+    hidden = hyper_connection_mixer_.forward_mixer(hidden);
+  } else {
+    hidden = final_norm_.forward(hidden);
+  }
 
   Var logits;
   if (config_.tie_embeddings) {
@@ -2621,7 +2799,11 @@ std::vector<NamedParameter> Model::parameters() {
     mtp_proj_.collect("mtp_proj", &result);
   }
 
-  final_norm_.collect("final_norm", &result);
+  if (config_.uses_hc()) {
+    hyper_connection_mixer_.collect("hyper_connection_mixer", &result);
+  } else {
+    final_norm_.collect("final_norm", &result);
+  }
 
   if (!config_.tie_embeddings) {
     lm_head_.collect("lm_head", &result);
@@ -2695,7 +2877,11 @@ void Model::enable_lora(const LoraConfig& config) {
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
     blocks_[layer].freeze();
   }
-  final_norm_.freeze();
+  if (config_.uses_hc()) {
+    hyper_connection_mixer_.freeze();
+  } else {
+    final_norm_.freeze();
+  }
   if (config_.mtp_depth > 0) {
     mtp_h_norm_ = Var::constant(mtp_h_norm_.value());
     mtp_e_norm_ = Var::constant(mtp_e_norm_.value());
