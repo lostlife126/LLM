@@ -1161,8 +1161,10 @@ LLM_TEST(Model, StructuralBudgetPresetsAreConsistent) {
       {"tessera_4l_wide_hd64", ModelConfig::tessera_4l_wide_hd64(), 1536132},
       {"tessera_wide_shared", ModelConfig::tessera_wide_shared(), 1534918},
       {"tessera_wide_hybrid", ModelConfig::tessera_wide_hybrid(), 1534712},
+      {"qwen4", ModelConfig::qwen4(), 1535648},
   };
-  for (std::size_t index = 0; index < 4; ++index) {
+  for (std::size_t index = 0;
+       index < sizeof(cases) / sizeof(cases[0]); ++index) {
     const ModelConfig& preset = cases[index].config;
     LLM_CHECK_MSG(preset.parameter_count() == cases[index].params,
                   cases[index].name << ": params=" << preset.parameter_count()

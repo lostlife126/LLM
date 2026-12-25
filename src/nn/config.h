@@ -618,6 +618,11 @@ struct ModelConfig {
   // внимания с выходным гейтом и частичным RoPE; нормы хранятся в GGUF-
   // представлении (1 + w), как после импорта из GGUF/HF.
   static ModelConfig qwen35();
+  // Qwen4 text (чистый пресет, ~1.536M): GDN 3:1 + full attention с partial
+  // RoPE, RMSNorm (1+w), MoE с softmax top-2/4 + shared-expert sigmoid gate,
+  // Hyper-connections (Gated Residual, hc=4/lr16) и hashed n-gram PLE на
+  // слое 2 (1-based). Untied embeddings, 1 535 648 параметров.
+  static ModelConfig qwen4();
 
   // Tessera: собственная архитектура проекта.
   //   tessera        — простая dense-база: pre-norm RMSNorm, SwiGLU, RoPE 1e6,

@@ -305,9 +305,38 @@ LLM_TEST(Qwen4, ExistingPresetsStayNeutral) {
       ModelConfig::deepseek_mla(), ModelConfig::deepseek_v2(),
       ModelConfig::deepseek_v3(), ModelConfig::mistral_dense(),
       ModelConfig::mistral_dense_tied()};
+  // Эталонные parameter_count и FNV1a64(to_string()) на момент этапа 4:
+  // старые пресеты обязаны оставаться бит-в-бит прежними.
+  const int64_t expected_params[] = {
+      869504,  3868928, 12587904, 869504,   870528,  1535872, 863754,
+      214080,  262976,  229948,   262976,   362438,  229948,  331584,
+      1240582, 1535878, 1537160,  1536132,  1534918, 1534712, 1535968,
+      1530592, 1538320, 1535616,  1535872};
+  const uint64_t expected_hash[] = {
+      12216021122813147090ULL, 5821762568553978712ULL,
+      4011785449642197000ULL,  12506403624810698374ULL,
+      6621114125071453961ULL,  16839441092542292622ULL,
+      466644236267325744ULL,   581367980214122042ULL,
+      9146177868885136659ULL,  8378408704024258132ULL,
+      9146177868885136659ULL,  10107205985534427222ULL,
+      8378408704024258132ULL,  7190745186901330824ULL,
+      3801455204348258182ULL,  5289127855142098885ULL,
+      3328778924143923475ULL,  7921750356578292549ULL,
+      9976379942377895043ULL,  6186074337969020253ULL,
+      838531730468931899ULL,   5366115404650149773ULL,
+      2984516058021551265ULL,  14662713732926990077ULL,
+      14969005020139650224ULL};
+  static_assert(sizeof(expected_params) / sizeof(expected_params[0]) ==
+                    sizeof(presets) / sizeof(presets[0]),
+                "список эталонов старых пресетов рассинхронизирован");
+  static_assert(sizeof(expected_hash) / sizeof(expected_hash[0]) ==
+                    sizeof(presets) / sizeof(presets[0]),
+                "список хэшей старых пресетов рассинхронизирован");
   const std::size_t n = sizeof(presets) / sizeof(presets[0]);
   for (std::size_t i = 0; i < n; ++i) {
     presets[i].validate();
+    LLM_CHECK_EQ(presets[i].parameter_count(), expected_params[i]);
+    LLM_CHECK_EQ(fnv1a64(presets[i].to_string()), expected_hash[i]);
     LLM_CHECK_MSG(!presets[i].has_qwen4_features(),
                   presets[i].to_string() << ": Qwen4-флаг включён по умолчанию");
     LLM_CHECK(!presets[i].moe_shared_sigmoid_gate);
@@ -1392,6 +1421,289 @@ LLM_TEST(Qwen4, PleCheckpointRoundTripV24) {
     LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
                  static_cast<int64_t>(33));
     const Tensor b = loaded.forward(ids, 1, 8).value().contiguous();
+    LLM_CHECK_EQ(a.numel(), b.numel());
+    for (int64_t i = 0; i < a.numel(); ++i) {
+      LLM_CHECK_EQ(a.data()[i], b.data()[i]);
+    }
+    std::ifstream in(path.c_str(), std::ios::binary);
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    in.read(reinterpret_cast<char*>(&magic), 4);
+    in.read(reinterpret_cast<char*>(&version), 4);
+    LLM_CHECK_EQ(magic, 0x574d4c4cu);
+    LLM_CHECK_EQ(version, 24u);
+  }
+  std::remove(path.c_str());
+}
+
+namespace {
+
+// Группировка параметров пресета qwen4 по компонентам (для сверки бюджета).
+enum class Qwen4Group {
+  kEmbed,
+  kGdn,
+  kFullAttn,
+  kMoe,
+  kHc,
+  kPle,
+  kOther,
+};
+
+Qwen4Group classify_qwen4_param(const std::string& name) {
+  if (name == "token_embedding" || name.rfind("lm_head.", 0) == 0) {
+    return Qwen4Group::kEmbed;
+  }
+  if (name.find(".linear_attention.") != std::string::npos) {
+    return Qwen4Group::kGdn;
+  }
+  if (name.find(".attention.") != std::string::npos) {
+    return Qwen4Group::kFullAttn;
+  }
+  if (name.find(".moe.") != std::string::npos) {
+    return Qwen4Group::kMoe;
+  }
+  if (name.find(".attn_hyper_connection.") != std::string::npos ||
+      name.find(".mlp_hyper_connection.") != std::string::npos ||
+      name.rfind("hyper_connection_mixer.", 0) == 0) {
+    return Qwen4Group::kHc;
+  }
+  if (name.find(".ple.") != std::string::npos) {
+    return Qwen4Group::kPle;
+  }
+  return Qwen4Group::kOther;
+}
+
+}  // namespace
+
+LLM_TEST(Qwen4, PresetConfigValidateAndParams) {
+  const ModelConfig config = ModelConfig::qwen4();
+  config.validate();
+  LLM_CHECK(config.has_qwen4_features());
+  LLM_CHECK(config.has_qwen35_features());
+  LLM_CHECK(config.uses_hc());
+  LLM_CHECK(config.uses_moe());
+  LLM_CHECK(config.uses_qwen4_ple());
+
+  LLM_CHECK_EQ(config.vocab_size, static_cast<int64_t>(1024));
+  LLM_CHECK_EQ(config.max_seq_len, static_cast<int64_t>(64));
+  LLM_CHECK_EQ(config.d_model, static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.n_layers, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.n_heads, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.n_kv_heads, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.head_dim(), static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.partial_rope_dim, static_cast<int64_t>(8));
+  LLM_CHECK(config.rope_theta == 10000000.0f);
+  LLM_CHECK(config.norm_eps == 1e-6f);
+  LLM_CHECK(config.norm == NormKind::kGemmaRmsNorm);
+  LLM_CHECK(config.position == PositionKind::kRope);
+  LLM_CHECK(config.ffn == FfnKind::kSwiGlu);
+  LLM_CHECK(config.qk_norm);
+  LLM_CHECK(config.attn_output_gate);
+  LLM_CHECK(!config.attention_bias);
+  LLM_CHECK(!config.tie_embeddings);
+
+  LLM_CHECK_EQ(config.full_attention_interval, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.layer_linear_attention.size(),
+               static_cast<std::size_t>(4));
+  LLM_CHECK_EQ(config.layer_linear_attention[0], static_cast<int64_t>(1));
+  LLM_CHECK_EQ(config.layer_linear_attention[1], static_cast<int64_t>(1));
+  LLM_CHECK_EQ(config.layer_linear_attention[2], static_cast<int64_t>(1));
+  LLM_CHECK_EQ(config.layer_linear_attention[3], static_cast<int64_t>(0));
+  LLM_CHECK(config.layer_is_linear_attention(0));
+  LLM_CHECK(config.layer_is_linear_attention(1));
+  LLM_CHECK(config.layer_is_linear_attention(2));
+  LLM_CHECK(!config.layer_is_linear_attention(3));
+  LLM_CHECK_EQ(config.linear_conv_kernel, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.linear_key_head_dim, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.linear_value_head_dim, static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.linear_num_key_heads, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.linear_num_value_heads, static_cast<int64_t>(8));
+  LLM_CHECK(config.linear_output_gate == OutputGateAct::kSigmoid);
+
+  LLM_CHECK_EQ(config.n_routed_experts, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.top_k_experts, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.n_shared_experts, static_cast<int64_t>(1));
+  LLM_CHECK_EQ(config.moe_ffn_hidden, static_cast<int64_t>(32));
+  LLM_CHECK_EQ(config.shared_expert_hidden, static_cast<int64_t>(32));
+  LLM_CHECK(!config.moe_sigmoid_score);
+  LLM_CHECK(config.moe_norm_topk_prob);
+  LLM_CHECK(config.moe_shared_sigmoid_gate);
+  LLM_CHECK(config.moe_aux_loss_global);
+  LLM_CHECK(config.moe_aux_loss_coef == 0.001f);
+  LLM_CHECK(config.moe_routed_scale == 1.0f);
+  LLM_CHECK(config.moe_balance_bias_gamma == 0.0f);
+
+  LLM_CHECK_EQ(config.hc_count, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.hc_lowrank, static_cast<int64_t>(16));
+
+  LLM_CHECK_EQ(config.ple_layer_ids.size(), static_cast<std::size_t>(1));
+  LLM_CHECK_EQ(config.ple_layer_ids[0], static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.ple_embed_dim, static_cast<int64_t>(128));
+  LLM_CHECK_EQ(config.ple_conv_kernel_size, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.ngram_size, static_cast<int64_t>(3));
+  LLM_CHECK_EQ(config.heads_per_ngram, static_cast<int64_t>(8));
+  LLM_CHECK_EQ(config.ngram_vocab_size_base, static_cast<int64_t>(3804));
+  LLM_CHECK_EQ(config.ngram_vocab_divisor, static_cast<int64_t>(512));
+  LLM_CHECK_EQ(config.ple_seed, static_cast<int64_t>(1234));
+  LLM_CHECK_EQ(config.ple_eos_token_id, static_cast<int64_t>(257));
+  LLM_CHECK_EQ(config.ngram_heads(), static_cast<int64_t>(16));
+  LLM_CHECK_EQ(config.ngram_head_dim(), static_cast<int64_t>(8));
+  LLM_CHECK_EQ(config.qwen4_ple_layer_index(0), static_cast<int64_t>(-1));
+  LLM_CHECK_EQ(config.qwen4_ple_layer_index(1), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(config.qwen4_ple_layer_index(3), static_cast<int64_t>(-1));
+  LLM_CHECK_EQ(config.qwen4_ple_padded_vocab(0), static_cast<int64_t>(62464));
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> offsets;
+  config.ngram_head_layout(0, &sizes, &offsets);
+  LLM_CHECK_EQ(sizes.size(), static_cast<std::size_t>(16));
+  LLM_CHECK_EQ(sizes.front(), static_cast<int64_t>(3821));
+  LLM_CHECK_EQ(sizes.back(), static_cast<int64_t>(3929));
+  LLM_CHECK_EQ(offsets.front(), static_cast<int64_t>(0));
+  LLM_CHECK_EQ(offsets.back(), static_cast<int64_t>(58115));
+  LLM_CHECK_EQ(config.parameter_count(), static_cast<int64_t>(1535648));
+
+  LLM_CHECK(ModelConfig::by_name("qwen4") == config);
+  LLM_CHECK(ModelConfig::by_name("qwen-4") == config);
+  const std::string text = config.to_string();
+  LLM_CHECK(text.find("moe=4/top2/shared1(h=32)") != std::string::npos);
+  LLM_CHECK(text.find("shared_sigmoid_gate") != std::string::npos);
+  LLM_CHECK(text.find("norm_topk") != std::string::npos);
+  LLM_CHECK(text.find("aux_global") != std::string::npos);
+  LLM_CHECK(text.find("hc=4/lr16") != std::string::npos);
+  LLM_CHECK(text.find("ple_ngram=3x8/dim128/base3804/k4/eos257@2") !=
+            std::string::npos);
+  LLM_CHECK(text.find("linear_gate=sigmoid") != std::string::npos);
+  LLM_CHECK(text.find("untied") != std::string::npos);
+
+  Model model(config, 1);
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  int64_t group_sums[7] = {0, 0, 0, 0, 0, 0, 0};
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const std::size_t g =
+        static_cast<std::size_t>(classify_qwen4_param(params[i].name));
+    group_sums[g] += params[i].value->value().numel();
+  }
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kEmbed)],
+               static_cast<int64_t>(262144));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kGdn)],
+               static_cast<int64_t>(205920));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kFullAttn)],
+               static_cast<int64_t>(65600));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kMoe)],
+               static_cast<int64_t>(248320));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kHc)],
+               static_cast<int64_t>(168448));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kPle)],
+               static_cast<int64_t>(585216));
+  LLM_CHECK_EQ(group_sums[static_cast<int>(Qwen4Group::kOther)],
+               static_cast<int64_t>(0));
+  LLM_CHECK_EQ(group_sums[0] + group_sums[1] + group_sums[2] + group_sums[3] +
+                   group_sums[4] + group_sums[5] + group_sums[6],
+               config.parameter_count());
+}
+
+LLM_TEST(Qwen4, PresetInitDeterministicForwardBackward) {
+  const ModelConfig config = ModelConfig::qwen4();
+  Model a(config, 123);
+  Model b(config, 123);
+  LLM_CHECK_EQ(a.parameter_count(), config.parameter_count());
+  std::vector<llm::nn::NamedParameter> pa = a.parameters();
+  std::vector<llm::nn::NamedParameter> pb = b.parameters();
+  LLM_CHECK_EQ(pa.size(), pb.size());
+  for (std::size_t i = 0; i < pa.size(); ++i) {
+    LLM_CHECK_EQ(pa[i].name, pb[i].name);
+    Tensor& va = pa[i].value->value();
+    Tensor& vb = pb[i].value->value();
+    LLM_CHECK_EQ(va.numel(), vb.numel());
+    for (int64_t k = 0; k < va.numel(); ++k) {
+      LLM_CHECK_EQ(va.data()[k], vb.data()[k]);
+    }
+  }
+  Model c(config, 124);
+  std::vector<llm::nn::NamedParameter> pc = c.parameters();
+  bool differs = false;
+  for (std::size_t i = 0; i < pa.size() && !differs; ++i) {
+    Tensor& va = pa[i].value->value();
+    Tensor& vc = pc[i].value->value();
+    for (int64_t k = 0; k < va.numel(); ++k) {
+      if (va.data()[k] != vc.data()[k]) {
+        differs = true;
+        break;
+      }
+    }
+  }
+  LLM_CHECK_MSG(differs, "инициализация qwen4 не зависит от seed");
+
+  const std::vector<int32_t> ids = {3, 17, 257, 100, 255, 0, 512, 9};
+  Tensor logits;
+  {
+    llm::autograd::NoGradGuard no_grad;
+    logits = a.forward(ids, 1, 8).value().contiguous();
+    LLM_CHECK_EQ(logits.shape().dim(0), static_cast<int64_t>(1));
+    LLM_CHECK_EQ(logits.shape().dim(1), static_cast<int64_t>(8));
+    LLM_CHECK_EQ(logits.shape().dim(2), static_cast<int64_t>(1024));
+    for (int64_t i = 0; i < logits.numel(); ++i) {
+      LLM_CHECK(std::isfinite(static_cast<double>(logits.data()[i])));
+    }
+    const Tensor again = a.forward(ids, 1, 8).value().contiguous();
+    for (int64_t i = 0; i < logits.numel(); ++i) {
+      LLM_CHECK_EQ(logits.data()[i], again.data()[i]);
+    }
+  }
+
+  Var loss = a.loss(ids, 1, 8);
+  const float loss_value = *loss.value().data();
+  LLM_CHECK(std::isfinite(static_cast<double>(loss_value)));
+  loss.backward();
+  double group_grad_abs[7] = {0, 0, 0, 0, 0, 0, 0};
+  for (std::size_t i = 0; i < pa.size(); ++i) {
+    const Tensor grad = pa[i].value->grad();
+    LLM_CHECK_MSG(grad.defined(), "нет градиента у " << pa[i].name);
+    LLM_CHECK_EQ(grad.numel(), pa[i].value->value().numel());
+    double local_abs = 0.0;
+    for (int64_t k = 0; k < grad.numel(); ++k) {
+      const double g = static_cast<double>(grad.data()[k]);
+      LLM_CHECK_MSG(std::isfinite(g),
+                    "нефинитный градиент у " << pa[i].name);
+      local_abs += std::fabs(g);
+    }
+    group_grad_abs[static_cast<std::size_t>(classify_qwen4_param(pa[i].name))] +=
+        local_abs;
+  }
+  for (int g = 0; g < 7; ++g) {
+    if (g == static_cast<int>(Qwen4Group::kOther)) {
+      continue;
+    }
+    LLM_CHECK_MSG(group_grad_abs[g] > 0.0,
+                  "нулевой суммарный градиент в группе " << g);
+  }
+}
+
+LLM_TEST(Qwen4, PresetCheckpointRoundTripV24) {
+  const ModelConfig config = ModelConfig::qwen4();
+  const std::string path = "test_qwen4_preset_v24.llmw";
+  const std::vector<int32_t> ids = {3, 17, 257, 9};
+  {
+    Model saved(config, 77);
+    fill_lcg(&saved.parameters());
+    llm::serialize::save_checkpoint(path, &saved, 12);
+    const Tensor a = saved.forward(ids, 1, 4).value().contiguous();
+    const ModelConfig loaded_config = llm::serialize::read_config(path);
+    LLM_CHECK(loaded_config == config);
+    LLM_CHECK(loaded_config == ModelConfig::qwen4());
+    LLM_CHECK(loaded_config.has_qwen4_features());
+    LLM_CHECK(loaded_config.uses_hc());
+    LLM_CHECK(loaded_config.uses_qwen4_ple());
+    LLM_CHECK_EQ(loaded_config.ngram_vocab_size_base,
+                 static_cast<int64_t>(3804));
+    LLM_CHECK_EQ(loaded_config.ple_layer_ids.size(),
+                 static_cast<std::size_t>(1));
+    LLM_CHECK_EQ(loaded_config.ple_layer_ids[0], static_cast<int64_t>(2));
+    Model loaded(config, 555);
+    LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+                 static_cast<int64_t>(12));
+    const Tensor b = loaded.forward(ids, 1, 4).value().contiguous();
     LLM_CHECK_EQ(a.numel(), b.numel());
     for (int64_t i = 0; i < a.numel(); ++i) {
       LLM_CHECK_EQ(a.data()[i], b.data()[i]);

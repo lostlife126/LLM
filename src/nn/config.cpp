@@ -1390,6 +1390,73 @@ ModelConfig ModelConfig::qwen35() {
   return config;
 }
 
+ModelConfig ModelConfig::qwen4() {
+  ModelConfig config;
+  config.vocab_size = 1024;
+  config.d_model = 128;
+  config.n_layers = 4;
+  config.n_heads = 4;
+  config.n_kv_heads = 2;
+  config.max_seq_len = 64;
+  // В MoE-режиме dense-FFN не используется (параметр нужен для формы).
+  config.ffn_hidden = 128;
+  config.rope_theta = 10000000.0f;
+  config.norm_eps = 1e-6f;
+  config.norm = NormKind::kGemmaRmsNorm;
+  config.position = PositionKind::kRope;
+  config.ffn = FfnKind::kSwiGlu;
+  config.post_norm = false;
+  config.qk_norm = true;
+  config.attention_bias = false;
+  config.z_loss_coef = 0.0f;
+  config.dropout = 0.0f;
+  // Qwen4: separate lm_head (tie_word_embeddings=false).
+  config.tie_embeddings = false;
+  config.head_dim_override = 32;
+  // Как у Qwen4: 3 linear_attention-слоя и каждый четвёртый — full attention;
+  // partial RoPE — четверть размерности головы (8 из 32).
+  config.full_attention_interval = 4;
+  config.layer_linear_attention = {1, 1, 1, 0};
+  config.linear_conv_kernel = 4;
+  config.linear_key_head_dim = 16;
+  config.linear_value_head_dim = 16;
+  config.linear_num_key_heads = 4;
+  config.linear_num_value_heads = 8;
+  config.partial_rope_dim = 8;
+  config.attn_output_gate = true;
+  config.linear_output_gate = OutputGateAct::kSigmoid;
+  // MoE: softmax top-2 из 4 routed, один shared-эксперт с sigmoid-гейтом,
+  // aux-loss 0.001 (глобальный), norm_topk_prob, routed_scale=1, без bias.
+  config.n_routed_experts = 4;
+  config.top_k_experts = 2;
+  config.n_shared_experts = 1;
+  config.moe_ffn_hidden = 32;
+  config.shared_expert_hidden = 32;
+  config.moe_sigmoid_score = false;
+  config.moe_aux_loss_coef = 0.001f;
+  config.moe_routed_scale = 1.0f;
+  config.moe_balance_bias_gamma = 0.0f;
+  config.moe_shared_sigmoid_gate = true;
+  config.moe_norm_topk_prob = true;
+  config.moe_aux_loss_global = true;
+  // Gated Residual / hyper-connections: hc=4, rank = d/8 = 16.
+  config.hc_count = 4;
+  config.hc_lowrank = 16;
+  // PLE / hashed n-gram на слое 2 (1-based -> 0-based индекс 1, GDN).
+  // Таблица: padded_vocab(62 464) * head_dim_per_ngram(8) = 499 712.
+  config.ple_layer_ids = {2};
+  config.ple_embed_dim = 128;
+  config.ple_conv_kernel_size = 4;
+  config.ngram_size = 3;
+  config.heads_per_ngram = 8;
+  config.ngram_vocab_size_base = 3804;
+  config.ngram_vocab_divisor = 512;
+  config.ple_seed = 1234;
+  config.ple_eos_token_id = 257;
+  config.validate();
+  return config;
+}
+
 ModelConfig ModelConfig::tessera() {
   ModelConfig config;
   config.vocab_size = 1024;
@@ -2160,6 +2227,8 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
     config = qwen2();
   } else if (base_name == "qwen35" || base_name == "qwen3.5") {
     config = qwen35();
+  } else if (base_name == "qwen4" || base_name == "qwen-4") {
+    config = qwen4();
   } else if (base_name == "tessera" || base_name == "tessera_core" ||
              base_name == "tessera-core") {
     config = tessera();
@@ -2206,7 +2275,7 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
                              << base_name
                              << "', доступны: ablation, nano, tiny, small, "
                                 "gemma1, gemma2, gemma3, gemma4, qwen3, qwen2, "
-                                "qwen35, tessera, tessera_long, "
+                                "qwen35, qwen4, tessera, tessera_long, "
                                 "tessera_hybrid, tessera_shared, tessera_wide, "
                                 "tessera_wide_hd64, tessera_8l_wide_hd64, "
                                 "tessera_4l_wide_hd64, tessera_wide_shared, "
