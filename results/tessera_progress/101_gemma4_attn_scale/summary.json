@@ -1,0 +1,685 @@
+{
+  "reference_gemma4": {
+    "exp_seeds": [
+      1234,
+      1235,
+      1236,
+      1237,
+      1238
+    ],
+    "params": 863754,
+    "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+    "preset": "gemma4",
+    "seeds": {
+      "1234": {
+        "val": 4.02768,
+        "acc": 0.236979,
+        "top5": 0.419271,
+        "bpb": 2.45881,
+        "ctx": 0.0719852,
+        "gmean": 3.33977,
+        "gfinal": 3.73966,
+        "umean": 0.0017257,
+        "ufinal": 0.000275677,
+        "sec": 303.048,
+        "params": 863754,
+        "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+        "preset": "gemma4",
+        "train_final": 3.88875,
+        "train_best": 3.62308,
+        "overfit_gap": 0.138933
+      },
+      "1235": {
+        "val": 4.0317,
+        "acc": 0.233011,
+        "top5": 0.416295,
+        "bpb": 2.46126,
+        "ctx": 0.0776477,
+        "gmean": 3.3706,
+        "gfinal": 3.84588,
+        "umean": 0.00173226,
+        "ufinal": 0.000275591,
+        "sec": 298.771,
+        "params": 863754,
+        "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+        "preset": "gemma4",
+        "train_final": 3.73004,
+        "train_best": 3.59519,
+        "overfit_gap": 0.30166
+      },
+      "1236": {
+        "val": 4.00884,
+        "acc": 0.233259,
+        "top5": 0.422743,
+        "bpb": 2.44731,
+        "ctx": 0.0788772,
+        "gmean": 3.43317,
+        "gfinal": 3.63884,
+        "umean": 0.00172149,
+        "ufinal": 0.000286929,
+        "sec": 297.636,
+        "params": 863754,
+        "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+        "preset": "gemma4",
+        "train_final": 3.65959,
+        "train_best": 3.54391,
+        "overfit_gap": 0.349252
+      },
+      "1237": {
+        "val": 4.07123,
+        "acc": 0.22433,
+        "top5": 0.407366,
+        "bpb": 2.4854,
+        "ctx": 0.0801978,
+        "gmean": 3.27548,
+        "gfinal": 3.98732,
+        "umean": 0.00172441,
+        "ufinal": 0.000293803,
+        "sec": 342.522,
+        "params": 863754,
+        "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+        "preset": "gemma4",
+        "train_final": 3.91942,
+        "train_best": 3.5323,
+        "overfit_gap": 0.151816
+      },
+      "1238": {
+        "val": 4.02517,
+        "acc": 0.231895,
+        "top5": 0.420635,
+        "bpb": 2.45728,
+        "ctx": 0.0873284,
+        "gmean": 3.31549,
+        "gfinal": 3.68785,
+        "umean": 0.00174006,
+        "ufinal": 0.000294032,
+        "sec": 295.96,
+        "params": 863754,
+        "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+        "preset": "gemma4",
+        "train_final": 3.85501,
+        "train_best": 3.55132,
+        "overfit_gap": 0.170157
+      }
+    },
+    "val_mean": 4.0329239999999995,
+    "val_std": 0.023111203560178234
+  },
+  "reference_gemma3": {
+    "exp_seeds": [
+      1234,
+      1235,
+      1236,
+      1237,
+      1238
+    ],
+    "params": 1535872,
+    "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+    "preset": "gemma3",
+    "seeds": {
+      "1234": {
+        "val": 3.6001,
+        "acc": 0.290179,
+        "top5": 0.479415,
+        "bpb": 2.19779,
+        "ctx": 0.167189,
+        "gmean": 2.61118,
+        "gfinal": 3.39196,
+        "umean": 0.00441889,
+        "ufinal": 0.000327945,
+        "sec": 566.733,
+        "params": 1535872,
+        "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+        "preset": "gemma3",
+        "train_final": 3.39167,
+        "train_best": 3.0601,
+        "overfit_gap": 0.208431
+      },
+      "1235": {
+        "val": 3.57327,
+        "acc": 0.285838,
+        "top5": 0.488963,
+        "bpb": 2.18141,
+        "ctx": 0.174945,
+        "gmean": 2.68329,
+        "gfinal": 3.67815,
+        "umean": 0.00436735,
+        "ufinal": 0.000339795,
+        "sec": 553.829,
+        "params": 1535872,
+        "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+        "preset": "gemma3",
+        "train_final": 3.1697,
+        "train_best": 2.97283,
+        "overfit_gap": 0.403571
+      },
+      "1236": {
+        "val": 3.59045,
+        "acc": 0.283482,
+        "top5": 0.482019,
+        "bpb": 2.19189,
+        "ctx": 0.148544,
+        "gmean": 2.59093,
+        "gfinal": 3.2832,
+        "umean": 0.00441887,
+        "ufinal": 0.000332648,
+        "sec": 499.01,
+        "params": 1535872,
+        "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+        "preset": "gemma3",
+        "train_final": 3.08105,
+        "train_best": 2.99184,
+        "overfit_gap": 0.509393
+      },
+      "1237": {
+        "val": 3.58721,
+        "acc": 0.285466,
+        "top5": 0.485863,
+        "bpb": 2.18992,
+        "ctx": 0.171965,
+        "gmean": 2.61992,
+        "gfinal": 3.78403,
+        "umean": 0.00442618,
+        "ufinal": 0.000323306,
+        "sec": 447.339,
+        "params": 1535872,
+        "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+        "preset": "gemma3",
+        "train_final": 3.35997,
+        "train_best": 2.93912,
+        "overfit_gap": 0.227236
+      },
+      "1238": {
+        "val": 3.59202,
+        "acc": 0.286954,
+        "top5": 0.482887,
+        "bpb": 2.19285,
+        "ctx": 0.180201,
+        "gmean": 2.65973,
+        "gfinal": 3.4791,
+        "umean": 0.00435534,
+        "ufinal": 0.000328736,
+        "sec": 552.84,
+        "params": 1535872,
+        "model": "vocab=1024 d_model=128 layers=6 heads=4/2 head_dim=64 ffn=352 ctx=64 norm=gemma_rms/sandwich pos=rope ffn_kind=geglu head_dim_override=64 emb_scale window=32/6 rope_local=10000 attn_scalar=64 qk_norm tied params=1535872",
+        "preset": "gemma3",
+        "train_final": 3.27362,
+        "train_best": 2.99053,
+        "overfit_gap": 0.318409
+      }
+    },
+    "val_mean": 3.5886100000000005,
+    "val_std": 0.009801905427007557
+  },
+  "experiments": {
+    "scale32": {
+      "exp_id": "101_g4_scale32",
+      "exp_seeds": [
+        1234,
+        1235,
+        1236,
+        1237,
+        1238
+      ],
+      "params": 863754,
+      "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+      "preset": "gemma4:attn_scale_scalar=32",
+      "seeds": {
+        "1234": {
+          "val": 4.01279,
+          "acc": 0.233259,
+          "top5": 0.425223,
+          "bpb": 2.44972,
+          "ctx": 0.093303,
+          "gmean": 2.85919,
+          "gfinal": 3.72909,
+          "umean": 0.00172829,
+          "ufinal": 0.000285543,
+          "sec": 642.131,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.87747,
+          "train_best": 3.58262,
+          "overfit_gap": 0.135311
+        },
+        "1235": {
+          "val": 4.01216,
+          "acc": 0.238591,
+          "top5": 0.419271,
+          "bpb": 2.44934,
+          "ctx": 0.0905018,
+          "gmean": 2.78896,
+          "gfinal": 3.90002,
+          "umean": 0.00173295,
+          "ufinal": 0.000283986,
+          "sec": 776.449,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.7066,
+          "train_best": 3.55687,
+          "overfit_gap": 0.305565
+        },
+        "1236": {
+          "val": 3.99616,
+          "acc": 0.239831,
+          "top5": 0.429439,
+          "bpb": 2.43957,
+          "ctx": 0.0772221,
+          "gmean": 2.81951,
+          "gfinal": 3.65395,
+          "umean": 0.00172478,
+          "ufinal": 0.000268912,
+          "sec": 723.026,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.62114,
+          "train_best": 3.50199,
+          "overfit_gap": 0.375011
+        },
+        "1237": {
+          "val": 3.99993,
+          "acc": 0.239707,
+          "top5": 0.423239,
+          "bpb": 2.44187,
+          "ctx": 0.084374,
+          "gmean": 2.87623,
+          "gfinal": 4.01201,
+          "umean": 0.0017251,
+          "ufinal": 0.000296394,
+          "sec": 749.615,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.8502,
+          "train_best": 3.47903,
+          "overfit_gap": 0.149729
+        },
+        "1238": {
+          "val": 3.99781,
+          "acc": 0.233755,
+          "top5": 0.425347,
+          "bpb": 2.44058,
+          "ctx": 0.0741391,
+          "gmean": 2.75675,
+          "gfinal": 3.72871,
+          "umean": 0.00173103,
+          "ufinal": 0.000295486,
+          "sec": 661.761,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.82973,
+          "train_best": 3.52369,
+          "overfit_gap": 0.168075
+        }
+      },
+      "val_mean": 4.00377,
+      "val_std": 0.008061200282836176,
+      "vs_gemma4": {
+        "seeds": [
+          1234,
+          1235,
+          1236,
+          1237,
+          1238
+        ],
+        "deltas": [
+          -0.014890000000000292,
+          -0.019540000000000113,
+          -0.012680000000000025,
+          -0.07129999999999992,
+          -0.027360000000000273
+        ],
+        "mean": -0.029154000000000124,
+        "sd": 0.024221824456468907,
+        "t": -2.6913879230356166,
+        "better": 5,
+        "n": 5
+      },
+      "vs_gemma3": {
+        "seeds": [
+          1234,
+          1235,
+          1236,
+          1237,
+          1238
+        ],
+        "deltas": [
+          0.41269,
+          0.4388899999999998,
+          0.40571,
+          0.4127200000000002,
+          0.40578999999999965
+        ],
+        "mean": 0.4151599999999999,
+        "sd": 0.013713741283836395,
+        "t": 67.69312343911413,
+        "better": 0,
+        "n": 5
+      },
+      "gap_closing_fraction": 0.06561575822503932,
+      "fullval": {
+        "seeds": {
+          "1234": 4.06785297,
+          "1235": 4.05138159,
+          "1236": 4.04566336,
+          "1237": 4.04130507,
+          "1238": 4.04665041
+        },
+        "mean": 4.05057068,
+        "std": 0.010303360590113225
+      },
+      "fullval_vs_gemma4": {
+        "seeds": [
+          1234,
+          1235,
+          1236,
+          1237,
+          1238
+        ],
+        "deltas": [
+          -0.010774140000000543,
+          -0.029660699999999984,
+          -0.014968389999999943,
+          -0.07793663999999989,
+          -0.030176159999999896
+        ],
+        "mean": -0.032703206000000054,
+        "sd": 0.026725989176570663,
+        "t": -2.736160342468654,
+        "better": 5,
+        "n": 5
+      }
+    },
+    "scale24": {
+      "exp_id": "101_g4_scale24",
+      "exp_seeds": [
+        1234,
+        1235
+      ],
+      "params": 863754,
+      "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+      "preset": "gemma4:attn_scale_scalar=24",
+      "seeds": {
+        "1234": {
+          "val": 4.00224,
+          "acc": 0.234251,
+          "top5": 0.424727,
+          "bpb": 2.44328,
+          "ctx": 0.0902905,
+          "gmean": 2.89682,
+          "gfinal": 3.70376,
+          "umean": 0.00173107,
+          "ufinal": 0.000284052,
+          "sec": 612.54,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=24",
+          "train_final": 3.87437,
+          "train_best": 3.59193,
+          "overfit_gap": 0.127863
+        },
+        "1235": {
+          "val": 3.99166,
+          "acc": 0.239831,
+          "top5": 0.420387,
+          "bpb": 2.43683,
+          "ctx": 0.105669,
+          "gmean": 2.7949,
+          "gfinal": 3.88031,
+          "umean": 0.00172888,
+          "ufinal": 0.000279776,
+          "sec": 788.609,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=24",
+          "train_final": 3.67598,
+          "train_best": 3.55805,
+          "overfit_gap": 0.315687
+        }
+      },
+      "val_mean": 3.99695,
+      "val_std": 0.007481189744953382,
+      "vs_gemma4": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          -0.025440000000000573,
+          -0.040039999999999853
+        ],
+        "mean": -0.03274000000000021,
+        "sd": 0.010323759005323086,
+        "t": -4.484931506849565,
+        "better": 2,
+        "n": 2
+      },
+      "vs_gemma3": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          0.4021399999999997,
+          0.41839000000000004
+        ],
+        "mean": 0.4102649999999999,
+        "sd": 0.011490485194281624,
+        "t": 50.49415384615284,
+        "better": 0,
+        "n": 2
+      },
+      "gap_closing_fraction": 0.07390435773862644,
+      "fullval": {
+        "seeds": {
+          "1234": 4.06113005,
+          "1235": 4.03841448
+        },
+        "mean": 4.049772265,
+        "std": 0.016062333585517636
+      },
+      "fullval_vs_gemma4": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          -0.017497060000000175,
+          -0.04262780999999993
+        ],
+        "mean": -0.030062435000000054,
+        "sd": 0.017770123741303656,
+        "t": -2.3924821185201672,
+        "better": 2,
+        "n": 2
+      }
+    },
+    "scale16": {
+      "exp_id": "101_g4_scale16",
+      "exp_seeds": [
+        1234,
+        1235
+      ],
+      "params": 863754,
+      "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=16 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+      "preset": "gemma4:attn_scale_scalar=16",
+      "seeds": {
+        "1234": {
+          "val": 3.99995,
+          "acc": 0.235615,
+          "top5": 0.428323,
+          "bpb": 2.44188,
+          "ctx": 0.0989389,
+          "gmean": 2.9065,
+          "gfinal": 3.95777,
+          "umean": 0.00173638,
+          "ufinal": 0.000277499,
+          "sec": 768.456,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=16 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=16",
+          "train_final": 3.87073,
+          "train_best": 3.58173,
+          "overfit_gap": 0.129214
+        },
+        "1235": {
+          "val": 3.99787,
+          "acc": 0.240947,
+          "top5": 0.419519,
+          "bpb": 2.44062,
+          "ctx": 0.0960522,
+          "gmean": 2.81562,
+          "gfinal": 3.82084,
+          "umean": 0.00173488,
+          "ufinal": 0.000272811,
+          "sec": 728.508,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=16 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=16",
+          "train_final": 3.65782,
+          "train_best": 3.5602,
+          "overfit_gap": 0.340055
+        }
+      },
+      "val_mean": 3.99891,
+      "val_std": 0.0014707821048682336,
+      "vs_gemma4": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          -0.027730000000000032,
+          -0.03383000000000003
+        ],
+        "mean": -0.03078000000000003,
+        "sd": 0.004313351365237936,
+        "t": -10.091803278688543,
+        "better": 2,
+        "n": 2
+      },
+      "vs_gemma3": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          0.39985000000000026,
+          0.42459999999999987
+        ],
+        "mean": 0.41222500000000006,
+        "sd": 0.017500892834366774,
+        "t": 33.31111111111165,
+        "better": 0,
+        "n": 2
+      },
+      "gap_closing_fraction": 0.06948002844211695,
+      "fullval": {
+        "seeds": {
+          "1234": 4.0607233,
+          "1235": 4.05108881
+        },
+        "mean": 4.055906055,
+        "std": 0.006812613212273859
+      },
+      "fullval_vs_gemma4": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          -0.017903809999999964,
+          -0.029953479999999644
+        ],
+        "mean": -0.023928644999999804,
+        "sd": 0.00852040336805988,
+        "t": -3.9716681037738697,
+        "better": 2,
+        "n": 2
+      }
+    },
+    "scale32_scr": {
+      "exp_id": "101_g4_scale32_scr",
+      "exp_seeds": [
+        1234,
+        1235
+      ],
+      "params": 863754,
+      "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+      "preset": "gemma4:attn_scale_scalar=32",
+      "seeds": {
+        "1234": {
+          "val": 3.57005,
+          "acc": 0.278894,
+          "top5": 0.481027,
+          "bpb": 2.17944,
+          "ctx": 0.134995,
+          "gmean": 2.00158,
+          "gfinal": 2.65281,
+          "umean": 0.00350973,
+          "ufinal": 0.000550619,
+          "sec": 712.947,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.33074,
+          "train_best": 2.99817,
+          "overfit_gap": 0.239303
+        },
+        "1235": {
+          "val": 3.54043,
+          "acc": 0.285714,
+          "top5": 0.481895,
+          "bpb": 2.16136,
+          "ctx": 0.164682,
+          "gmean": 1.91978,
+          "gfinal": 2.66699,
+          "umean": 0.00350212,
+          "ufinal": 0.000553875,
+          "sec": 509.34,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=32 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4:attn_scale_scalar=32",
+          "train_final": 3.14497,
+          "train_best": 2.9661,
+          "overfit_gap": 0.395461
+        }
+      },
+      "val_mean": 3.5552400000000004,
+      "val_std": 0.020944502858745523,
+      "vs_gemma4": null,
+      "vs_gemma3": null,
+      "screening_control": {
+        "seeds": {
+          "1234": 3.56726,
+          "1235": 3.54171,
+          "1236": 3.54443,
+          "1237": 3.57935,
+          "1238": 3.56241
+        },
+        "mean": 3.5590320000000006,
+        "std": 0.015852461007679394,
+        "ppmi_mean": 3.527218
+      },
+      "vs_screening_control": {
+        "seeds": [
+          1234,
+          1235
+        ],
+        "deltas": [
+          0.00279000000000007,
+          -0.0012799999999999478
+        ],
+        "mean": 0.0007550000000000612,
+        "sd": 0.002877924599429261,
+        "t": 0.3710073710073995,
+        "better": 1,
+        "n": 2
+      }
+    }
+  }
+}

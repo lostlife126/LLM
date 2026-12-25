@@ -2080,6 +2080,8 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
    - остаток +0.064 после масштаба — вероятно, бюджетно-нейтральные различия (d=112 vs 128, 10 vs 6 слоёв, head_dim 16/24 vs 64, MQA vs GQA, per-layer FFN, окно 16/5, layer_output_scale, softcap); `layer_scale_off`/`softcap_off`/`uniform_ffn192`/`sliding_off` — только smoke (не гонялись 2000 шагов);
    - рекомендация: использовать масштаб `1/sqrt(head_dim)` для моделей с `qk_norm`; пересмотреть `gemma4_wide` (и как причину учитывать при переносах/новых пресетах).
 
+   - **101_gemma4_attn_scale (механизм-проверка на оригинальной `gemma4`, 25.12.2026)** — ветка `mech/101-gemma4-attn-scale` от `main`; чистый `gemma4` не менялся (`attn_scale_scalar=1.0f` — оригинал по метаданным `gemma4:e2b`): `gemma4:attn_scale_scalar=32` на reference-протоколе 5 сидов **4.00377 ± 0.00806** (Δ к ref gemma4 4.03292 **−0.02915**, 5/5, t=−2.69), fullval **4.05057** (Δ −0.03270, 5/5); `scale24`/`scale16` на 2 сидах — 3.99695 / 3.99891 (лучше 32 на ~0.014); на screening-протоколе (lr=7e-4) эффекта нет (+0.00076); разрыв с `gemma3` (3.58861) закрывается лишь на 6.6 %. Вывод: масштаб внимания — умеренный механизм для mech-веток/наших сборок (кандидат 24/16 при доборе 5 сидов), не правка чистого `gemma4`. Отчёт — `results/tessera_progress/101_gemma4_attn_scale/experiment.md`.
+
 #### E. Tier 4 — отложено до смены цели
 
 hash/VQ/PQ/byte-level/PKM-эмбеддинги, adaptive/sampled softmax, `mixtral_moe`/`deepseek_moe`/V4,
