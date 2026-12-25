@@ -267,6 +267,17 @@ class Mlp {
 // shared-эксперты добавляются всегда (эквивалентно одному Mlp шириной
 // moe_ffn_hidden * n_shared_experts). Для V2 при aux_losses != nullptr
 // добавляется aux-loss балансировки нагрузки.
+// Накопленная статистика одного MoE-слоя для глобального Switch-aux-loss
+// (Qwen4: одна нормировка по всем слоям сразу). hits — число попаданий
+// эксперта в top-k за слой, mean_probs — средние вероятности роутера (узел
+// ленты для обратного прохода).
+struct MoEAuxLayerStats {
+  int64_t n_experts = 0;
+  int64_t tokens = 0;
+  std::vector<double> hits;
+  autograd::Var mean_probs;
+};
+
 class MoEFeedForward {
  public:
   MoEFeedForward() {}
@@ -274,7 +285,8 @@ class MoEFeedForward {
 
   autograd::Var forward(const autograd::Var& input,
                         ForwardStats* stats = nullptr,
-                        std::vector<autograd::Var>* aux_losses = nullptr) const;
+                        std::vector<autograd::Var>* aux_losses = nullptr,
+                        std::vector<MoEAuxLayerStats>* aux_stats = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
   void enable_lora(const LoraConfig& config, Rng* rng);
   void merge_lora();
@@ -291,6 +303,8 @@ class MoEFeedForward {
   std::vector<Mlp> experts_;
   Mlp shared_;
   bool has_shared_ = false;
+  // Скалярный sigmoid-гейт shared-эксперта (Qwen4, moe_shared_sigmoid_gate).
+  Linear shared_gate_;
   // Балансировочный bias выбора экспертов (non-trainable, создаётся при
   // moe_balance_bias_gamma > 0): прибавляется к sigmoid-скорингу только при
   // выборе top-k, в гейт не входит.
@@ -320,7 +334,8 @@ class Block {
                         ForwardStats* stats = nullptr,
                         std::vector<SharedKvState>* kv_states = nullptr,
                         const autograd::Var* ple_input = nullptr,
-                        std::vector<autograd::Var>* moe_aux_losses = nullptr) const;
+                        std::vector<autograd::Var>* moe_aux_losses = nullptr,
+                        std::vector<MoEAuxLayerStats>* moe_aux_stats = nullptr) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
   void enable_lora(const LoraConfig& config, Rng* rng);

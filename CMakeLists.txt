@@ -185,6 +185,7 @@ add_executable(llm_tests
   tests/test_safetensors.cpp
   tests/test_matmul.cpp
   tests/test_model.cpp
+  tests/test_qwen4.cpp
   tests/test_nn.cpp
   tests/test_random.cpp
   tests/test_shape.cpp

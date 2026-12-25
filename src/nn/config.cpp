@@ -353,8 +353,10 @@ void ModelConfig::validate() const {
   if (has_qwen35_features()) {
     LLM_CHECK_MSG(position == PositionKind::kRope,
                   "Qwen3.5 требует позиционное кодирование RoPE");
-    LLM_CHECK_MSG(norm == NormKind::kRmsNorm,
-                  "Qwen3.5 требует обычный RMSNorm");
+    LLM_CHECK_MSG(norm == NormKind::kRmsNorm ||
+                      (has_qwen4_features() &&
+                       norm == NormKind::kGemmaRmsNorm),
+                  "Qwen3.5 требует обычный RMSNorm (Qwen4 — Gemma RMSNorm)");
     LLM_CHECK_MSG(ffn == FfnKind::kSwiGlu,
                   "Qwen3.5 требует SwiGLU");
     LLM_CHECK_MSG(!sandwich_norm && !post_norm,
@@ -453,11 +455,15 @@ void ModelConfig::validate() const {
   LLM_CHECK_MSG(moe_balance_bias_gamma >= 0.0f &&
                     std::isfinite(moe_balance_bias_gamma),
                 "MoE: некорректная gamma балансировки bias");
+  LLM_CHECK_MSG(shared_expert_hidden >= 0,
+                "MoE: shared_expert_hidden отрицателен");
   if (!uses_moe()) {
     LLM_CHECK_MSG(top_k_experts == 0 && n_shared_experts == 0 &&
                       moe_ffn_hidden == 0 && !moe_sigmoid_score &&
                       moe_aux_loss_coef == 0.0f && moe_routed_scale == 1.0f &&
-                      moe_balance_bias_gamma == 0.0f,
+                      moe_balance_bias_gamma == 0.0f &&
+                      !moe_shared_sigmoid_gate && !moe_norm_topk_prob &&
+                      shared_expert_hidden == 0 && !moe_aux_loss_global,
                   "MoE: поля заданы без n_routed_experts");
   } else {
     if (moe_balance_bias_gamma > 0.0f) {
@@ -475,13 +481,71 @@ void ModelConfig::validate() const {
                   "MoE: per-layer FFN ширина не поддержана");
     LLM_CHECK_MSG(ffn == FfnKind::kSwiGlu,
                   "MoE в этой реализации требует SwiGLU");
-    LLM_CHECK_MSG(norm == NormKind::kRmsNorm &&
+    LLM_CHECK_MSG((norm == NormKind::kRmsNorm ||
+                   (has_qwen4_features() &&
+                    norm == NormKind::kGemmaRmsNorm)) &&
                       position == PositionKind::kRope && !post_norm &&
                       !sandwich_norm && !mlp_bias && !scale_embeddings &&
                       !layer_output_scale && ple_dim == 0 &&
                       rope_freqs.empty() && !has_gemma4_features() &&
-                      !has_qwen35_features(),
+                      (!has_qwen35_features() || has_qwen4_features()),
                   "MoE несовместима с Gemma/Qwen3.5/пост-нормой/bias-флагами");
+    if (moe_shared_sigmoid_gate) {
+      LLM_CHECK_MSG(n_shared_experts > 0 || shared_expert_hidden > 0,
+                    "MoE: sigmoid-гейт shared-эксперта требует shared-эксперта");
+    }
+  }
+
+  // Qwen4 (этап 1, ядро): инварианты новых полей. Проверяются только когда
+  // включён хотя бы один Qwen4-признак, поэтому старые пресеты не затронуты.
+  LLM_CHECK_MSG(linear_output_gate == OutputGateAct::kSilu ||
+                    linear_output_gate == OutputGateAct::kSigmoid,
+                "GDN: неизвестная активация выходного гейта");
+  if (has_qwen4_features()) {
+    LLM_CHECK_MSG(ffn == FfnKind::kSwiGlu && position == PositionKind::kRope,
+                  "Qwen4 требует SwiGLU и RoPE");
+    LLM_CHECK_MSG(norm == NormKind::kGemmaRmsNorm,
+                  "Qwen4 требует RMSNorm с весом (1+w) (kGemmaRmsNorm)");
+    LLM_CHECK_MSG(!post_norm && !sandwich_norm && !attention_bias &&
+                      !mlp_bias && !scale_embeddings && !v_norm &&
+                      !layer_output_scale && ple_dim == 0 &&
+                      rope_scaling == RopeScalingKind::kNone &&
+                      sliding_window == 0 && layer_sliding.empty() &&
+                      attn_logit_softcapping == 0.0f &&
+                      final_logit_softcapping == 0.0f,
+                  "Qwen4 несовместим с дополнительными механизмами Gemma/Qwen2");
+    LLM_CHECK_MSG(mtp_depth == 0,
+                  "Qwen4-механизмы (этап 1) несовместимы с MTP");
+    if (uses_moe()) {
+      LLM_CHECK_MSG(!moe_sigmoid_score,
+                    "Qwen4 MoE требует softmax-скоринг");
+      LLM_CHECK_MSG(moe_balance_bias_gamma == 0.0f,
+                    "Qwen4 MoE не использует balance bias");
+      LLM_CHECK_MSG(moe_routed_scale == 1.0f,
+                    "Qwen4 MoE требует moe_routed_scale == 1");
+      LLM_CHECK_MSG(moe_norm_topk_prob,
+                    "Qwen4 MoE требует moe_norm_topk_prob=true");
+      LLM_CHECK_MSG(moe_shared_sigmoid_gate,
+                    "Qwen4 MoE требует moe_shared_sigmoid_gate=true");
+      LLM_CHECK_MSG(shared_expert_hidden == 0 ||
+                        shared_expert_hidden ==
+                            moe_ffn_hidden * n_shared_experts,
+                    "Qwen4 MoE: shared_expert_hidden должен быть 0 или "
+                    "moe_ffn_hidden * n_shared_experts");
+    }
+    if (has_qwen35_features()) {
+      LLM_CHECK_MSG(qk_norm && attn_output_gate,
+                    "Qwen4 требует QK-норму и выходной гейт внимания");
+      LLM_CHECK_MSG(head_dim_override > 0 && partial_rope_dim > 0 &&
+                        partial_rope_dim % 2 == 0 &&
+                        partial_rope_dim <= head_dim(),
+                    "Qwen4 требует head_dim_override и partial_rope_dim");
+      LLM_CHECK_MSG(linear_key_head_dim == linear_value_head_dim,
+                    "Qwen4 GDN требует linear_key_head_dim == "
+                    "linear_value_head_dim");
+      LLM_CHECK_MSG(linear_output_gate == OutputGateAct::kSigmoid,
+                    "Qwen4 GDN требует sigmoid-активацию выходного гейта");
+    }
   }
 
   // DeepSeek-V3 MTP: одна дополнительная голова (t+2) с положительным весом.
@@ -603,9 +667,16 @@ int64_t ModelConfig::parameter_count() const {
           ffn_matrix_count() * ffn_weights_per_matrix * moe_ffn_hidden;
       ffn_weights += n_routed_experts * expert_weights;
       ffn_weights += ffn_weights_per_matrix * n_routed_experts;  // router
-      if (n_shared_experts > 0) {
+      if (n_shared_experts > 0 || shared_expert_hidden > 0) {
+        const int64_t shared_width =
+            shared_expert_hidden > 0
+                ? shared_expert_hidden
+                : moe_ffn_hidden * n_shared_experts;
         ffn_weights += ffn_matrix_count() * ffn_weights_per_matrix *
-                       (moe_ffn_hidden * n_shared_experts);
+                       shared_width;
+      }
+      if (moe_shared_sigmoid_gate) {
+        ffn_weights += ffn_weights_per_matrix;  // shared_expert_gate: d -> 1
       }
       if (moe_balance_bias_gamma > 0.0f) {
         ffn_bias += n_routed_experts;  // non-trainable balance bias
@@ -768,6 +839,18 @@ std::string ModelConfig::to_string() const {
     if (moe_balance_bias_gamma > 0.0f) {
       oss << "/bias" << moe_balance_bias_gamma;
     }
+    if (moe_shared_sigmoid_gate) {
+      oss << "/shared_sigmoid_gate";
+    }
+    if (moe_norm_topk_prob) {
+      oss << "/norm_topk";
+    }
+    if (shared_expert_hidden > 0) {
+      oss << "/shared_h=" << shared_expert_hidden;
+    }
+    if (moe_aux_loss_global) {
+      oss << "/aux_global";
+    }
   }
   if (uses_mtp()) {
     oss << " mtp=" << mtp_depth << "/w" << mtp_loss_weight;
@@ -836,6 +919,9 @@ std::string ModelConfig::to_string() const {
         << " partial_rope=" << partial_rope_dim;
     if (attn_output_gate) {
       oss << " attn_gate";
+    }
+    if (linear_output_gate == OutputGateAct::kSigmoid) {
+      oss << " linear_gate=sigmoid";
     }
   }
   if (z_loss_coef > 0.0f) {
@@ -1478,6 +1564,11 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
           lhs.moe_aux_loss_coef == rhs.moe_aux_loss_coef &&
           lhs.moe_routed_scale == rhs.moe_routed_scale &&
           lhs.moe_balance_bias_gamma == rhs.moe_balance_bias_gamma &&
+          lhs.moe_shared_sigmoid_gate == rhs.moe_shared_sigmoid_gate &&
+          lhs.moe_norm_topk_prob == rhs.moe_norm_topk_prob &&
+          lhs.shared_expert_hidden == rhs.shared_expert_hidden &&
+          lhs.moe_aux_loss_global == rhs.moe_aux_loss_global &&
+          lhs.linear_output_gate == rhs.linear_output_gate &&
           lhs.mtp_depth == rhs.mtp_depth &&
           lhs.mtp_loss_weight == rhs.mtp_loss_weight &&
           lhs.cross_memory_rank == rhs.cross_memory_rank &&
@@ -1660,6 +1751,25 @@ void apply_config_override(ModelConfig* config, const std::string& key,
     config->moe_routed_scale = parse_override_float(key, value);
   } else if (key == "moe_balance_bias_gamma") {
     config->moe_balance_bias_gamma = parse_override_float(key, value);
+  } else if (key == "moe_shared_sigmoid_gate" ||
+             key == "moe_shared_gate") {
+    config->moe_shared_sigmoid_gate = parse_override_bool(key, value);
+  } else if (key == "moe_norm_topk_prob") {
+    config->moe_norm_topk_prob = parse_override_bool(key, value);
+  } else if (key == "shared_expert_hidden") {
+    config->shared_expert_hidden = parse_override_int(key, value);
+  } else if (key == "moe_aux_loss_global") {
+    config->moe_aux_loss_global = parse_override_bool(key, value);
+  } else if (key == "linear_output_gate") {
+    const std::string v = lower_copy(trim_copy(value));
+    if (v == "silu" || v == "swish") {
+      config->linear_output_gate = OutputGateAct::kSilu;
+    } else if (v == "sigmoid") {
+      config->linear_output_gate = OutputGateAct::kSigmoid;
+    } else {
+      LLM_CHECK_MSG(false, "неизвестный linear_output_gate '" << value
+                                                              << "'");
+    }
   } else if (key == "mtp_depth") {
     config->mtp_depth = parse_override_int(key, value);
   } else if (key == "mtp_loss_weight") {

@@ -27,6 +27,11 @@ enum class NormKind { kRmsNorm, kLayerNorm, kGemmaRmsNorm };
 //              порядок, и интересно, насколько этого хватает.
 enum class PositionKind { kRope, kLearned, kNone };
 
+// Активация выходного гейта Gated DeltaNet:
+//   kSilu    — Qwen3.5 (историческое поведение, по умолчанию);
+//   kSigmoid — Qwen4 (output_gate_type="sigmoid").
+enum class OutputGateAct : uint8_t { kSilu = 0, kSigmoid = 1 };
+
 // Устройство FFN. У SwiGLU три матрицы и вентиль (silu), у kGeGlu тоже три
 // матрицы и вентиль, но активация — GELU в tanh-приближении (GeGLU из Gemma),
 // у kGeluMlp — две матрицы и обычная активация, как в исходном трансформере.
@@ -228,6 +233,19 @@ struct ModelConfig {
   float moe_balance_bias_gamma = 0.0f;
   bool uses_moe() const { return n_routed_experts > 0; }
 
+  // --- Qwen4: расширения MoE (по умолчанию выключены) ---
+  // Скалярный sigmoid-гейт shared-эксперта:
+  //   shared(x) * sigmoid(shared_gate(x)), а не shared(x) с весом 1.
+  bool moe_shared_sigmoid_gate = false;
+  // Нормировать top-k веса к сумме 1 без epsilon (Qwen4: norm_topk_prob=true).
+  // При false сохраняется историческое поведение (сумма с epsilon 1e-6).
+  bool moe_norm_topk_prob = false;
+  // Ширина shared-эксперта; 0 — историческое moe_ffn_hidden * n_shared_experts.
+  int64_t shared_expert_hidden = 0;
+  // Глобальная нормировка Switch-aux-loss по всем MoE-слоям сразу (как в HF
+  // Qwen4), а не среднее per-layer потерь. При false — прежняя формула.
+  bool moe_aux_loss_global = false;
+
   // DeepSeek-V3 MTP (Multi-Token Prediction): одна дополнительная aux-голова,
   // предсказывающая токен t+2 по hidden_t и embedding(t+1). 0 — выключено.
   int64_t mtp_depth = 0;
@@ -327,6 +345,9 @@ struct ModelConfig {
   int64_t linear_num_value_heads = 0;
   int64_t partial_rope_dim = 0;
   bool attn_output_gate = false;
+  // Активация выходного гейта GDN: у Qwen3.5 silu (по умолчанию),
+  // у Qwen4 — sigmoid (output_gate_type="sigmoid").
+  OutputGateAct linear_output_gate = OutputGateAct::kSilu;
 
   bool layer_is_linear_attention(int64_t layer) const {
     if (!layer_linear_attention.empty()) {
@@ -353,6 +374,13 @@ struct ModelConfig {
            linear_value_head_dim > 0 || linear_num_key_heads > 0 ||
            linear_num_value_heads > 0 || partial_rope_dim > 0 ||
            attn_output_gate;
+  }
+  // Признаки ядра Qwen4 (этап 1: RMSNorm (1+w) задаётся через norm,
+  // новые флаги MoE и активация гейта GDN). По умолчанию все false, поэтому
+  // существующие пресеты не попадают в Qwen4-ветки validate().
+  bool has_qwen4_features() const {
+    return moe_shared_sigmoid_gate || moe_norm_topk_prob ||
+           linear_output_gate == OutputGateAct::kSigmoid;
   }
 
   int64_t head_dim() const {

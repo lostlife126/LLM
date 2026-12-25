@@ -936,7 +936,11 @@ Var LinearAttention::forward(const Var& input, KvCache* cache,
   const Var z_heads = autograd::reshape(z, Shape({batch, seq, n_v, vd}));
   const Var normed =
       autograd::rms_norm(out_heads, norm_weight_, config_.norm_eps);
-  const Var gated = autograd::mul(normed, autograd::silu(z_heads));
+  const Var gate_act =
+      config_.linear_output_gate == OutputGateAct::kSigmoid
+          ? autograd::sigmoid(z_heads)
+          : autograd::silu(z_heads);
+  const Var gated = autograd::mul(normed, gate_act);
   const Var flat = autograd::reshape(gated, Shape({batch, seq, value_dim}));
   return out_.forward(flat);
 }
@@ -1084,12 +1088,18 @@ MoEFeedForward::MoEFeedForward(const ModelConfig& config, int64_t layer,
   for (int64_t e = 0; e < config_.n_routed_experts; ++e) {
     experts_.push_back(Mlp(expert_config, rng));
   }
-  if (config_.n_shared_experts > 0) {
+  if (config_.n_shared_experts > 0 || config_.shared_expert_hidden > 0) {
     ModelConfig shared_config = expert_config;
     shared_config.ffn_hidden =
-        config_.moe_ffn_hidden * config_.n_shared_experts;
+        config_.shared_expert_hidden > 0
+            ? config_.shared_expert_hidden
+            : config_.moe_ffn_hidden * config_.n_shared_experts;
     shared_ = Mlp(shared_config, rng);
     has_shared_ = true;
+    if (config_.moe_shared_sigmoid_gate) {
+      shared_gate_ =
+          Linear(config_.d_model, 1, config_.init_std, rng, false);
+    }
   }
   if (config_.moe_balance_bias_gamma > 0.0f) {
     balance_bias_ = Var::leaf(
@@ -1099,7 +1109,8 @@ MoEFeedForward::MoEFeedForward(const ModelConfig& config, int64_t layer,
 }
 
 Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
-                            std::vector<Var>* aux_losses) const {
+                            std::vector<Var>* aux_losses,
+                            std::vector<MoEAuxLayerStats>* aux_stats) const {
   LLM_CHECK_MSG(input.shape().rank() == 3,
                 "MoE ждёт (batch, seq, d_model), получено " << input.shape());
   const int64_t batch = input.shape().dim(0);
@@ -1159,7 +1170,10 @@ Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
   const Var mask = Var::constant(Tensor::from_values(
       Shape({batch, seq, n_experts}), mask_values));
   const Var masked = autograd::mul(scores, mask);
-  const Var denom = autograd::add_scalar(autograd::sum(masked, {2}, true), 1e-6f);
+  const Var denom =
+      config_.moe_norm_topk_prob
+          ? autograd::sum(masked, {2}, true)
+          : autograd::add_scalar(autograd::sum(masked, {2}, true), 1e-6f);
   Var gates = autograd::div(
       masked, autograd::expand(denom, Shape({batch, seq, n_experts})));
   if (config_.moe_routed_scale != 1.0f) {
@@ -1181,24 +1195,40 @@ Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
     }
   }
   if (has_shared_) {
-    output = autograd::add(output, shared_.forward(input, nullptr));
+    Var shared_out = shared_.forward(input, nullptr);
+    if (config_.moe_shared_sigmoid_gate) {
+      shared_out = autograd::mul(
+          shared_out, autograd::sigmoid(shared_gate_.forward(input)));
+    }
+    output = autograd::add(output, shared_out);
   }
   if (stats != nullptr) {
     stats->gate_open_fraction.push_back(ops::positive_fraction(gates.value()));
     stats->gate_saturated_fraction.push_back(0.0f);
   }
   if (aux_losses != nullptr && config_.moe_aux_loss_coef > 0.0f) {
-    Tensor f = Tensor::zeros(Shape({n_experts}));
-    for (int64_t e = 0; e < n_experts; ++e) {
-      f(e) = static_cast<float>(counts[static_cast<std::size_t>(e)] /
-                                static_cast<double>(tokens));
-    }
     const Var mean_probs = autograd::mean(scores, {0, 1}, false);
-    const Var weighted_probs = autograd::mul(mean_probs, Var::constant(f));
-    const Var aux = autograd::mul_scalar(
-        autograd::mean(weighted_probs, {0}, false),
-        config_.moe_aux_loss_coef * static_cast<float>(n_experts));
-    aux_losses->push_back(aux);
+    if (config_.moe_aux_loss_global && aux_stats != nullptr) {
+      // Qwen4/HF: копим hits и mean_probs по слоям, одна нормировка на
+      // суммарные строки всех MoE-слоёв (считается в Model::forward).
+      MoEAuxLayerStats layer_stats;
+      layer_stats.n_experts = n_experts;
+      layer_stats.tokens = tokens;
+      layer_stats.hits = counts;
+      layer_stats.mean_probs = mean_probs;
+      aux_stats->push_back(layer_stats);
+    } else {
+      Tensor f = Tensor::zeros(Shape({n_experts}));
+      for (int64_t e = 0; e < n_experts; ++e) {
+        f(e) = static_cast<float>(counts[static_cast<std::size_t>(e)] /
+                                  static_cast<double>(tokens));
+      }
+      const Var weighted_probs = autograd::mul(mean_probs, Var::constant(f));
+      const Var aux = autograd::mul_scalar(
+          autograd::mean(weighted_probs, {0}, false),
+          config_.moe_aux_loss_coef * static_cast<float>(n_experts));
+      aux_losses->push_back(aux);
+    }
   }
   return output;
 }
@@ -1240,6 +1270,9 @@ void MoEFeedForward::collect(const std::string& prefix,
   }
   if (has_shared_) {
     shared_.collect(prefix + ".shared", out);
+    if (config_.moe_shared_sigmoid_gate) {
+      shared_gate_.collect(prefix + ".shared_gate", out);
+    }
   }
 }
 
@@ -1271,6 +1304,9 @@ void MoEFeedForward::freeze() {
   }
   if (has_shared_) {
     shared_.freeze();
+    if (config_.moe_shared_sigmoid_gate) {
+      shared_gate_.freeze();
+    }
   }
   if (config_.moe_balance_bias_gamma > 0.0f) {
     balance_bias_ = Var::constant(balance_bias_.value());
@@ -1316,7 +1352,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    int64_t layer, ForwardStats* stats,
                    std::vector<SharedKvState>* kv_states,
                    const Var* ple_input,
-                   std::vector<Var>* moe_aux_losses) const {
+                   std::vector<Var>* moe_aux_losses,
+                   std::vector<MoEAuxLayerStats>* moe_aux_stats) const {
   Var output;
   const bool is_linear_attention = config_.layer_is_linear_attention(layer);
   if (stats != nullptr) {
@@ -1353,7 +1390,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
   };
   const auto run_mlp = [&](const Var& value) -> Var {
     if (config_.uses_moe()) {
-      return moe_.forward(value, stats, moe_aux_losses);
+      return moe_.forward(value, stats, moe_aux_losses, moe_aux_stats);
     }
     return mlp_.forward(value, stats);
   };
@@ -2201,6 +2238,8 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   // целиком, при генерации — через KV-кэш).
   std::vector<SharedKvState> kv_states(
       static_cast<std::size_t>(config_.n_layers));
+  // Qwen4: статистика MoE-слоёв для глобальной нормировки aux-loss.
+  std::vector<MoEAuxLayerStats> moe_aux_stats;
   Var cross_memory_bank;
   bool have_cross_memory_bank = false;
   for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
@@ -2223,7 +2262,7 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
         config_.ple_dim > 0 ? &ple_inputs[layer] : nullptr;
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     layer_id, stats, &kv_states, ple_input,
-                                    moe_aux_losses);
+                                    moe_aux_losses, &moe_aux_stats);
     if (config_.cross_memory_rank > 0 &&
         layer_id == config_.cross_memory_source_layer) {
       const Var bank = cross_memory_write_.forward(hidden);
@@ -2265,6 +2304,51 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   // слоя.
   if (cache != nullptr) {
     cache->advance(seq);
+  }
+  if (config_.moe_aux_loss_global && moe_aux_losses != nullptr &&
+      !moe_aux_stats.empty() && config_.moe_aux_loss_coef > 0.0f) {
+    // Switch-aux-loss Qwen4/HF: одна нормировка по сумме строк всех MoE-слоёв.
+    // f_e = Σ_l hits_el / total_rows, P_e = Σ_l (tokens_l / total_rows) *
+    // mean_probs_el; loss = coef * E * Σ_e f_e * P_e.
+    int64_t total_rows = 0;
+    for (std::size_t i = 0; i < moe_aux_stats.size(); ++i) {
+      total_rows += moe_aux_stats[i].tokens;
+    }
+    LLM_CHECK_GT(total_rows, static_cast<int64_t>(0));
+    const int64_t n_experts = moe_aux_stats[0].n_experts;
+    Tensor f = Tensor::zeros(Shape({n_experts}));
+    for (std::size_t i = 0; i < moe_aux_stats.size(); ++i) {
+      const MoEAuxLayerStats& layer_stats = moe_aux_stats[i];
+      LLM_CHECK_EQ(layer_stats.n_experts, n_experts);
+      for (int64_t e = 0; e < n_experts; ++e) {
+        f(e) = f(e) + static_cast<float>(
+                           layer_stats.hits[static_cast<std::size_t>(e)] /
+                           static_cast<double>(total_rows));
+      }
+    }
+    Var prob_sum;
+    bool first = true;
+    for (std::size_t i = 0; i < moe_aux_stats.size(); ++i) {
+      const MoEAuxLayerStats& layer_stats = moe_aux_stats[i];
+      const Var term = autograd::mul_scalar(
+          layer_stats.mean_probs,
+          static_cast<float>(layer_stats.tokens) /
+              static_cast<float>(total_rows));
+      if (first) {
+        prob_sum = term;
+        first = false;
+      } else {
+        prob_sum = autograd::add(prob_sum, term);
+      }
+    }
+    const Var weighted = autograd::mul(prob_sum, Var::constant(f));
+    // HF: aux = num_experts * sum_e f_e * P_e. mean(weighted) = sum/E,
+    // поэтому множитель coef * E * E.
+    const Var aux = autograd::mul_scalar(
+        autograd::mean(weighted, {0}, false),
+        config_.moe_aux_loss_coef * static_cast<float>(n_experts) *
+            static_cast<float>(n_experts));
+    moe_aux_losses->push_back(aux);
   }
   hidden = final_norm_.forward(hidden);
 
