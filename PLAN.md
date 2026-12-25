@@ -1979,8 +1979,38 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
    - **не проверено:** комбинация EMA + rms2 + lr=1e-3 (логичный следующий шаг);
      wd/clip sweep не делался.
    - Итог: новый чемпион — **rms2 + EMA (67), lr=7e-4** (полный рецепт ниже);
-4. **PPMI-init на других MoE/гибридных пресетах** (~2–3 ч): `deepseek_v2`/`deepseek_v3`/
-   `mixtral_moe`, `31_hybrid` — на gemma4_moe эффект оказался крупнейшим (−0.075/−0.080).
+4. **PPMI-init на других MoE/гибридных пресетах** (~2–3 ч) — **A4 выполнен
+   25.12.2026** (ветка `mech/99-a4-ppmi-moe` от `96`; отчёт
+   `results/tessera_progress/99_a4_ppmi_moe/experiment.md`):
+   - `mixtral_moe` в `config.cpp` отсутствует; `31_hybrid` = `tessera_wide_hybrid`;
+   - PPMI RMS=0.04, W=8,k=1,p=0.5, rank=min(128,d): файлы
+     `emb_init_ppmi_r64_rms04.bin` и `emb_init_ppmi_r128_rms04.bin` (d=128
+     совпал с `94/emb_init_rms2.bin` бит-в-бит); все 4 пресета tied;
+   - 2 сида: `deepseek_v2` Δ −0.03041; `deepseek_v3` Δ −0.06986;
+     `tessera_hybrid` Δ −0.05993; `tessera_wide_hybrid` Δ −0.00357 (ниже порога);
+   - добор 5 сидов + fullval (ctrl и ppmi, 1234–1238), 5/5 лучше:
+     * `deepseek_v2`: val Δ −0.03114 (t=−4.62), fullval Δ −0.03454 (t=−4.24, 5/5);
+     * `deepseek_v3`: val Δ −0.04997 (t=−3.76), fullval Δ −0.05502 (t=−4.93, 5/5);
+     * `tessera_hybrid`: val Δ −0.07296 (t=−7.94), fullval Δ −0.06049 (t=−6.56, 5/5);
+   - `tessera_wide_hybrid`: оставлены 2 сида (Δ −0.00357, t=−1.88), fullval не делался;
+   - **вывод:** PPMI-init уверенно переносится на MLA+MoE (`deepseek_v2/v3`) и
+     GDN-гибрид (`tessera_hybrid`); на широком гибриде эффект в шуме.
+   - **Группа A завершена** (A1–A4). Итоговый чемпион — rms2 + EMA, lr=7e-4.
+5. **Qwen4: базовая архитектура** (25.12.2026, после A4): спецификация и дизайн
+   собраны — `results/tessera_progress/qwen4_spec/design.md` (+ `sources.md`,
+   `qwen4_config.json`, локальные копии HF `modeling_qwen4_moe.py` и llama.cpp
+   `qwen4exp`). Реализация — в отдельной ветке `arch/qwen4` от `main` (чистая
+   архитектура, без env-флагов; новые поля по умолчанию выключены):
+   этап 1 — ядро (config/norm `(1+w)`/MoE shared sigmoid gate + norm_topk_prob +
+   aux 0.001/GDN sigmoid-гейт + grouped v-heads/full attention partial RoPE +
+   qk-norm + output gate/untied); этап 2 — HC/Gated Residual (3D residual trunk);
+   этап 3 — PLE/n-gram (splitmix64, `_SPLITMIX_GAMMA=0x9E3779B97F4A7C15`);
+   этап 4 — чистый пресет `qwen4` ~1.5M (подбор ширин под бюджет), тесты, merge;
+   этап 5 — 5 сидов `reference_5seeds` + summary/family_comparison.
+   Отложено: QSA indexer (при seq≤2048 ≡ плотному attention), MTP, vision,
+   HF/GGUF `qwen4_moe_text`/`qwen4exp` импорт (фаза 2, на синтетических tiny
+   чекпоинтах; реальную 35B на нашей машине не запускаем). Checkpoint version
+   на main: 24 (23 занята веткой 63).
 
 #### B. Парковка — без проверки (нужно согласование) — ~8–14 ч
 

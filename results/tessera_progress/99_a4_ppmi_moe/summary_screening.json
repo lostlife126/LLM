@@ -1,0 +1,1344 @@
+{
+  "presets": {
+    "deepseek_v2": {
+      "seeds_available": [
+        1234,
+        1235,
+        1236,
+        1237,
+        1238
+      ],
+      "ctrl": {
+        "1234": {
+          "loss": 3.49456,
+          "ppl": 32.9357,
+          "acc": 0.27815,
+          "top5": 0.488343,
+          "bpb": 2.13335,
+          "mrr": 0.381923,
+          "ctx": 0.186859,
+          "grad_mean": 1.32096,
+          "clip_frac": 0,
+          "upd_mean": 0.00420499,
+          "sec": 1686.8,
+          "params": 1530592,
+          "emb_init": null
+        },
+        "1235": {
+          "loss": 3.45733,
+          "ppl": 31.7321,
+          "acc": 0.28621,
+          "top5": 0.495164,
+          "bpb": 2.11063,
+          "mrr": 0.388902,
+          "ctx": 0.190342,
+          "grad_mean": 1.3422,
+          "clip_frac": 0.0005,
+          "upd_mean": 0.00419978,
+          "sec": 1701.46,
+          "params": 1530592,
+          "emb_init": null
+        },
+        "1236": {
+          "loss": 3.46916,
+          "ppl": 32.1099,
+          "acc": 0.28187,
+          "top5": 0.489707,
+          "bpb": 2.11785,
+          "mrr": 0.385529,
+          "ctx": 0.169176,
+          "grad_mean": 1.33031,
+          "clip_frac": 0,
+          "upd_mean": 0.00422805,
+          "sec": 1247.55,
+          "params": 1530592,
+          "emb_init": null
+        },
+        "1237": {
+          "loss": 3.44797,
+          "ppl": 31.4366,
+          "acc": 0.290179,
+          "top5": 0.492312,
+          "bpb": 2.10491,
+          "mrr": 0.390838,
+          "ctx": 0.186662,
+          "grad_mean": 1.3828,
+          "clip_frac": 0.0005,
+          "upd_mean": 0.0042148,
+          "sec": 1467.78,
+          "params": 1530592,
+          "emb_init": null
+        },
+        "1238": {
+          "loss": 3.49207,
+          "ppl": 32.8539,
+          "acc": 0.275174,
+          "top5": 0.485863,
+          "bpb": 2.13184,
+          "mrr": 0.378809,
+          "ctx": 0.159371,
+          "grad_mean": 1.31203,
+          "clip_frac": 0,
+          "upd_mean": 0.0041961,
+          "sec": 1318.97,
+          "params": 1530592,
+          "emb_init": null
+        }
+      },
+      "ppmi": {
+        "1234": {
+          "loss": 3.45837,
+          "ppl": 31.7651,
+          "acc": 0.284102,
+          "top5": 0.4969,
+          "bpb": 2.11126,
+          "mrr": 0.388889,
+          "ctx": 0.229112,
+          "grad_mean": 1.37802,
+          "clip_frac": 0,
+          "upd_mean": 0.00403503,
+          "sec": 1874.26,
+          "params": 1530592,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200261,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.000660507,
+            "finite": true
+          }
+        },
+        "1235": {
+          "loss": 3.43269,
+          "ppl": 30.9598,
+          "acc": 0.293031,
+          "top5": 0.501488,
+          "bpb": 2.09558,
+          "mrr": 0.395209,
+          "ctx": 0.195546,
+          "grad_mean": 1.39255,
+          "clip_frac": 0,
+          "upd_mean": 0.00404309,
+          "sec": 1591.55,
+          "params": 1530592,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199452,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.00196952,
+            "finite": true
+          }
+        },
+        "1236": {
+          "loss": 3.42924,
+          "ppl": 30.8533,
+          "acc": 0.294147,
+          "top5": 0.499008,
+          "bpb": 2.09348,
+          "mrr": 0.395386,
+          "ctx": 0.19225,
+          "grad_mean": 1.40529,
+          "clip_frac": 0,
+          "upd_mean": 0.00403645,
+          "sec": 1330.44,
+          "params": 1530592,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199795,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": 0.00131586,
+            "finite": true
+          }
+        },
+        "1237": {
+          "loss": 3.43967,
+          "ppl": 31.1766,
+          "acc": 0.292659,
+          "top5": 0.494916,
+          "bpb": 2.09984,
+          "mrr": 0.393632,
+          "ctx": 0.209733,
+          "grad_mean": 1.3649,
+          "clip_frac": 0,
+          "upd_mean": 0.00404885,
+          "sec": 1239.56,
+          "params": 1530592,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200657,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.00335518,
+            "finite": true
+          }
+        },
+        "1238": {
+          "loss": 3.44542,
+          "ppl": 31.3563,
+          "acc": 0.286582,
+          "top5": 0.496528,
+          "bpb": 2.10335,
+          "mrr": 0.390326,
+          "ctx": 0.195307,
+          "grad_mean": 1.36207,
+          "clip_frac": 0,
+          "upd_mean": 0.00403857,
+          "sec": 1307.54,
+          "params": 1530592,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199845,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.004655,
+            "finite": true
+          }
+        }
+      },
+      "ctrl_agg": {
+        "loss": {
+          "mean": 3.4722179999999994,
+          "std": 0.020689588444432572,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 32.213640000000005,
+          "std": 0.6666591017904132,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.28231660000000003,
+          "std": 0.006032259924771162,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.49027780000000004,
+          "std": 0.0035907047636919423,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.119716,
+          "std": 0.012630640522158868,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.3852002,
+          "std": 0.00492908964211446,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.178482,
+          "std": 0.013505351587426368,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.33766,
+          "std": 0.027604531330924654,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0002,
+          "std": 0.00027386127875258305,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.004208744,
+          "std": 1.288131709104297e-05,
+          "n": 5
+        },
+        "sec": {
+          "mean": 1484.5120000000002,
+          "std": 207.25707025334503,
+          "n": 5
+        }
+      },
+      "ppmi_agg": {
+        "loss": {
+          "mean": 3.4410779999999996,
+          "std": 0.011514615495100081,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 31.222220000000004,
+          "std": 0.3604662078475593,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.29010420000000003,
+          "std": 0.004468492217739659,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.49776800000000004,
+          "std": 0.0025397306943847485,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.1007019999999996,
+          "std": 0.0070288420098904274,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.3926884,
+          "std": 0.0029384190136874633,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.2043896,
+          "std": 0.015393356986050837,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.3805660000000002,
+          "std": 0.01836368781045898,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.004040398000000001,
+          "std": 5.621985414424242e-06,
+          "n": 5
+        },
+        "sec": {
+          "mean": 1468.6699999999998,
+          "std": 263.2320954974906,
+          "n": 5
+        }
+      },
+      "delta": {
+        "per_seed": {
+          "1234": -0.036189999999999944,
+          "1235": -0.024639999999999773,
+          "1236": -0.039919999999999956,
+          "1237": -0.008300000000000196,
+          "1238": -0.04665000000000008
+        },
+        "mean": -0.03113999999999999,
+        "std": 0.015058773190402955,
+        "t": -4.623959464620914,
+        "better": 5,
+        "n": 5
+      }
+    },
+    "deepseek_v3": {
+      "seeds_available": [
+        1234,
+        1235,
+        1236,
+        1237,
+        1238
+      ],
+      "ctrl": {
+        "1234": {
+          "loss": 3.52969,
+          "ppl": 34.1135,
+          "acc": 0.269717,
+          "top5": 0.480903,
+          "bpb": 2.1548,
+          "mrr": 0.374875,
+          "ctx": 0.151388,
+          "grad_mean": 1.44137,
+          "clip_frac": 0,
+          "upd_mean": 0.00427689,
+          "sec": 1697.53,
+          "params": 1538320,
+          "emb_init": null
+        },
+        "1235": {
+          "loss": 3.50113,
+          "ppl": 33.1529,
+          "acc": 0.278274,
+          "top5": 0.482763,
+          "bpb": 2.13737,
+          "mrr": 0.380999,
+          "ctx": 0.193166,
+          "grad_mean": 1.44629,
+          "clip_frac": 0,
+          "upd_mean": 0.00425153,
+          "sec": 1718.75,
+          "params": 1538320,
+          "emb_init": null
+        },
+        "1236": {
+          "loss": 3.48532,
+          "ppl": 32.6328,
+          "acc": 0.280258,
+          "top5": 0.487599,
+          "bpb": 2.12771,
+          "mrr": 0.383397,
+          "ctx": 0.158687,
+          "grad_mean": 1.48427,
+          "clip_frac": 0.001,
+          "upd_mean": 0.00426453,
+          "sec": 1330.04,
+          "params": 1538320,
+          "emb_init": null
+        },
+        "1237": {
+          "loss": 3.49329,
+          "ppl": 32.894,
+          "acc": 0.28125,
+          "top5": 0.494172,
+          "bpb": 2.13258,
+          "mrr": 0.384022,
+          "ctx": 0.194032,
+          "grad_mean": 1.48093,
+          "clip_frac": 0.0015,
+          "upd_mean": 0.00427378,
+          "sec": 1285.88,
+          "params": 1538320,
+          "emb_init": null
+        },
+        "1238": {
+          "loss": 3.49205,
+          "ppl": 32.8532,
+          "acc": 0.284598,
+          "top5": 0.484375,
+          "bpb": 2.13182,
+          "mrr": 0.384806,
+          "ctx": 0.172238,
+          "grad_mean": 1.47155,
+          "clip_frac": 0,
+          "upd_mean": 0.00425894,
+          "sec": 1359.65,
+          "params": 1538320,
+          "emb_init": null
+        }
+      },
+      "ppmi": {
+        "1234": {
+          "loss": 3.45018,
+          "ppl": 31.5059,
+          "acc": 0.285838,
+          "top5": 0.497892,
+          "bpb": 2.10626,
+          "mrr": 0.390634,
+          "ctx": 0.187673,
+          "grad_mean": 1.52064,
+          "clip_frac": 0,
+          "upd_mean": 0.00413814,
+          "sec": 1677.16,
+          "params": 1538320,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200261,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.000660507,
+            "finite": true
+          }
+        },
+        "1235": {
+          "loss": 3.44091,
+          "ppl": 31.2153,
+          "acc": 0.290303,
+          "top5": 0.494916,
+          "bpb": 2.1006,
+          "mrr": 0.393367,
+          "ctx": 0.215685,
+          "grad_mean": 1.52133,
+          "clip_frac": 0,
+          "upd_mean": 0.00414326,
+          "sec": 1830.93,
+          "params": 1538320,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199452,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.00196952,
+            "finite": true
+          }
+        },
+        "1236": {
+          "loss": 3.48368,
+          "ppl": 32.5794,
+          "acc": 0.285466,
+          "top5": 0.487599,
+          "bpb": 2.12671,
+          "mrr": 0.385991,
+          "ctx": 0.191042,
+          "grad_mean": 1.48799,
+          "clip_frac": 0,
+          "upd_mean": 0.00415141,
+          "sec": 1486.49,
+          "params": 1538320,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199795,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": 0.00131586,
+            "finite": true
+          }
+        },
+        "1237": {
+          "loss": 3.42971,
+          "ppl": 30.8678,
+          "acc": 0.289311,
+          "top5": 0.49442,
+          "bpb": 2.09377,
+          "mrr": 0.392114,
+          "ctx": 0.218045,
+          "grad_mean": 1.53043,
+          "clip_frac": 0,
+          "upd_mean": 0.00412591,
+          "sec": 1419.48,
+          "params": 1538320,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200657,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.00335518,
+            "finite": true
+          }
+        },
+        "1238": {
+          "loss": 3.44715,
+          "ppl": 31.4107,
+          "acc": 0.290179,
+          "top5": 0.492932,
+          "bpb": 2.10441,
+          "mrr": 0.392699,
+          "ctx": 0.21347,
+          "grad_mean": 1.51223,
+          "clip_frac": 0,
+          "upd_mean": 0.0041418,
+          "sec": 1144.26,
+          "params": 1538320,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199845,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.004655,
+            "finite": true
+          }
+        }
+      },
+      "ctrl_agg": {
+        "loss": {
+          "mean": 3.500296,
+          "std": 0.01736421550200293,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 33.12928000000001,
+          "std": 0.580369741630282,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.2788194,
+          "std": 0.005579443323486683,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.4859624,
+          "std": 0.005206474795867156,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.136856,
+          "std": 0.010601251341233221,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.38161979999999995,
+          "std": 0.004029844748870593,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.1739022,
+          "std": 0.019477319584583506,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.464882,
+          "std": 0.019851773724279625,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0005,
+          "std": 0.0007071067811865475,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.004265134,
+          "std": 1.0449355482516605e-05,
+          "n": 5
+        },
+        "sec": {
+          "mean": 1478.3700000000001,
+          "std": 211.5196665797296,
+          "n": 5
+        }
+      },
+      "ppmi_agg": {
+        "loss": {
+          "mean": 3.4503259999999996,
+          "std": 0.02022546736171999,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 31.51582,
+          "std": 0.6427661370980897,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.28821939999999996,
+          "std": 0.0023783023987710254,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.4935518,
+          "std": 0.0037839175730980217,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.10635,
+          "std": 0.012345244023509621,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.390961,
+          "std": 0.0029557874585294736,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.20518300000000003,
+          "std": 0.014585655607479557,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.514524,
+          "std": 0.01617129803077047,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.004140104,
+          "std": 9.30039407767231e-06,
+          "n": 5
+        },
+        "sec": {
+          "mean": 1511.664,
+          "std": 261.45603077764343,
+          "n": 5
+        }
+      },
+      "delta": {
+        "per_seed": {
+          "1234": -0.07950999999999997,
+          "1235": -0.06021999999999972,
+          "1236": -0.0016400000000000858,
+          "1237": -0.06357999999999997,
+          "1238": -0.04489999999999972
+        },
+        "mean": -0.04996999999999989,
+        "std": 0.02968332865431363,
+        "t": -3.7642785328062103,
+        "better": 5,
+        "n": 5
+      }
+    },
+    "tessera_hybrid": {
+      "seeds_available": [
+        1234,
+        1235,
+        1236,
+        1237,
+        1238
+      ],
+      "ctrl": {
+        "1234": {
+          "loss": 3.79918,
+          "ppl": 44.6645,
+          "acc": 0.237599,
+          "top5": 0.445064,
+          "bpb": 2.31932,
+          "mrr": 0.339572,
+          "ctx": 0.0973585,
+          "grad_mean": 1.73012,
+          "clip_frac": 0,
+          "upd_mean": 0.00335671,
+          "sec": 336.568,
+          "params": 229948,
+          "emb_init": null
+        },
+        "1235": {
+          "loss": 3.75778,
+          "ppl": 42.8534,
+          "acc": 0.257564,
+          "top5": 0.450273,
+          "bpb": 2.29405,
+          "mrr": 0.354762,
+          "ctx": 0.1374,
+          "grad_mean": 1.72208,
+          "clip_frac": 0,
+          "upd_mean": 0.00340647,
+          "sec": 276.819,
+          "params": 229948,
+          "emb_init": null
+        },
+        "1236": {
+          "loss": 3.82665,
+          "ppl": 45.9083,
+          "acc": 0.242684,
+          "top5": 0.437252,
+          "bpb": 2.33609,
+          "mrr": 0.340964,
+          "ctx": 0.089673,
+          "grad_mean": 1.6933,
+          "clip_frac": 0,
+          "upd_mean": 0.00339266,
+          "sec": 280.017,
+          "params": 229948,
+          "emb_init": null
+        },
+        "1237": {
+          "loss": 3.77219,
+          "ppl": 43.4753,
+          "acc": 0.250992,
+          "top5": 0.450149,
+          "bpb": 2.30284,
+          "mrr": 0.35056,
+          "ctx": 0.119216,
+          "grad_mean": 1.74865,
+          "clip_frac": 0,
+          "upd_mean": 0.00344431,
+          "sec": 279.96,
+          "params": 229948,
+          "emb_init": null
+        },
+        "1238": {
+          "loss": 3.78929,
+          "ppl": 44.2248,
+          "acc": 0.235739,
+          "top5": 0.44122,
+          "bpb": 2.31328,
+          "mrr": 0.338488,
+          "ctx": 0.115755,
+          "grad_mean": 1.7133,
+          "clip_frac": 0,
+          "upd_mean": 0.00342749,
+          "sec": 247.436,
+          "params": 229948,
+          "emb_init": null
+        }
+      },
+      "ppmi": {
+        "1234": {
+          "loss": 3.73538,
+          "ppl": 41.9041,
+          "acc": 0.256572,
+          "top5": 0.451761,
+          "bpb": 2.28037,
+          "mrr": 0.35556,
+          "ctx": 0.120588,
+          "grad_mean": 1.75332,
+          "clip_frac": 0,
+          "upd_mean": 0.00338028,
+          "sec": 318.224,
+          "params": 229948,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r64_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 64,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200318,
+            "mean_row_norm": 0.269794,
+            "min_row_norm": 0,
+            "max_row_norm": 0.840203,
+            "cosine_with_seed": 0.0066537,
+            "finite": true
+          }
+        },
+        "1235": {
+          "loss": 3.70172,
+          "ppl": 40.5168,
+          "acc": 0.259797,
+          "top5": 0.456969,
+          "bpb": 2.25982,
+          "mrr": 0.359503,
+          "ctx": 0.146052,
+          "grad_mean": 1.7647,
+          "clip_frac": 0,
+          "upd_mean": 0.00339849,
+          "sec": 288.974,
+          "params": 229948,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r64_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 64,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.019968,
+            "mean_row_norm": 0.269794,
+            "min_row_norm": 0,
+            "max_row_norm": 0.840203,
+            "cosine_with_seed": -0.0039455,
+            "finite": true
+          }
+        },
+        "1236": {
+          "loss": 3.72141,
+          "ppl": 41.3225,
+          "acc": 0.249628,
+          "top5": 0.457217,
+          "bpb": 2.27184,
+          "mrr": 0.353125,
+          "ctx": 0.0960522,
+          "grad_mean": 1.77478,
+          "clip_frac": 0,
+          "upd_mean": 0.00339974,
+          "sec": 279.388,
+          "params": 229948,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r64_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 64,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199991,
+            "mean_row_norm": 0.269794,
+            "min_row_norm": 0,
+            "max_row_norm": 0.840203,
+            "cosine_with_seed": -0.00263968,
+            "finite": true
+          }
+        },
+        "1237": {
+          "loss": 3.71374,
+          "ppl": 41.007,
+          "acc": 0.257813,
+          "top5": 0.457341,
+          "bpb": 2.26716,
+          "mrr": 0.358494,
+          "ctx": 0.184642,
+          "grad_mean": 1.73097,
+          "clip_frac": 0,
+          "upd_mean": 0.00341984,
+          "sec": 263.488,
+          "params": 229948,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r64_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 64,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200852,
+            "mean_row_norm": 0.269794,
+            "min_row_norm": 0,
+            "max_row_norm": 0.840203,
+            "cosine_with_seed": -0.000364399,
+            "finite": true
+          }
+        },
+        "1238": {
+          "loss": 3.70804,
+          "ppl": 40.7739,
+          "acc": 0.255456,
+          "top5": 0.456969,
+          "bpb": 2.26368,
+          "mrr": 0.356408,
+          "ctx": 0.0949817,
+          "grad_mean": 1.75161,
+          "clip_frac": 0,
+          "upd_mean": 0.00343935,
+          "sec": 256.277,
+          "params": 229948,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r64_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 64,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199492,
+            "mean_row_norm": 0.269794,
+            "min_row_norm": 0,
+            "max_row_norm": 0.840203,
+            "cosine_with_seed": -0.00681572,
+            "finite": true
+          }
+        }
+      },
+      "ctrl_agg": {
+        "loss": {
+          "mean": 3.789018,
+          "std": 0.026355748329349272,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 44.225260000000006,
+          "std": 1.169401074482146,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.24491559999999998,
+          "std": 0.009214490235493226,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.4447916,
+          "std": 0.005666206341106904,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.313116,
+          "std": 0.016089046895325993,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.34486920000000004,
+          "std": 0.0073192097387627915,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.11188050000000001,
+          "std": 0.018868808461320493,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.72149,
+          "std": 0.02045875607166771,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.0034055280000000005,
+          "std": 3.3675075649506636e-05,
+          "n": 5
+        },
+        "sec": {
+          "mean": 284.15999999999997,
+          "std": 32.34171211454334,
+          "n": 5
+        }
+      },
+      "ppmi_agg": {
+        "loss": {
+          "mean": 3.7160579999999994,
+          "std": 0.013011756991275327,
+          "n": 5
+        },
+        "ppl": {
+          "mean": 41.10486,
+          "std": 0.5364413789036031,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.25585320000000006,
+          "std": 0.0038347728355145176,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.45605140000000005,
+          "std": 0.002403809643045795,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.268574,
+          "std": 0.007943480345541279,
+          "n": 5
+        },
+        "mrr": {
+          "mean": 0.356618,
+          "std": 0.002510334340282181,
+          "n": 5
+        },
+        "ctx": {
+          "mean": 0.12846318,
+          "std": 0.037745615616810384,
+          "n": 5
+        },
+        "grad_mean": {
+          "mean": 1.755076,
+          "std": 0.016409333624495582,
+          "n": 5
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 5
+        },
+        "upd_mean": {
+          "mean": 0.0034075399999999997,
+          "std": 2.2633030066696754e-05,
+          "n": 5
+        },
+        "sec": {
+          "mean": 281.27020000000005,
+          "std": 24.33793966629057,
+          "n": 5
+        }
+      },
+      "delta": {
+        "per_seed": {
+          "1234": -0.06379999999999963,
+          "1235": -0.05606,
+          "1236": -0.10523999999999978,
+          "1237": -0.05845000000000011,
+          "1238": -0.08124999999999982
+        },
+        "mean": -0.07295999999999987,
+        "std": 0.02055953671657016,
+        "t": -7.935174896567452,
+        "better": 5,
+        "n": 5
+      }
+    },
+    "tessera_wide_hybrid": {
+      "seeds_available": [
+        1234,
+        1235
+      ],
+      "ctrl": {
+        "1234": {
+          "loss": 3.39775,
+          "ppl": 29.8968,
+          "acc": 0.301091,
+          "top5": 0.509301,
+          "bpb": 2.07425,
+          "mrr": 0.402775,
+          "ctx": 0.155368,
+          "grad_mean": 1.9731,
+          "clip_frac": 0,
+          "upd_mean": 0.00389911,
+          "sec": 1136.71,
+          "params": 1534712,
+          "emb_init": null
+        },
+        "1235": {
+          "loss": 3.37224,
+          "ppl": 29.1438,
+          "acc": 0.309772,
+          "top5": 0.514261,
+          "bpb": 2.05868,
+          "mrr": 0.411264,
+          "ctx": 0.192409,
+          "grad_mean": 1.97878,
+          "clip_frac": 0,
+          "upd_mean": 0.00389444,
+          "sec": 1145.81,
+          "params": 1534712,
+          "emb_init": null
+        }
+      },
+      "ppmi": {
+        "1234": {
+          "loss": 3.39229,
+          "ppl": 29.7341,
+          "acc": 0.303819,
+          "top5": 0.510789,
+          "bpb": 2.07092,
+          "mrr": 0.405642,
+          "ctx": 0.213456,
+          "grad_mean": 2.03341,
+          "clip_frac": 0,
+          "upd_mean": 0.00384147,
+          "sec": 1185.05,
+          "params": 1534712,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0200261,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.000660507,
+            "finite": true
+          }
+        },
+        "1235": {
+          "loss": 3.37057,
+          "ppl": 29.0951,
+          "acc": 0.309028,
+          "top5": 0.515253,
+          "bpb": 2.05766,
+          "mrr": 0.410947,
+          "ctx": 0.195126,
+          "grad_mean": 2.05329,
+          "clip_frac": 0,
+          "upd_mean": 0.00381978,
+          "sec": 1098.01,
+          "params": 1534712,
+          "emb_init": {
+            "enabled": true,
+            "path": "C:\\Users\\User\\source\\repos\\LLM\\results\\tessera_progress\\99_a4_ppmi_moe\\emb_init_ppmi_r128_rms04.bin",
+            "format": "float32_le_rowmajor",
+            "vocab_size": 1024,
+            "dim": 128,
+            "zero_rows": 217,
+            "rms": 0.04,
+            "rms_file": 0.04,
+            "blend": 1,
+            "rms_seed": 0.0199452,
+            "mean_row_norm": 0.385372,
+            "min_row_norm": 0,
+            "max_row_norm": 1.04002,
+            "cosine_with_seed": -0.00196952,
+            "finite": true
+          }
+        }
+      },
+      "ctrl_agg": {
+        "loss": {
+          "mean": 3.384995,
+          "std": 0.018038293988068613,
+          "n": 2
+        },
+        "ppl": {
+          "mean": 29.5203,
+          "std": 0.5324514062334704,
+          "n": 2
+        },
+        "acc": {
+          "mean": 0.30543149999999997,
+          "std": 0.006138393967480415,
+          "n": 2
+        },
+        "top5": {
+          "mean": 0.511781,
+          "std": 0.0035072496346852506,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.066465,
+          "std": 0.011009652583074762,
+          "n": 2
+        },
+        "mrr": {
+          "mean": 0.4070195,
+          "std": 0.006002629465492619,
+          "n": 2
+        },
+        "ctx": {
+          "mean": 0.1738885,
+          "std": 0.026191942281930898,
+          "n": 2
+        },
+        "grad_mean": {
+          "mean": 1.97594,
+          "std": 0.004016366517139524,
+          "n": 2
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 2
+        },
+        "upd_mean": {
+          "mean": 0.003896775,
+          "std": 3.302188668141192e-06,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1141.26,
+          "std": 6.434671708797518,
+          "n": 2
+        }
+      },
+      "ppmi_agg": {
+        "loss": {
+          "mean": 3.38143,
+          "std": 0.015358359287371942,
+          "n": 2
+        },
+        "ppl": {
+          "mean": 29.4146,
+          "std": 0.4518412331782059,
+          "n": 2
+        },
+        "acc": {
+          "mean": 0.3064235,
+          "std": 0.0036833192232007396,
+          "n": 2
+        },
+        "top5": {
+          "mean": 0.513021,
+          "std": 0.0031565246712166864,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.0642899999999997,
+          "std": 0.009376235918533812,
+          "n": 2
+        },
+        "mrr": {
+          "mean": 0.4082945,
+          "std": 0.0037512014741946376,
+          "n": 2
+        },
+        "ctx": {
+          "mean": 0.204291,
+          "std": 0.012961267299149426,
+          "n": 2
+        },
+        "grad_mean": {
+          "mean": 2.04335,
+          "std": 0.01405728280998865,
+          "n": 2
+        },
+        "clip_frac": {
+          "mean": 0.0,
+          "std": 0.0,
+          "n": 2
+        },
+        "upd_mean": {
+          "mean": 0.003830625,
+          "std": 1.533714608393621e-05,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1141.53,
+          "std": 61.54657423447707,
+          "n": 2
+        }
+      },
+      "delta": {
+        "per_seed": {
+          "1234": -0.005459999999999798,
+          "1235": -0.0016700000000002824
+        },
+        "mean": -0.0035650000000000404,
+        "std": 0.0026799347006966727,
+        "t": -1.8812664907654333,
+        "better": 2,
+        "n": 2
+      }
+    }
+  }
+}

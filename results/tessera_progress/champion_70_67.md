@@ -467,3 +467,24 @@ PPMI помогает 3 слоям (−0.05876), но 4 слоя всё равн
 
 **Не проверено:** комбинация EMA + rms2 + lr=1e-3 (логичный следующий шаг);
 wd/clip sweep не делался.
+
+## 16. PPMI-init на других MoE/гибридных пресетах (A4, 25.12.2026)
+
+Ветка `mech/99-a4-ppmi-moe` (от `96`), отчёт
+`results/tessera_progress/99_a4_ppmi_moe/experiment.md`.
+
+- Файлы PPMI (RMS=0.04, W=8,k=1,p=0.5, rank=min(128,d)): `emb_init_ppmi_r64_rms04.bin`
+  и `emb_init_ppmi_r128_rms04.bin` (d=128 бит-в-бит совпал с `94/emb_init_rms2.bin`).
+  Все 4 пресета tied; применено к `token_embedding_` (через tie и к `lm_head`).
+- `mixtral_moe` в `config.cpp` на `main` отсутствует; `31_hybrid` = `tessera_wide_hybrid`.
+- Скрининг (2 сида) и добор (5 сидов + fullval, 1234–1238) — **5/5 лучше**:
+
+| пресет | val Δ (5s) | fullval Δ | t (fullval) |
+|---|---:|---:|---:|
+| `deepseek_v2` (MLA+MoE) | −0.03114 (t=−4.62) | −0.03454 | −4.24 |
+| `deepseek_v3` (MLA+MoE+MTP) | −0.04997 (t=−3.76) | −0.05502 | −4.93 |
+| `tessera_hybrid` (GDN 3:1, d=64) | −0.07296 (t=−7.94) | −0.06049 | −6.56 |
+| `tessera_wide_hybrid` (2 сида) | −0.00357 (t=−1.88) | — | — |
+
+- **Вывод:** PPMI-init уверенно переносится на MLA+MoE и GDN-гибрид; на широком
+  гибриде эффект в шуме. Группа A (A1–A4) закрыта.
