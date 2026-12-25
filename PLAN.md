@@ -1999,14 +1999,34 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
 5. **Qwen4: базовая архитектура** (25.12.2026, после A4): спецификация и дизайн
    собраны — `results/tessera_progress/qwen4_spec/design.md` (+ `sources.md`,
    `qwen4_config.json`, локальные копии HF `modeling_qwen4_moe.py` и llama.cpp
-   `qwen4exp`). Реализация — в отдельной ветке `arch/qwen4` от `main` (чистая
-   архитектура, без env-флагов; новые поля по умолчанию выключены):
-   этап 1 — ядро (config/norm `(1+w)`/MoE shared sigmoid gate + norm_topk_prob +
-   aux 0.001/GDN sigmoid-гейт + grouped v-heads/full attention partial RoPE +
-   qk-norm + output gate/untied); этап 2 — HC/Gated Residual (3D residual trunk);
-   этап 3 — PLE/n-gram (splitmix64, `_SPLITMIX_GAMMA=0x9E3779B97F4A7C15`);
-   этап 4 — чистый пресет `qwen4` ~1.5M (подбор ширин под бюджет), тесты, merge;
-   этап 5 — 5 сидов `reference_5seeds` + summary/family_comparison.
+   `qwen4exp`). Реализация — в ветке `arch/qwen4` от `main` (чистая архитектура,
+   без env-флагов; новые поля по умолчанию выключены), **мерж в `main` — `911266c`**:
+   - **этап 1 (ядро, `9a1b3ca`)**: `linear_output_gate` (sigmoid для Qwen4),
+     `moe_shared_sigmoid_gate`, `moe_norm_topk_prob`, `shared_expert_hidden`,
+     `moe_aux_loss_global`; GDN sigmoid-гейт + grouped v-heads 2:1; full attention
+     `[q, gate]` per-head; `kGemmaRmsNorm` (1+w); untied; `kVersion=24` (чтение v22
+     сохранено); golden-эталон numpy + `tests/test_qwen4.cpp`;
+   - **этап 2 (HC / Gated Residual, `8af098a`)**: `hc_count`/`hc_lowrank`, 3D-residual
+     trunk `[B,S,hc·d]`, grouped RMSNorm `(1+w)`, low-rank mixer, inject
+     `2·sigmoid(W_inj·hn/hc)`, финальный mixer **без финальной RMSNorm**; при
+     `hc_count≤1` — старый путь;
+   - **этап 3 (PLE / n-gram, `a1cc4f5`)**: SplitMix64 (`_SPLITMIX_GAMMA=0x9E3779B97F4A7C15`,
+     M1/M2, `_PRIME_1=10007`), простые размеры голов, офсеты/padding, n-граммные id
+     (биграммы+триграммы, 16 голов), сброс контекста по EOS (`Bpe::kEos=257`;
+     `-1` отключает), PLE-слой (key/value proj, grouped norm `(1+w)`, gate
+     `sign·√|·|`, sigmoid·value, dilated depthwise conv `dilation=ngram_size`+SiLU),
+     PLE/conv-кэш в KV; golden-эталон numpy;
+   - **этап 4 (чистый пресет `qwen4`, `911266c`)**: `d_model=128`, 4 слоя
+     (3 GDN + 1 full), `n_heads=4`, `n_kv_heads=2`, `head_dim=32`, partial RoPE 8,
+     `rope_theta=1e7`, `kGemmaRmsNorm`, untied, GDN 4 k-головы/8 v-голов×16,
+     MoE 4 эксперта top-2 + shared h=32 (`moe_norm_topk_prob`, shared sigmoid gate,
+     aux 0.001), HC `4/16`, PLE слой `{2}` (16 голов, `base=3804`, padded 62 464,
+     EOS 257); **`parameter_count() = 1 535 648`** (−484 от цели 1 536 132:
+     embed+lm_head 262 144, GDN 205 920, full 65 600, MoE 248 320, HC 168 448,
+     PLE 585 216); Clean Debug/Release: Qwen4 22/0, Model 44/0, Train 44/0;
+     smoke 2 шага `qwen4` — exit=0, params 1 535 648; отчёты `qwen4_impl/phase1–4*.md`;
+   - **этап 5 (в работе)**: 5 сидов `reference_5seeds` (1234–1238, lr=3e-4, clip=1,
+     warmup=101) + `reference_5seeds/summary*`/`README`/`family_comparison`.
    Отложено: QSA indexer (при seq≤2048 ≡ плотному attention), MTP, vision,
    HF/GGUF `qwen4_moe_text`/`qwen4exp` импорт (фаза 2, на синтетических tiny
    чекпоинтах; реальную 35B на нашей машине не запускаем). Checkpoint version
