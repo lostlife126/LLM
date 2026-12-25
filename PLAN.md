@@ -2025,8 +2025,22 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
      embed+lm_head 262 144, GDN 205 920, full 65 600, MoE 248 320, HC 168 448,
      PLE 585 216); Clean Debug/Release: Qwen4 22/0, Model 44/0, Train 44/0;
      smoke 2 шага `qwen4` — exit=0, params 1 535 648; отчёты `qwen4_impl/phase1–4*.md`;
-   - **этап 5 (в работе)**: 5 сидов `reference_5seeds` (1234–1238, lr=3e-4, clip=1,
-     warmup=101) + `reference_5seeds/summary*`/`README`/`family_comparison`.
+   - **этап 5 (выполнен 25.12.2026)**: 5 сидов `reference_5seeds` (1234–1238,
+     lr=3e-4, clip=1, warmup=101, wd=0.1, eval_batches=8, 2000 шагов;
+     протокол подтверждён по metrics) → **val 3.61841 ± 0.01120** (per-seed:
+     3.63291 / 3.60615 / 3.61310 / 3.62730 / 3.61257), ppl 37.28 ± 0.42,
+     acc 28.31 %, top-5 47.41 %, MRR 0.3790, BPB 2.2090 ± 0.0068, ECE 0.0224,
+     ctx gain 0.1571, sec 956.96 ± 18.82, tok/s 2140.8 ± 41.7; params 1 535 648,
+     KV 512 Б/токен, linear state 33 792; **2-е место среди 12 референсных
+     пресетов** (после gemma3 3.5886; лучше qwen35 4.2980, qwen3 4.3201,
+     qwen2 4.3710, gemma2 3.7304, gemma4 4.0329, tessera_hybrid 4.2927);
+     в `family_comparison.md` — 7-е место из 20; самый медленный в референсе
+     (~957 с/сид, в 1.83× медленнее gemma3 и в 2.43× медленнее qwen35);
+     обновлены `results/reference_5seeds` (`summary*`, `README.md`, 60 прогонов /
+     12 моделей, `make_summary.ps1`) и `family_comparison.md`; отчёт —
+     `results/tessera_progress/qwen4_ref/report.md`.
+   **Qwen4-базовая архитектура готова и проверена на референсном протоколе.**
+   Фаза 2 (HF/GGUF импорт `qwen4_moe_text`/`qwen4exp`) — отложена, не блокирует.
    Отложено: QSA indexer (при seq≤2048 ≡ плотному attention), MTP, vision,
    HF/GGUF `qwen4_moe_text`/`qwen4exp` импорт (фаза 2, на синтетических tiny
    чекпоинтах; реальную 35B на нашей машине не запускаем). Checkpoint version

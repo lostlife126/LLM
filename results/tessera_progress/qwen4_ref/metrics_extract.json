@@ -1,0 +1,502 @@
+{
+  "preset": "qwen4",
+  "protocol_expected": {
+    "steps": 2000,
+    "batch_size": 16,
+    "seq_len": 64,
+    "dropout": 0.0,
+    "eval_batches": 8,
+    "diagnostics_every": 200,
+    "max_learning_rate": 0.0003,
+    "warmup_steps": 101,
+    "weight_decay": 0.1,
+    "grad_clip": 1.0,
+    "threads": 4
+  },
+  "seeds": [
+    {
+      "seed": 1234,
+      "metrics_path": "results\\reference_5seeds\\qwen4\\seed_1234\\qwen4_s1234.llmw.metrics.json",
+      "protocol": {
+        "steps": 2000,
+        "steps_run": 2000,
+        "batch_size": 16,
+        "seq_len": 64,
+        "dropout": 0,
+        "max_learning_rate": 0.0003,
+        "warmup_steps": 101,
+        "weight_decay": 0.1,
+        "grad_clip": 1,
+        "eval_batches": 8,
+        "diagnostics_every": 200,
+        "validation_tokens_evaluated": 8064,
+        "threads": 4,
+        "git_commit": "250d7bf5f539a24399a3f6d8d7e012ff5d2537c2",
+        "timestamp": "2026-12-25T14:21:54"
+      },
+      "config": {
+        "n_layers": 4,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "head_dim": 32,
+        "params_total": 1535648,
+        "params_trainable": 1535648
+      },
+      "memory": {
+        "kv_bytes_per_token": 512,
+        "kv_bytes_max_context_windowed": 32768,
+        "kv_bytes_full_alloc_current": 32768,
+        "linear_state_bytes_batch1": 33792,
+        "peak_rss_bytes": 349908992,
+        "weights_mb": 6.14259,
+        "checkpoint_bytes": 6151823
+      },
+      "metrics": {
+        "train_loss_final": 3.14545,
+        "val_loss": 3.63291,
+        "val_best": 3.63291,
+        "val_best_step": 2000,
+        "val_ppl": 37.8227207464893,
+        "val_ppl_reported": 37.8228,
+        "overfit_gap": 0.487464,
+        "val_acc": 28.410200000000003,
+        "val_top5": 47.172599999999996,
+        "val_top10": 56.3864,
+        "val_mrr": 0.3789,
+        "val_mean_rank": 36.719,
+        "val_ece": 0.0213819,
+        "val_brier": 0.818732,
+        "val_bpb": 2.21782,
+        "val_entropy": 3.59307,
+        "ctx_gain": 0.130965,
+        "grad_cosine_mean": 0.0785106,
+        "grad_clipped_fraction": 0.877,
+        "grad_norm_mean": 2.41375,
+        "update_ratio_mean": 0.00221382,
+        "seconds": 942.876,
+        "tokens_processed": 2048000,
+        "steps_per_second": 2.12117,
+        "tokens_per_second": 2172.08,
+        "approx_avg_gflops": 20.0133,
+        "forward_seconds_total": 265.661,
+        "backward_seconds_total": 623.297,
+        "validation_seconds_total": 28.5722
+      }
+    },
+    {
+      "seed": 1235,
+      "metrics_path": "results\\reference_5seeds\\qwen4\\seed_1235\\qwen4_s1235.llmw.metrics.json",
+      "protocol": {
+        "steps": 2000,
+        "steps_run": 2000,
+        "batch_size": 16,
+        "seq_len": 64,
+        "dropout": 0,
+        "max_learning_rate": 0.0003,
+        "warmup_steps": 101,
+        "weight_decay": 0.1,
+        "grad_clip": 1,
+        "eval_batches": 8,
+        "diagnostics_every": 200,
+        "validation_tokens_evaluated": 8064,
+        "threads": 4,
+        "git_commit": "250d7bf5f539a24399a3f6d8d7e012ff5d2537c2",
+        "timestamp": "2026-12-25T14:37:47"
+      },
+      "config": {
+        "n_layers": 4,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "head_dim": 32,
+        "params_total": 1535648,
+        "params_trainable": 1535648
+      },
+      "memory": {
+        "kv_bytes_per_token": 512,
+        "kv_bytes_max_context_windowed": 32768,
+        "kv_bytes_full_alloc_current": 32768,
+        "linear_state_bytes_batch1": 33792,
+        "peak_rss_bytes": 349937664,
+        "weights_mb": 6.14259,
+        "checkpoint_bytes": 6151823
+      },
+      "metrics": {
+        "train_loss_final": 2.98306,
+        "val_loss": 3.60615,
+        "val_best": 3.60615,
+        "val_best_step": 2000,
+        "val_ppl": 36.82400712489453,
+        "val_ppl_reported": 36.8241,
+        "overfit_gap": 0.623093,
+        "val_acc": 28.521800000000002,
+        "val_top5": 47.4206,
+        "val_top10": 56.8824,
+        "val_mrr": 0.380216,
+        "val_mean_rank": 35.5624,
+        "val_ece": 0.0221975,
+        "val_brier": 0.821106,
+        "val_bpb": 2.20148,
+        "val_entropy": 3.54404,
+        "ctx_gain": 0.154314,
+        "grad_cosine_mean": 0.0738628,
+        "grad_clipped_fraction": 0.8765,
+        "grad_norm_mean": 2.4229,
+        "update_ratio_mean": 0.00220565,
+        "seconds": 952.216,
+        "tokens_processed": 2048000,
+        "steps_per_second": 2.10036,
+        "tokens_per_second": 2150.77,
+        "approx_avg_gflops": 19.817,
+        "forward_seconds_total": 271.833,
+        "backward_seconds_total": 626.193,
+        "validation_seconds_total": 28.657
+      }
+    },
+    {
+      "seed": 1236,
+      "metrics_path": "results\\reference_5seeds\\qwen4\\seed_1236\\qwen4_s1236.llmw.metrics.json",
+      "protocol": {
+        "steps": 2000,
+        "steps_run": 2000,
+        "batch_size": 16,
+        "seq_len": 64,
+        "dropout": 0,
+        "max_learning_rate": 0.0003,
+        "warmup_steps": 101,
+        "weight_decay": 0.1,
+        "grad_clip": 1,
+        "eval_batches": 8,
+        "diagnostics_every": 200,
+        "validation_tokens_evaluated": 8064,
+        "threads": 4,
+        "git_commit": "250d7bf5f539a24399a3f6d8d7e012ff5d2537c2",
+        "timestamp": "2026-12-25T14:53:27"
+      },
+      "config": {
+        "n_layers": 4,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "head_dim": 32,
+        "params_total": 1535648,
+        "params_trainable": 1535648
+      },
+      "memory": {
+        "kv_bytes_per_token": 512,
+        "kv_bytes_max_context_windowed": 32768,
+        "kv_bytes_full_alloc_current": 32768,
+        "linear_state_bytes_batch1": 33792,
+        "peak_rss_bytes": 350052352,
+        "weights_mb": 6.14259,
+        "checkpoint_bytes": 6151823
+      },
+      "metrics": {
+        "train_loss_final": 2.89688,
+        "val_loss": 3.6131,
+        "val_best": 3.6131,
+        "val_best_step": 2000,
+        "val_ppl": 37.08082538411718,
+        "val_ppl_reported": 37.081,
+        "overfit_gap": 0.716227,
+        "val_acc": 28.0258,
+        "val_top5": 47.6563,
+        "val_top10": 57.1305,
+        "val_mrr": 0.379111,
+        "val_mean_rank": 36.2333,
+        "val_ece": 0.0262312,
+        "val_brier": 0.822208,
+        "val_bpb": 2.20572,
+        "val_entropy": 3.54787,
+        "ctx_gain": 0.148978,
+        "grad_cosine_mean": 0.0743088,
+        "grad_clipped_fraction": 0.878,
+        "grad_norm_mean": 2.45718,
+        "update_ratio_mean": 0.00220996,
+        "seconds": 938.887,
+        "tokens_processed": 2048000,
+        "steps_per_second": 2.13018,
+        "tokens_per_second": 2181.31,
+        "approx_avg_gflops": 20.0983,
+        "forward_seconds_total": 264.227,
+        "backward_seconds_total": 620.247,
+        "validation_seconds_total": 29.305
+      }
+    },
+    {
+      "seed": 1237,
+      "metrics_path": "results\\reference_5seeds\\qwen4\\seed_1237\\qwen4_s1237.llmw.metrics.json",
+      "protocol": {
+        "steps": 2000,
+        "steps_run": 2000,
+        "batch_size": 16,
+        "seq_len": 64,
+        "dropout": 0,
+        "max_learning_rate": 0.0003,
+        "warmup_steps": 101,
+        "weight_decay": 0.1,
+        "grad_clip": 1,
+        "eval_batches": 8,
+        "diagnostics_every": 200,
+        "validation_tokens_evaluated": 8064,
+        "threads": 4,
+        "git_commit": "250d7bf5f539a24399a3f6d8d7e012ff5d2537c2",
+        "timestamp": "2026-12-25T15:09:52"
+      },
+      "config": {
+        "n_layers": 4,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "head_dim": 32,
+        "params_total": 1535648,
+        "params_trainable": 1535648
+      },
+      "memory": {
+        "kv_bytes_per_token": 512,
+        "kv_bytes_max_context_windowed": 32768,
+        "kv_bytes_full_alloc_current": 32768,
+        "linear_state_bytes_batch1": 33792,
+        "peak_rss_bytes": 349933568,
+        "weights_mb": 6.14259,
+        "checkpoint_bytes": 6151823
+      },
+      "metrics": {
+        "train_loss_final": 3.14819,
+        "val_loss": 3.6273,
+        "val_best": 3.62624,
+        "val_best_step": 1800,
+        "val_ppl": 37.6111293518985,
+        "val_ppl_reported": 37.6112,
+        "overfit_gap": 0.479115,
+        "val_acc": 27.976200000000002,
+        "val_top5": 47.2842,
+        "val_top10": 56.8452,
+        "val_mrr": 0.376077,
+        "val_mean_rank": 35.7698,
+        "val_ece": 0.0246004,
+        "val_brier": 0.823831,
+        "val_bpb": 2.21439,
+        "val_entropy": 3.56703,
+        "ctx_gain": 0.165743,
+        "grad_cosine_mean": 0.0698987,
+        "grad_clipped_fraction": 0.876,
+        "grad_norm_mean": 2.39065,
+        "update_ratio_mean": 0.00220444,
+        "seconds": 985.1,
+        "tokens_processed": 2048000,
+        "steps_per_second": 2.03025,
+        "tokens_per_second": 2078.98,
+        "approx_avg_gflops": 19.1555,
+        "forward_seconds_total": 276.908,
+        "backward_seconds_total": 652.55,
+        "validation_seconds_total": 29.5172
+      }
+    },
+    {
+      "seed": 1238,
+      "metrics_path": "results\\reference_5seeds\\qwen4\\seed_1238\\qwen4_s1238.llmw.metrics.json",
+      "protocol": {
+        "steps": 2000,
+        "steps_run": 2000,
+        "batch_size": 16,
+        "seq_len": 64,
+        "dropout": 0,
+        "max_learning_rate": 0.0003,
+        "warmup_steps": 101,
+        "weight_decay": 0.1,
+        "grad_clip": 1,
+        "eval_batches": 8,
+        "diagnostics_every": 200,
+        "validation_tokens_evaluated": 8064,
+        "threads": 4,
+        "git_commit": "250d7bf5f539a24399a3f6d8d7e012ff5d2537c2",
+        "timestamp": "2026-12-25T15:25:59"
+      },
+      "config": {
+        "n_layers": 4,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "head_dim": 32,
+        "params_total": 1535648,
+        "params_trainable": 1535648
+      },
+      "memory": {
+        "kv_bytes_per_token": 512,
+        "kv_bytes_max_context_windowed": 32768,
+        "kv_bytes_full_alloc_current": 32768,
+        "linear_state_bytes_batch1": 33792,
+        "peak_rss_bytes": 349929472,
+        "weights_mb": 6.14259,
+        "checkpoint_bytes": 6151823
+      },
+      "metrics": {
+        "train_loss_final": 3.07022,
+        "val_loss": 3.61257,
+        "val_best": 3.61257,
+        "val_best_step": 2000,
+        "val_ppl": 37.061177753745554,
+        "val_ppl_reported": 37.0611,
+        "overfit_gap": 0.542351,
+        "val_acc": 28.6086,
+        "val_top5": 47.5074,
+        "val_top10": 56.7832,
+        "val_mrr": 0.38071,
+        "val_mean_rank": 36.0403,
+        "val_ece": 0.0178007,
+        "val_brier": 0.819389,
+        "val_bpb": 2.2054,
+        "val_entropy": 3.56532,
+        "ctx_gain": 0.185414,
+        "grad_cosine_mean": 0.0748366,
+        "grad_clipped_fraction": 0.88,
+        "grad_norm_mean": 2.408,
+        "update_ratio_mean": 0.00222035,
+        "seconds": 965.731,
+        "tokens_processed": 2048000,
+        "steps_per_second": 2.07097,
+        "tokens_per_second": 2120.67,
+        "approx_avg_gflops": 19.5396,
+        "forward_seconds_total": 274.863,
+        "backward_seconds_total": 634.913,
+        "validation_seconds_total": 29.8441
+      }
+    }
+  ],
+  "aggregate": {
+    "val_loss": {
+      "mean": 3.6184060000000002,
+      "std": 0.011201465529117115,
+      "min": 3.60615,
+      "max": 3.63291
+    },
+    "val_ppl": {
+      "mean": 37.27997207222901,
+      "std": 0.4182330862311369,
+      "min": 36.82400712489453,
+      "max": 37.8227207464893
+    },
+    "val_acc": {
+      "mean": 28.308520000000005,
+      "std": 0.2899320472110662,
+      "min": 27.976200000000002,
+      "max": 28.6086
+    },
+    "val_top5": {
+      "mean": 47.40822,
+      "std": 0.18870040275526884,
+      "min": 47.172599999999996,
+      "max": 47.6563
+    },
+    "val_top10": {
+      "mean": 56.80553999999999,
+      "std": 0.2689129933640231,
+      "min": 56.3864,
+      "max": 57.1305
+    },
+    "val_mrr": {
+      "mean": 0.37900280000000003,
+      "std": 0.001800622586773808,
+      "min": 0.376077,
+      "max": 0.38071
+    },
+    "val_ece": {
+      "mean": 0.022442339999999998,
+      "std": 0.003230401854723341,
+      "min": 0.0178007,
+      "max": 0.0262312
+    },
+    "val_brier": {
+      "mean": 0.8210532,
+      "std": 0.0020742501536699844,
+      "min": 0.818732,
+      "max": 0.823831
+    },
+    "val_bpb": {
+      "mean": 2.2089619999999996,
+      "std": 0.006839336225102542,
+      "min": 2.20148,
+      "max": 2.21782
+    },
+    "ctx_gain": {
+      "mean": 0.1570828,
+      "std": 0.02020612203516548,
+      "min": 0.130965,
+      "max": 0.185414
+    },
+    "seconds": {
+      "mean": 956.9620000000001,
+      "std": 18.816800618064722,
+      "min": 938.887,
+      "max": 985.1
+    },
+    "tokens_per_second": {
+      "mean": 2140.7619999999997,
+      "std": 41.670797568561085,
+      "min": 2078.98,
+      "max": 2181.31
+    },
+    "steps_per_second": {
+      "mean": 2.0905859999999996,
+      "std": 0.040693418755371275,
+      "min": 2.03025,
+      "max": 2.13018
+    },
+    "approx_avg_gflops": {
+      "mean": 19.724740000000004,
+      "std": 0.38393907459387333,
+      "min": 19.1555,
+      "max": 20.0983
+    },
+    "grad_cosine_mean": {
+      "mean": 0.07428349999999999,
+      "std": 0.003065060914565975,
+      "min": 0.0698987,
+      "max": 0.0785106
+    },
+    "grad_clipped_fraction": {
+      "mean": 0.8775000000000001,
+      "std": 0.0015811388300841997,
+      "min": 0.876,
+      "max": 0.88
+    },
+    "grad_norm_mean": {
+      "mean": 2.418496,
+      "std": 0.024616748973006246,
+      "min": 2.39065,
+      "max": 2.45718
+    },
+    "update_ratio_mean": {
+      "mean": 0.002210844,
+      "std": 6.480565561739196e-06,
+      "min": 0.00220444,
+      "max": 0.00222035
+    },
+    "overfit_gap": {
+      "mean": 0.56965,
+      "std": 0.10004665336731658,
+      "min": 0.479115,
+      "max": 0.716227
+    },
+    "val_best": {
+      "mean": 3.618194,
+      "std": 0.010999260429683428,
+      "min": 3.60615,
+      "max": 3.63291
+    },
+    "val_best_step": {
+      "mean": 1960.0,
+      "std": 89.44271909999159,
+      "min": 1800.0,
+      "max": 2000.0
+    },
+    "train_loss_final": {
+      "mean": 3.04876,
+      "std": 0.10848944303479487,
+      "min": 2.89688,
+      "max": 3.14819
+    }
+  }
+}

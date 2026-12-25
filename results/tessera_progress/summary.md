@@ -1,6 +1,6 @@
 # Tessera progress
 
-Updated: 2026-12-25 14:05:26
+Updated: 2026-12-25 15:27:48
 
 Primary protocol: TinyShakespeare, vocab 1024, 2000 steps, batch 16, seq 64, dropout 0, eval_batches 8, Release AVX2, 4 threads; seeds 1234-1238.
 Reference (Qwen/Gemma/Tessera) is frozen in `results/reference_5seeds/`.
