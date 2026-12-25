@@ -2073,7 +2073,12 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
 16. `79`: центрировать/нормировать `d_t`, меньший scale/рег `g` (~1 ч).
 17. `69`: отдельные readout-головы (не tied), другие λ (~1–1.5 ч).
 18. `73`-бонусы: окно 32, SGHMC-шум, Armijo, Штифель (~1–2 ч).
-19. Почему `gemma4_wide` хуже gemma3 (+0.123): ablation PLE/shared KV/partial RoPE/per-layer head_dim (~2–3 ч).
+19. Почему `gemma4_wide` хуже gemma3 (+0.123): ablation PLE/shared KV/partial RoPE/per-layer head_dim (~2–3 ч) — **D19 выполнен 25.12.2026** (ветка `mech/100-d19-gemma4-ablation`, коммит `24ff675`; отчёт `results/tessera_progress/100_d19_gemma4_ablation/experiment.md`):
+   - **главная причина — `attn_scale_scalar=1.0` у `gemma4_wide` против `24` (=head_dim, т.е. 1/√d) у `gemma3`**: `attn_scale24` на 5 сидах даёт **3.65246 ± 0.01488**, Δ к базе **−0.05919** (5/5, t=−9.94), закрывает **48 %** разрыва; при `qk_norm` логиты были слишком острыми (√24≈4.9 vs 1.0);
+   - `v_norm_off` (5 сидов): 3.70388 ± 0.01982, Δ −0.00777 (4/5, t=−0.78) — шум (2-сидовый −0.024 не подтвердился); `norm_gemma` −0.0035;
+   - `ple_off` (2 сида): 3.85037 (+0.1346) — PLE полезен; `uniform_hd24` (2 сида): 3.73559 (+0.0198) — per-layer head_dim полезен; `shared_kv_off` −0.0164, `full_rope` −0.0121 (2 сида); `combo3` 3.71782 (+0.002, не аддитивна); `combo_attn_vnorm` 3.65591 (2 сида, хуже attn_scale24);
+   - остаток +0.064 после масштаба — вероятно, бюджетно-нейтральные различия (d=112 vs 128, 10 vs 6 слоёв, head_dim 16/24 vs 64, MQA vs GQA, per-layer FFN, окно 16/5, layer_output_scale, softcap); `layer_scale_off`/`softcap_off`/`uniform_ffn192`/`sliding_off` — только smoke (не гонялись 2000 шагов);
+   - рекомендация: использовать масштаб `1/sqrt(head_dim)` для моделей с `qk_norm`; пересмотреть `gemma4_wide` (и как причину учитывать при переносах/новых пресетах).
 
 #### E. Tier 4 — отложено до смены цели
 
