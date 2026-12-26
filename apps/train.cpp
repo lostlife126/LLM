@@ -53,6 +53,7 @@
 #include "read_file.h"
 #include "data/dataset.h"
 #include "nn/model.h"
+#include "nn/emb_init.h"
 #include "serialize/checkpoint.h"
 #include "tokenizer/bpe.h"
 #include "train/resume.h"
@@ -651,7 +652,8 @@ void write_metrics_json(const std::string& path, const std::string& preset,
                         const llm::train::TrainConfig& train_config,
                         const llm::train::TrainReport& report,
                         const std::string& checkpoint_path,
-                        const RunInfo& run_info) {
+                        const RunInfo& run_info,
+                        const llm::nn::EmbInitStats* emb_init) {
   const int64_t total = model.parameter_count();
   const int64_t trainable = model.trainable_parameter_count();
   int64_t lookup = 0;
@@ -1202,6 +1204,34 @@ void write_metrics_json(const std::string& path, const std::string& preset,
   write_diagnostics_fields(&out, train_stats, "train_", true);
   write_diagnostics_fields(&out, val_stats, "validation_", false);
   out << "  },\n";
+  if (report.ema_enabled) {
+    out << "  \"ema\": {\n";
+    out << "    \"enabled\": true,\n";
+    out << "    \"beta\": ";
+    write_json_number(&out, report.ema_beta);
+    out << ",\n    \"start\": " << report.ema_start << ",\n";
+    out << "    \"updates\": " << report.ema_updates << ",\n";
+    out << "    \"parameter_count\": " << report.ema_parameter_count
+        << ",\n";
+    out << "    \"distance_l2\": ";
+    write_json_number(&out, report.ema_distance_l2);
+    out << ",\n    \"distance_rms\": ";
+    write_json_number(&out, report.ema_distance_rms);
+    out << ",\n    \"distance_rel\": ";
+    write_json_number(&out, report.ema_distance_rel);
+    out << ",\n    \"theta_norm\": ";
+    write_json_number(&out, report.ema_theta_norm);
+    out << ",\n    \"weight_norm\": ";
+    write_json_number(&out, report.ema_weight_norm);
+    out << ",\n    \"val_loss_theta\": ";
+    write_json_number(&out, report.ema_val_loss_theta);
+    out << ",\n    \"val_loss_ema\": ";
+    write_json_number(&out, report.ema_val_loss_ema);
+    out << ",\n    \"val_gain\": ";
+    write_json_number(&out,
+                      report.ema_val_loss_theta - report.ema_val_loss_ema);
+    out << "\n  },\n";
+  }
   out << "  \"validation_history\": [\n";
   for (std::size_t i = 0; i < report.validation_history.size(); ++i) {
     const llm::train::ValidationSummary& v = report.validation_history[i];
@@ -1248,7 +1278,38 @@ void write_metrics_json(const std::string& path, const std::string& preset,
     write_float_array(&out, v.loss_by_quarter);
     out << "}" << (i + 1 < report.validation_history.size() ? "," : "") << "\n";
   }
-  out << "  ]\n";
+  out << "  ]";
+  if (emb_init != nullptr && !emb_init->path.empty()) {
+    out << ",\n";
+    out << "  \"emb_init\": {\n";
+    out << "    \"enabled\": true,\n";
+    out << "    \"path\": \"" << json_escape(emb_init->path) << "\",\n";
+    out << "    \"format\": \"float32_le_rowmajor\",\n";
+    out << "    \"vocab_size\": " << emb_init->vocab_size << ",\n";
+    out << "    \"dim\": " << emb_init->dim << ",\n";
+    out << "    \"zero_rows\": " << emb_init->zero_rows << ",\n";
+    out << "    \"rms\": ";
+    write_json_number(&out, emb_init->rms);
+    out << ",\n    \"rms_file\": ";
+    write_json_number(&out, emb_init->rms_file);
+    out << ",\n    \"blend\": ";
+    write_json_number(&out, emb_init->blend);
+    out << ",\n    \"rms_seed\": ";
+    write_json_number(&out, emb_init->rms_seed);
+    out << ",\n    \"mean_row_norm\": ";
+    write_json_number(&out, emb_init->mean_row_norm);
+    out << ",\n    \"min_row_norm\": ";
+    write_json_number(&out, emb_init->min_row_norm);
+    out << ",\n    \"max_row_norm\": ";
+    write_json_number(&out, emb_init->max_row_norm);
+    out << ",\n    \"cosine_with_seed\": ";
+    write_json_number(&out, emb_init->cosine_with_seed);
+    out << ",\n    \"finite\": " << (emb_init->finite ? "true" : "false")
+        << "\n";
+    out << "  }\n";
+  } else {
+    out << "\n";
+  }
   out << "}\n";
   out.close();
 }
@@ -1309,6 +1370,26 @@ int run_training(int argc, char** argv) {
 
   llm::nn::Model model(config, seed);
 
+  // 70_spectral_ppmi_init: внешняя инициализация token-эмбеддинга.
+  // При непустом LLM_EMB_INIT заменяется token_embedding_ (и lm_head_ при
+  // tie_embeddings=false); остальные параметры остаются от seed. Без env
+  // поведение бит-в-бит baseline.
+  llm::nn::EmbInitStats emb_init;
+  bool emb_init_enabled = false;
+  const char* env_emb_init = std::getenv("LLM_EMB_INIT");
+  if (env_emb_init != nullptr && *env_emb_init != '\0') {
+    llm::nn::apply_emb_init_from_file(&model, env_emb_init, &emb_init);
+    emb_init_enabled = true;
+    std::printf(
+        "инициализация эмбеддинга: path=%s blend=%.3f rms=%.6f "
+        "(file %.6f, seed %.6f) cosine_seed=%.6f row_norm=%.6f "
+        "[%.6f; %.6f] zero_rows=%lld\n",
+        emb_init.path.c_str(), emb_init.blend, emb_init.rms,
+        emb_init.rms_file, emb_init.rms_seed, emb_init.cosine_with_seed,
+        emb_init.mean_row_norm, emb_init.min_row_norm, emb_init.max_row_norm,
+        static_cast<long long>(emb_init.zero_rows));
+  }
+
   llm::train::TrainConfig train_config;
   train_config.steps = steps;
   train_config.batch_size = batch;
@@ -1345,6 +1426,12 @@ int run_training(int argc, char** argv) {
   env_float("LLM_WEIGHT_DECAY", &train_config.weight_decay);
   env_int("LLM_EVAL_BATCHES", &train_config.eval_batches);
   env_int("LLM_WARMUP_STEPS", &train_config.warmup_steps);
+  int64_t ema_flag = 0;
+  env_int("LLM_EMA", &ema_flag);
+  train_config.ema = ema_flag != 0;
+  env_float("LLM_EMA_BETA", &train_config.ema_beta);
+  env_int("LLM_EMA_START", &train_config.ema_start);
+  env_float("LLM_SELF_DISTILL", &train_config.self_distill_weight);
   // Длины токенов в байтах — для bits-per-byte.
   train_config.token_bytes.resize(static_cast<std::size_t>(config.vocab_size));
   for (int32_t id = 0; id < config.vocab_size; ++id) {
@@ -1455,7 +1542,7 @@ int run_training(int argc, char** argv) {
       collect_run_info(argc, argv, corpus_path, vocab_path, config);
   write_metrics_json(metrics_path, preset, config, model, dataset,
                      train_config, report, train_config.checkpoint_path,
-                     run_info);
+                     run_info, emb_init_enabled ? &emb_init : nullptr);
   std::printf("метрики: %s\n", metrics_path.c_str());
   std::printf("история шагов: %s\n", history_path.c_str());
   std::printf("история валидации: %s\n", validation_path.c_str());

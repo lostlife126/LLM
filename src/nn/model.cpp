@@ -222,6 +222,24 @@ void Linear::merge_lora() {
   has_lora_ = false;
 }
 
+std::vector<float> Linear::weight_values() const {
+  const Tensor dense = weight_.value().contiguous();
+  const float* data = dense.data();
+  return std::vector<float>(data, data + dense.numel());
+}
+
+void Linear::set_weight_values(const std::vector<float>& values) {
+  Tensor& weight = weight_.value();
+  LLM_CHECK_MSG(weight.defined(), "linear.weight не инициализирован");
+  LLM_CHECK_MSG(static_cast<int64_t>(values.size()) == weight.numel(),
+                "размер веса linear не совпадает: " << values.size() << " != "
+                                                    << weight.numel());
+  float* data = weight.data();
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    data[i] = values[i];
+  }
+}
+
 void Linear::collect(const std::string& prefix,
                      std::vector<NamedParameter>* out) {
   NamedParameter parameter;
@@ -2207,6 +2225,63 @@ Model::Model(const ModelConfig& config, uint64_t seed) : config_(config) {
   if (!config.tie_embeddings) {
     lm_head_ = Linear(config.d_model, config.vocab_size, config.init_std, &rng);
   }
+}
+
+std::vector<float> Model::token_embedding_values() const {
+  const Tensor dense = token_embedding_.value().contiguous();
+  const float* data = dense.data();
+  return std::vector<float>(data, data + dense.numel());
+}
+
+void Model::set_token_embedding_values(const std::vector<float>& values) {
+  Tensor& table = token_embedding_.value();
+  LLM_CHECK_MSG(table.defined(), "token_embedding не инициализирован");
+  LLM_CHECK_MSG(static_cast<int64_t>(values.size()) == table.numel(),
+                "размер таблицы token_embedding не совпадает: " << values.size()
+                                                                 << " != "
+                                                                 << table.numel());
+  float* data = table.data();
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    data[i] = values[i];
+  }
+}
+
+std::vector<float> Model::lm_head_values() const {
+  LLM_CHECK_MSG(!config_.tie_embeddings,
+                "lm_head отсутствует при tie_embeddings=true");
+  const std::vector<float> weight = lm_head_.weight_values();
+  const int64_t vocab = config_.vocab_size;
+  const int64_t d_model = config_.d_model;
+  LLM_CHECK_EQ(static_cast<int64_t>(weight.size()), vocab * d_model);
+  // Вес Linear(d_model, vocab) хранится как (d_model x vocab): столбец v —
+  // это табличный вектор токена v. Возвращаем таблицу (vocab x d_model).
+  std::vector<float> table(static_cast<std::size_t>(vocab * d_model));
+  for (int64_t v = 0; v < vocab; ++v) {
+    for (int64_t i = 0; i < d_model; ++i) {
+      table[static_cast<std::size_t>(v * d_model + i)] =
+          weight[static_cast<std::size_t>(i * vocab + v)];
+    }
+  }
+  return table;
+}
+
+void Model::set_lm_head_values(const std::vector<float>& values) {
+  LLM_CHECK_MSG(!config_.tie_embeddings,
+                "lm_head отсутствует при tie_embeddings=true");
+  const int64_t vocab = config_.vocab_size;
+  const int64_t d_model = config_.d_model;
+  LLM_CHECK_MSG(static_cast<int64_t>(values.size()) == vocab * d_model,
+                "размер таблицы lm_head не совпадает: " << values.size()
+                                                         << " != "
+                                                         << vocab * d_model);
+  std::vector<float> weight(static_cast<std::size_t>(vocab * d_model));
+  for (int64_t v = 0; v < vocab; ++v) {
+    for (int64_t i = 0; i < d_model; ++i) {
+      weight[static_cast<std::size_t>(i * vocab + v)] =
+          values[static_cast<std::size_t>(v * d_model + i)];
+    }
+  }
+  lm_head_.set_weight_values(weight);
 }
 
 Var Model::token_embeddings(const std::vector<int32_t>& ids) const {
