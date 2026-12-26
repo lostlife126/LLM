@@ -1,0 +1,12 @@
+{
+  "source": "results\\tessera_progress\\93_gemma4_moe_transfer\\emb_init_ppmi_r112.bin",
+  "source_rms": 0.019999999999969355,
+  "output": "results\\tessera_progress\\106_quick_tails\\emb_init_ppmi_r112_rms04.bin",
+  "scale": 2.0,
+  "output_rms": 0.03999999999993871,
+  "size_bytes": 458752,
+  "vocab": 1024,
+  "dim": 112,
+  "zero_rows": 217,
+  "note": "linear rescale x2 of 93_gemma4_moe_transfer/emb_init_ppmi_r112.bin (PPMI W=8,k=1,p=0.5,rank=112,train-only) to match gemma4_wide init RMS 0.04"
+}
