@@ -1,0 +1,793 @@
+{
+  "experiments": {
+    "105_c8_ctrl_s1024": {
+      "meta": {
+        "id": "105_c8_ctrl_s1024",
+        "preset": "tessera_4l_wide_hd64:max_seq_len=1024",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "main",
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 125,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 4,
+        "protocol": "TinyShakespeare vocab=1024 steps=125 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=4 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=1024 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.75531,
+          "best_val_loss": 4.75531,
+          "val_acc": 0.153898,
+          "val_top5": 0.303122,
+          "val_mrr": 0.233438,
+          "bpb": 2.87615,
+          "ctx_gain": -0.00835000000000008,
+          "loss_by_quarter": [
+            4.76952,
+            4.74323,
+            4.73072,
+            4.77787
+          ],
+          "sec": 1232.41,
+          "step_p50": 8.83245,
+          "tok_s": 1661.78,
+          "peak_rss_mb": 3445.890625,
+          "params": 1536132,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=1024 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.74805,
+          "best_val_loss": 4.74805,
+          "val_acc": 0.157838,
+          "val_top5": 0.294141,
+          "val_mrr": 0.234169,
+          "bpb": 2.87176,
+          "ctx_gain": 0.00370999999999988,
+          "loss_by_quarter": [
+            4.76924,
+            4.73502,
+            4.72247,
+            4.76553
+          ],
+          "sec": 1035.46,
+          "step_p50": 7.81259,
+          "tok_s": 1977.86,
+          "peak_rss_mb": 3446.31640625,
+          "params": 1536132,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.75168,
+          "std": 0.005133595231414052,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.75168,
+          "std": 0.005133595231414052,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.155868,
+          "std": 0.0027860007178749963,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.2986315,
+          "std": 0.006350526001836395,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.2338035,
+          "std": 0.0005168950570473532,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.873955,
+          "std": 0.0031041987694088685,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.0023200000000000998,
+          "std": 0.008527707781109735,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1133.935,
+          "std": 139.26468055469056,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 8.32252,
+          "std": 0.7211499218609121,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1819.82,
+          "std": 223.5023113974439,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 3446.103515625,
+          "std": 0.3010728091770847,
+          "n": 2
+        }
+      }
+    },
+    "105_c8_77_s1024": {
+      "meta": {
+        "id": "105_c8_77_s1024",
+        "preset": "tessera_4l_pure_gdn:max_seq_len=1024",
+        "base": "tessera_4l_pure_gdn",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/77-pure-ssm-stack",
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 125,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 4,
+        "protocol": "TinyShakespeare vocab=1024 steps=125 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=4 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.42178,
+          "best_val_loss": 4.42178,
+          "val_acc": 0.20201,
+          "val_top5": 0.379277,
+          "val_mrr": 0.293238,
+          "bpb": 2.67442,
+          "ctx_gain": -0.032719999999999416,
+          "loss_by_quarter": [
+            4.42672,
+            4.40773,
+            4.39337,
+            4.45944
+          ],
+          "sec": 601.447,
+          "step_p50": 4.53254,
+          "tok_s": 3405.12,
+          "peak_rss_mb": 1833.00390625,
+          "params": 1535696,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.4019,
+          "best_val_loss": 4.4019,
+          "val_acc": 0.199475,
+          "val_top5": 0.381476,
+          "val_mrr": 0.294218,
+          "bpb": 2.6624,
+          "ctx_gain": -0.03114000000000061,
+          "loss_by_quarter": [
+            4.40551,
+            4.39557,
+            4.37002,
+            4.43665
+          ],
+          "sec": 558.124,
+          "step_p50": 4.13513,
+          "tok_s": 3669.43,
+          "peak_rss_mb": 1833.01171875,
+          "params": 1535696,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.41184,
+          "std": 0.014057282809988336,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.41184,
+          "std": 0.014057282809988336,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.2007425,
+          "std": 0.001792515690307885,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.3803765,
+          "std": 0.0015549278118292226,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.293728,
+          "std": 0.000692964645562803,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.6684099999999997,
+          "std": 0.008499423509862401,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.031930000000000014,
+          "std": 0.0011172287142738999,
+          "n": 2
+        },
+        "sec": {
+          "mean": 579.7855,
+          "std": 30.633987081344785,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 4.3338350000000005,
+          "std": 0.28101130591134577,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 3537.2749999999996,
+          "std": 186.89539333541632,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 1833.0078125,
+          "std": 0.005524271728019903,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.3398400000000006,
+          "per_seed": {
+            "1234": -0.33352999999999966,
+            "1235": -0.34614999999999974
+          }
+        },
+        "bpb": {
+          "mean": -0.2055450000000003,
+          "per_seed": {
+            "1234": -0.20172999999999996,
+            "1235": -0.2093600000000002
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.029609999999999914,
+          "per_seed": {
+            "1234": -0.024369999999999337,
+            "1235": -0.03485000000000049
+          }
+        },
+        "val_acc": {
+          "mean": 0.044874499999999984,
+          "per_seed": {
+            "1234": 0.04811199999999999,
+            "1235": 0.04163700000000001
+          }
+        },
+        "val_top5": {
+          "mean": 0.08174500000000001,
+          "per_seed": {
+            "1234": 0.07615499999999997,
+            "1235": 0.087335
+          }
+        },
+        "val_mrr": {
+          "mean": 0.05992449999999999,
+          "per_seed": {
+            "1234": 0.05979999999999999,
+            "1235": 0.06004899999999999
+          }
+        }
+      }
+    },
+    "105_c8_31_s1024": {
+      "meta": {
+        "id": "105_c8_31_s1024",
+        "preset": "tessera_wide_hybrid:max_seq_len=1024",
+        "base": "tessera_wide_hybrid",
+        "parent": "31_budget_wide_hybrid",
+        "branch": "main",
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 125,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 4,
+        "protocol": "TinyShakespeare vocab=1024 steps=125 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=4 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.45773,
+          "best_val_loss": 4.45773,
+          "val_acc": 0.197397,
+          "val_top5": 0.371976,
+          "val_mrr": 0.288503,
+          "bpb": 2.69616,
+          "ctx_gain": -0.035840000000000316,
+          "loss_by_quarter": [
+            4.45557,
+            4.4544,
+            4.42967,
+            4.49141
+          ],
+          "sec": 1151.26,
+          "step_p50": 8.48483,
+          "tok_s": 1778.92,
+          "peak_rss_mb": 3395.48828125,
+          "params": 1534712,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=1024",
+          "seq_len": 1024,
+          "steps": 125,
+          "warmup_steps": 7,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32736,
+          "val_batches": 2,
+          "val_loss": 4.43374,
+          "best_val_loss": 4.43374,
+          "val_acc": 0.194923,
+          "val_top5": 0.370784,
+          "val_mrr": 0.287095,
+          "bpb": 2.68165,
+          "ctx_gain": -0.03237000000000023,
+          "loss_by_quarter": [
+            4.44041,
+            4.42238,
+            4.39953,
+            4.47278
+          ],
+          "sec": 941.297,
+          "step_p50": 6.9381,
+          "tok_s": 2175.72,
+          "peak_rss_mb": 3387.55859375,
+          "params": 1534712,
+          "threads": 4,
+          "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+          "val_history_steps": [
+            125
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.445735,
+          "std": 0.016963491680664928,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.445735,
+          "std": 0.016963491680664928,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.19616,
+          "std": 0.0017493821766555017,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.37138,
+          "std": 0.000842871283174344,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.287799,
+          "std": 0.0009956063479106734,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.688905,
+          "std": 0.010260119395016821,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.034105000000000274,
+          "std": 0.0024536605307173796,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1046.2785,
+          "std": 148.46626109827105,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 7.7114650000000005,
+          "std": 1.0937032716646689,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1977.32,
+          "std": 280.57997077482185,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 3391.5234375,
+          "std": 5.607135803940201,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.30594500000000036,
+          "per_seed": {
+            "1234": -0.29757999999999996,
+            "1235": -0.31430999999999987
+          }
+        },
+        "bpb": {
+          "mean": -0.18504999999999994,
+          "per_seed": {
+            "1234": -0.1799900000000001,
+            "1235": -0.19011000000000022
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.031785000000000174,
+          "per_seed": {
+            "1234": -0.027490000000000236,
+            "1235": -0.03608000000000011
+          }
+        },
+        "val_acc": {
+          "mean": 0.040291999999999994,
+          "per_seed": {
+            "1234": 0.04349899999999998,
+            "1235": 0.03708500000000001
+          }
+        },
+        "val_top5": {
+          "mean": 0.0727485,
+          "per_seed": {
+            "1234": 0.06885399999999997,
+            "1235": 0.07664300000000002
+          }
+        },
+        "val_mrr": {
+          "mean": 0.05399550000000003,
+          "per_seed": {
+            "1234": 0.055065,
+            "1235": 0.052926
+          }
+        }
+      }
+    }
+  },
+  "protocol": {
+    "105_c8_ctrl_s1024": {
+      "1234": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_4l_wide_hd64:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=1024 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      "1235": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_4l_wide_hd64:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=1024 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      }
+    },
+    "105_c8_77_s1024": {
+      "1234": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_4l_pure_gdn:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696"
+      },
+      "1235": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_4l_pure_gdn:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696"
+      }
+    },
+    "105_c8_31_s1024": {
+      "1234": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_wide_hybrid:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712"
+      },
+      "1235": {
+        "steps": 125,
+        "steps_run": 125,
+        "seq_len": 1024,
+        "batch_size": 16,
+        "dropout": 0,
+        "lr": 0.0007,
+        "warmup_steps": 7,
+        "weight_decay": 0.1,
+        "grad_clip": 5,
+        "eval_batches": 8,
+        "val_tokens_evaluated": 32736,
+        "threads_env": 4,
+        "threads_run": 4,
+        "max_seq_len_cfg": 1024,
+        "git_commit": "68de260e0693164ac19c76c9eef8bf999ab7edc4",
+        "preset": "tessera_wide_hybrid:max_seq_len=1024",
+        "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=1024 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712"
+      }
+    }
+  },
+  "trend": {
+    "77": [
+      {
+        "seq": 256,
+        "exp": "105_c8_77_s256",
+        "val_loss_mean": 3.641725,
+        "ctrl_val_loss_mean": 3.757785,
+        "delta_mean": -0.11606000000000005,
+        "delta_per_seed": {
+          "1234": -0.10115000000000007,
+          "1235": -0.13097000000000003
+        },
+        "bpb_mean": 2.20282,
+        "ctrl_bpb_mean": 2.2730249999999996,
+        "val_acc_mean": 0.272748,
+        "val_top5_mean": 0.47855349999999997,
+        "ctx_gain_mean": -0.04544999999999999,
+        "sec_mean": 979.1505
+      },
+      {
+        "seq": 512,
+        "exp": "105_c8_77_s512",
+        "val_loss_mean": 4.013895,
+        "ctrl_val_loss_mean": 4.300800000000001,
+        "delta_mean": -0.28690500000000085,
+        "delta_per_seed": {
+          "1234": -0.2583599999999997,
+          "1235": -0.31545000000000023
+        },
+        "bpb_mean": 2.442215,
+        "ctrl_bpb_mean": 2.61678,
+        "val_acc_mean": 0.229122,
+        "val_top5_mean": 0.4251715,
+        "ctx_gain_mean": -0.03125500000000003,
+        "sec_mean": 1439.4
+      },
+      {
+        "seq": 1024,
+        "exp": "105_c8_77_s1024",
+        "val_loss_mean": 4.41184,
+        "ctrl_val_loss_mean": 4.75168,
+        "delta_mean": -0.3398400000000006,
+        "delta_per_seed": {
+          "1234": -0.33352999999999966,
+          "1235": -0.34614999999999974
+        },
+        "bpb_mean": 2.6684099999999997,
+        "ctrl_bpb_mean": 2.873955,
+        "val_acc_mean": 0.2007425,
+        "val_top5_mean": 0.3803765,
+        "ctx_gain_mean": -0.031930000000000014,
+        "sec_mean": 579.7855
+      }
+    ],
+    "31": [
+      {
+        "seq": 256,
+        "exp": "105_c8_31_s256",
+        "val_loss_mean": 3.64009,
+        "ctrl_val_loss_mean": 3.757785,
+        "delta_mean": -0.11769500000000033,
+        "delta_per_seed": {
+          "1234": -0.10517999999999983,
+          "1235": -0.13020999999999994
+        },
+        "bpb_mean": 2.20183,
+        "ctrl_bpb_mean": 2.2730249999999996,
+        "val_acc_mean": 0.276103,
+        "val_top5_mean": 0.48114250000000003,
+        "ctx_gain_mean": -0.0649900000000001,
+        "sec_mean": 1110.395
+      },
+      {
+        "seq": 512,
+        "exp": "105_c8_31_s512",
+        "val_loss_mean": 4.018095000000001,
+        "ctrl_val_loss_mean": 4.300800000000001,
+        "delta_mean": -0.282705,
+        "delta_per_seed": {
+          "1234": -0.25298,
+          "1235": -0.31243
+        },
+        "bpb_mean": 2.44477,
+        "ctrl_bpb_mean": 2.61678,
+        "val_acc_mean": 0.230883,
+        "val_top5_mean": 0.42211350000000003,
+        "ctx_gain_mean": -0.016840000000000188,
+        "sec_mean": 2447.5699999999997
+      },
+      {
+        "seq": 1024,
+        "exp": "105_c8_31_s1024",
+        "val_loss_mean": 4.445735,
+        "ctrl_val_loss_mean": 4.75168,
+        "delta_mean": -0.30594500000000036,
+        "delta_per_seed": {
+          "1234": -0.29757999999999996,
+          "1235": -0.31430999999999987
+        },
+        "bpb_mean": 2.688905,
+        "ctrl_bpb_mean": 2.873955,
+        "val_acc_mean": 0.19616,
+        "val_top5_mean": 0.37138,
+        "ctx_gain_mean": -0.034105000000000274,
+        "sec_mean": 1046.2785
+      }
+    ]
+  }
+}
