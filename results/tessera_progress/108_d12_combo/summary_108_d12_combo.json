@@ -1,0 +1,43 @@
+{
+  "id": "108_d12_combo_b997_sd01",
+  "config": {
+    "preset": "tessera_4l_wide_hd64",
+    "params": 1536132,
+    "parent": "103_tail_ema_rms2_lr1e-3",
+    "seeds": [1234, 1235, 1236, 1237, 1238],
+    "steps": 2000,
+    "batch": 16,
+    "seq_len": 64,
+    "dropout": 0.0,
+    "lr": 0.001,
+    "grad_clip": 5.0,
+    "weight_decay": 0.1,
+    "eval_batches": 8,
+    "threads": 4,
+    "emb_init": "results/tessera_progress/94_a1_ppmi_sweep/emb_init_rms2.bin",
+    "ema_beta": 0.997,
+    "ema_start": 0,
+    "self_distill_weight": 0.1,
+    "self_distill_temp": 1.0
+  },
+  "per_seed": [
+    {"seed": 1234, "val": 3.31862, "fullval": 3.43669105, "acc": 0.295567274, "top5": 0.507102251, "bpb": 2.1058321, "train_seconds": 644.04},
+    {"seed": 1235, "val": 3.30646, "fullval": 3.4487927, "acc": 0.297077924, "top5": 0.508139431, "bpb": 2.11324739, "train_seconds": 621.187},
+    {"seed": 1236, "val": 3.31586, "fullval": 3.42714143, "acc": 0.297077924, "top5": 0.507192433, "bpb": 2.09998059, "train_seconds": 707.578},
+    {"seed": 1237, "val": 3.31206, "fullval": 3.4366014, "acc": 0.298566014, "top5": 0.507846296, "bpb": 2.10577726, "train_seconds": 647.625},
+    {"seed": 1238, "val": 3.31664, "fullval": 3.44757962, "acc": 0.297438681, "top5": 0.506493509, "bpb": 2.11250401, "train_seconds": 605.817}
+  ],
+  "summary": {
+    "val_mean": 3.313928,
+    "val_std": 0.00480528,
+    "fullval_mean": 3.43936124,
+    "fullval_std": 0.00895216,
+    "delta_val_vs_103": -0.009462,
+    "delta_fullval_vs_103": -0.00858876,
+    "delta_val_vs_b997": -0.006932,
+    "delta_fullval_vs_b997": -0.00408876,
+    "delta_val_vs_sd01": -0.002012,
+    "delta_fullval_vs_sd01": -0.00685876
+  },
+  "verdict": "new champion; combo improves both val and fullval vs 103; val 5/5 seeds better"
+}
