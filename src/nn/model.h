@@ -105,6 +105,11 @@ class Linear {
   // как будто адаптера и не было.
   void merge_lora();
 
+  // 96_a1: чтение/замена значений веса (in_features x out_features,
+  // row-major) без доступа к графу Var. Нужно внешней инициализации lm_head.
+  std::vector<float> weight_values() const;
+  void set_weight_values(const std::vector<float>& values);
+
  private:
   autograd::Var weight_;
   autograd::Var bias_;
@@ -505,6 +510,18 @@ class Model {
   // Обновляет aux-loss-free balance bias всех MoE-слоёв по статистике
   // последнего forward (шаг обучения).
   void update_moe_balance_bias();
+
+  // 70_spectral_ppmi_init: чтение/замена значений tied token_embedding_
+  // (vocab x d_model; внешняя инициализация загружается после конструктора).
+  std::vector<float> token_embedding_values() const;
+  void set_token_embedding_values(const std::vector<float>& values);
+
+  // 96_a1: доступ к выходной матрице untied-модели (lm_head_) в той же
+  // ориентации, что и token_embedding_: vocab x d_model row-major. Внутри
+  // Linear(d_model, vocab) вес хранится транспонированным (d_model x vocab),
+  // преобразование делает сам Model.
+  std::vector<float> lm_head_values() const;
+  void set_lm_head_values(const std::vector<float>& values);
 
  private:
   // Входные эмбеддинги и tied-логиты: при embedding_rank > 0 используют

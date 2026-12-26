@@ -80,6 +80,18 @@ struct TrainConfig {
   // иначе «возобновление работает» пришлось бы принимать на веру.
   int64_t stop_at_step = 0;
 
+  // Поляк-Руперт EMA весов: θ̄ ← β_t·θ̄ + (1−β_t)·θ.
+  // Выключено по умолчанию: при false обучение и артефакты не меняются.
+  // β_t = min(beta, 1 − 1/(t+1)), где t — номер обновления EMA (с нуля):
+  // ранний warmup даёт точное среднее итератов, затем экспоненциальное окно.
+  bool ema = false;
+  float ema_beta = 0.999f;
+  // Номер шага (0-based), с которого ведётся EMA. При start=0 θ̄ стартует с θ_0.
+  int64_t ema_start = 0;
+  // Вес KL(p_θ ‖ p_θ̄) (self-distillation). 0 — выключено. В этой ветке
+  // механизм не реализован; ненулевое значение отклоняется явной ошибкой.
+  float self_distill_weight = 0.0f;
+
   uint64_t seed = 1234;
   bool verbose = true;
 
@@ -232,6 +244,20 @@ struct TrainReport {
   // Снимок внутренностей модели на последней диагностике.
   nn::ForwardStats final_stats;
 
+  // Диагностика EMA (Поляк-Руперт). При выключенном механизме нули.
+  bool ema_enabled = false;
+  float ema_beta = 0.0f;
+  int64_t ema_start = 0;
+  int64_t ema_updates = 0;
+  double ema_distance_l2 = 0.0;
+  double ema_distance_rms = 0.0;
+  double ema_distance_rel = 0.0;
+  double ema_theta_norm = 0.0;
+  double ema_weight_norm = 0.0;
+  float ema_val_loss_theta = 0.0f;
+  float ema_val_loss_ema = 0.0f;
+  int64_t ema_parameter_count = 0;
+
   // Расширенная сводка для сравнения архитектур (Tessera metrics).
   nn::ForwardStats final_train_stats;
   nn::ForwardStats final_validation_stats;
@@ -259,6 +285,10 @@ struct TrainReport {
 
   double seconds = 0.0;
 };
+
+// Коэффициент EMA на t-м обновлении (t = 0, 1, ...):
+// min(beta, 1 - 1/(t+1)); без деления на ноль и с точным ранним warmup.
+float ema_decay_at(float beta, int64_t update_index);
 
 // Средние потери на проверочной части, по фиксированным неперекрывающимся
 // окнам: сравнение прогонов должно идти на одних и тех же данных.

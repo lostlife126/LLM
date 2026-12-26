@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -244,6 +245,70 @@ void snapshot_weights(const std::vector<nn::NamedParameter>& parameters,
 }
 
 // Считает для групп/слоёв нормы весов, относительное изменение и update ratio.
+// --- EMA весов (Поляк-Руперт) ---
+
+// θ̄ ← β·θ̄ + (1−β)·θ по всем обучаемым параметрам.
+void ema_update_weights(const std::vector<nn::NamedParameter>& params,
+                        std::vector<Tensor>* ema, float beta) {
+  LLM_CHECK_EQ(ema->size(), params.size());
+  const float keep = beta;
+  const float take = 1.0f - beta;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const Tensor current = params[i].value->value().contiguous();
+    Tensor& target = (*ema)[i];
+    const float* src = current.data();
+    float* dst = target.data();
+    const int64_t count = current.numel();
+    for (int64_t e = 0; e < count; ++e) {
+      dst[e] = keep * dst[e] + take * src[e];
+    }
+  }
+}
+
+// Записать веса из src в обучаемые параметры модели (in-place).
+void ema_copy_weights(const std::vector<nn::NamedParameter>& params,
+                      const std::vector<Tensor>& src) {
+  LLM_CHECK_EQ(src.size(), params.size());
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    Tensor target = params[i].value->value();
+    const Tensor value = src[i].contiguous();
+    LLM_CHECK_EQ(target.numel(), value.numel());
+    std::memcpy(target.data(), value.data(),
+                static_cast<std::size_t>(value.numel()) * sizeof(float));
+  }
+}
+
+// ||θ̄ − θ||_2, RMS, ||θ̄||_2, ||θ||_2.
+void ema_distance_stats(const std::vector<nn::NamedParameter>& params,
+                        const std::vector<Tensor>& ema, double* diff_l2,
+                        double* diff_rms, double* ema_norm, double* theta_norm,
+                        int64_t* total_count) {
+  double diff_sq = 0.0;
+  double ema_sq = 0.0;
+  double theta_sq = 0.0;
+  int64_t total = 0;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const Tensor current = params[i].value->value().contiguous();
+    const Tensor averaged = ema[i].contiguous();
+    const float* c = current.data();
+    const float* e = averaged.data();
+    const int64_t count = current.numel();
+    for (int64_t k = 0; k < count; ++k) {
+      const double delta = static_cast<double>(e[k]) -
+                           static_cast<double>(c[k]);
+      diff_sq += delta * delta;
+      ema_sq += static_cast<double>(e[k]) * e[k];
+      theta_sq += static_cast<double>(c[k]) * c[k];
+    }
+    total += count;
+  }
+  *diff_l2 = std::sqrt(diff_sq);
+  *diff_rms = total > 0 ? std::sqrt(diff_sq / static_cast<double>(total)) : 0.0;
+  *ema_norm = std::sqrt(ema_sq);
+  *theta_norm = std::sqrt(theta_sq);
+  *total_count = total;
+}
+
 void build_group_and_layer_stats(
     const std::vector<nn::NamedParameter>& params,
     const std::vector<ParamInfo>& info, int64_t group_count,
@@ -919,9 +984,28 @@ ValidationSummary evaluate_detailed(
   return summary;
 }
 
+float ema_decay_at(float beta, int64_t update_index) {
+  LLM_CHECK_MSG(update_index >= 0, "отрицательный индекс обновления EMA");
+  const double warmup =
+      1.0 - 1.0 / static_cast<double>(update_index + 1);
+  const double result =
+      beta < warmup ? static_cast<double>(beta) : warmup;
+  return static_cast<float>(result);
+}
+
 TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
                   const TrainConfig& config) {
   LLM_CHECK(model != nullptr);
+  LLM_CHECK_MSG(!config.ema || config.self_distill_weight == 0.0f,
+                "self-distill (KL p_theta || p_ema) в этой ветке не "
+                "реализован; LLM_SELF_DISTILL должен быть 0");
+  LLM_CHECK_MSG(!config.ema || (config.ema_beta >= 0.0f &&
+                                config.ema_beta < 1.0f),
+                "EMA: beta должна быть в [0, 1) (1 дало бы замороженный "
+                "инициализационный вес); получено "
+                    << config.ema_beta);
+  LLM_CHECK_MSG(!config.ema || config.ema_start >= 0,
+                "EMA: ema_start не может быть отрицательным");
   const int64_t seq =
       config.seq_len > 0 ? config.seq_len : model->config().max_seq_len;
   LLM_CHECK_LE(seq, model->config().max_seq_len);
@@ -951,6 +1035,10 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   // «примерно», а по построению, и хранить состояние генератора не нужно.
   int64_t start_step = 0;
   if (!config.resume_path.empty() && resume_exists(config.resume_path)) {
+    LLM_CHECK_MSG(!config.ema,
+                  "EMA (Поляк-Руперт) несовместим с resume: снимок *.resume "
+                  "не хранит усреднённые веса θ̄; запускайте без resume "
+                  "или с выключенным EMA");
     const ResumeState state =
         load_resume(config.resume_path, model, &optimizer);
     start_step = state.step;
@@ -999,6 +1087,14 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   build_param_info(params, layer_count, group_count, &param_info);
   std::vector<Tensor> initial_weights;
   snapshot_weights(params, &initial_weights);
+  // EMA весов: θ̄ инициализируется θ_0; при выключенном механизме пусто.
+  std::vector<Tensor> ema_weights;
+  bool ema_initialized = false;
+  int64_t ema_updates = 0;
+  if (config.ema) {
+    snapshot_weights(params, &ema_weights);
+    ema_initialized = true;
+  }
   std::vector<double> group_grad_sums(static_cast<std::size_t>(group_count), 0.0);
   std::vector<double> group_grad_max_sq(static_cast<std::size_t>(group_count), 0.0);
   std::vector<double> last_group_grad_sq(static_cast<std::size_t>(group_count), 0.0);
@@ -1110,6 +1206,11 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     const float learning_rate = learning_rate_at(schedule, step);
     optimizer.step(learning_rate);
     model->update_moe_balance_bias();
+    if (config.ema && ema_initialized && step >= config.ema_start) {
+      const float beta_t = ema_decay_at(config.ema_beta, ema_updates);
+      ema_update_weights(params, &ema_weights, beta_t);
+      ++ema_updates;
+    }
     const double optimizer_seconds = seconds_since(optimize_start);
     const double step_seconds = seconds_since(step_start);
 
@@ -1243,6 +1344,76 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
       state.best_step = report.best_step;
       save_resume(config.resume_path, model, optimizer, state);
       checkpoint_total += seconds_since(save_start);
+    }
+  }
+
+  if (config.ema) {
+    report.ema_enabled = true;
+    report.ema_beta = config.ema_beta;
+    report.ema_start = config.ema_start;
+    report.ema_updates = ema_updates;
+    ema_distance_stats(params, ema_weights, &report.ema_distance_l2,
+                       &report.ema_distance_rms, &report.ema_weight_norm,
+                       &report.ema_theta_norm, &report.ema_parameter_count);
+    report.ema_distance_rel =
+        report.ema_theta_norm > 0.0
+            ? report.ema_distance_l2 / report.ema_theta_norm
+            : 0.0;
+    if (!report.validation_history.empty()) {
+      report.ema_val_loss_theta = report.validation_history.back().loss;
+    }
+    // Финальная оценка и чекпоинт — на усреднённых весах θ̄.
+    ema_copy_weights(params, ema_weights);
+    if (config.eval_batches != 0 &&
+        dataset.validation_batch_count(config.batch_size, seq) > 0) {
+      const Clock::time_point eval_start = Clock::now();
+      ValidationSummary summary = evaluate_detailed(
+          model, dataset, config.batch_size, seq, config.eval_batches,
+          config.token_bytes);
+      const double evaluation_seconds = seconds_since(eval_start);
+      validation_total += evaluation_seconds;
+      summary.seconds = evaluation_seconds;
+      summary.elapsed_seconds = seconds_since(start_time);
+      summary.step = stop_step;
+      if (!report.validation_history.empty() &&
+          report.validation_history.back().step == stop_step) {
+        report.validation_history.back() = summary;
+      } else {
+        report.validation_history.push_back(summary);
+      }
+      report.final_validation_loss = summary.loss;
+      report.final_validation_stats = summary.stats;
+      report.has_validation_stats = true;
+      report.final_validation_accuracy = summary.stats.top1_accuracy;
+      report.final_validation_prediction_entropy =
+          summary.stats.prediction_entropy;
+      report.final_validation_log_z = summary.stats.log_z;
+      report.final_accuracy = summary.stats.top1_accuracy;
+      report.final_prediction_entropy = summary.stats.prediction_entropy;
+      report.final_stats = summary.stats;
+      report.ema_val_loss_ema = summary.loss;
+      if (report.best_step == 0 ||
+          summary.loss < report.best_validation_loss) {
+        report.best_validation_loss = summary.loss;
+        report.best_step = stop_step;
+      }
+    }
+    if (!config.checkpoint_path.empty()) {
+      const Clock::time_point save_start = Clock::now();
+      serialize::save_checkpoint(config.checkpoint_path, model, stop_step);
+      checkpoint_total += seconds_since(save_start);
+    }
+    if (config.verbose) {
+      std::printf(
+          "\nema: beta=%.6f start=%lld updates=%lld dist_l2=%.6f "
+          "dist_rms=%.6e rel=%.6e val_theta=%.4f val_ema=%.4f\n",
+          static_cast<double>(config.ema_beta),
+          static_cast<long long>(config.ema_start),
+          static_cast<long long>(ema_updates), report.ema_distance_l2,
+          report.ema_distance_rms, report.ema_distance_rel,
+          static_cast<double>(report.ema_val_loss_theta),
+          static_cast<double>(report.ema_val_loss_ema));
+      std::fflush(stdout);
     }
   }
 

@@ -64,6 +64,7 @@ add_library(llm_core
   src/ops/reduce.cpp
   src/nn/config.cpp
   src/nn/dropout.cpp
+  src/nn/emb_init.cpp
   src/nn/kv_cache.cpp
   src/nn/model.cpp
   src/nn/quantized_embedding.cpp
@@ -185,6 +186,7 @@ add_executable(llm_tests
   tests/test_safetensors.cpp
   tests/test_matmul.cpp
   tests/test_model.cpp
+  tests/test_emb_init.cpp
   tests/test_qwen4.cpp
   tests/test_nn.cpp
   tests/test_random.cpp
@@ -195,6 +197,7 @@ add_executable(llm_tests
   tests/test_tensor.cpp
   tests/test_threads.cpp
   tests/test_train.cpp
+  tests/test_ema.cpp
   tests/test_variants.cpp
   tests/test_util.cpp
 )
