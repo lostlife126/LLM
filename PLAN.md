@@ -2091,7 +2091,7 @@ gemma4_moe, честный gemma4 `91`, MoE `92`). Ниже — что оста�
      равномерен по позициям; dense-механизмы (50/51/59/60) — tie/worse/малый плюс;
      **рекомендация: для seq≥1024 — `77_pure_gdn` (O(1) состояние, быстрее и легче),
      `31_wide_hybrid` — паритет на 256/512.**
-9. matched MoE-контроль для `53_anti_experts` (~20–30 мин).
+9. matched MoE-контроль для `53_anti_experts` (~20–30 мин) — **C9 выполнен 26.12.2026** (ветка `mech/115-c9-moe-control` от 53; отчёт `results/tessera_progress/115_c9_moe_control/experiment.md`): matched MoE-контроль без anti — `tessera_4l_wide_hd64_anti:n_routed_experts=3,top_k_experts=2,n_shared_experts=1,n_anti_experts=0,anti_top_k_experts=0,moe_anti_scale=1.0` (params 1 536 132, 4 эксперта ×164, router 384) — 2 сида **3.39753 ± 0.00477** (+0.00612 к 28_4l); 53 anti = 3.39678 ± 0.00383 (+0.00537); чистый anti-эффект **−0.00075** (в шуме); опц. top3-контроль 3.39818 (+0.00677). **Вывод: anti-эксперты нейтральны; вся деградация 53 — от замены dense FFN→MoE; атрибуцию «anti хуже» снять; 53 закрыт.**
 10. `40_quantized_embeddings` — интеграция в GGUF/чекпоинт/инференс (~2–4 ч).
 
 #### D. Переосмысление отрицательных результатов — ~13–20 ч
