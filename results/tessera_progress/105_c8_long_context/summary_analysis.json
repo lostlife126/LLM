@@ -1,0 +1,1959 @@
+{
+  "experiments": {
+    "105_c8_31_s256": {
+      "meta": {
+        "id": "105_c8_31_s256",
+        "preset": "tessera_wide_hybrid:max_seq_len=256",
+        "base": "tessera_wide_hybrid",
+        "parent": "31_budget_wide_hybrid",
+        "branch": "main",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=256 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.64007,
+          "best_val_loss": 3.64007,
+          "val_acc": 0.275031,
+          "val_top5": 0.480484,
+          "val_mrr": 0.376825,
+          "bpb": 2.20182,
+          "ctx_gain": -0.05458000000000007,
+          "loss_by_quarter": [
+            3.631,
+            3.63257,
+            3.61183,
+            3.68558
+          ],
+          "sec": 1046.68,
+          "step_p50": 1.70737,
+          "tok_s": 1956.67,
+          "peak_rss_mb": 679.6171875,
+          "params": 1534712,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=256 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.64011,
+          "best_val_loss": 3.64011,
+          "val_acc": 0.277175,
+          "val_top5": 0.481801,
+          "val_mrr": 0.378577,
+          "bpb": 2.20184,
+          "ctx_gain": -0.07540000000000013,
+          "loss_by_quarter": [
+            3.6183,
+            3.6316,
+            3.61768,
+            3.6937
+          ],
+          "sec": 1174.11,
+          "step_p50": 1.96867,
+          "tok_s": 1744.3,
+          "peak_rss_mb": 679.5390625,
+          "params": 1534712,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.64009,
+          "std": 2.8284271247333177e-05,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.64009,
+          "std": 2.8284271247333177e-05,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.276103,
+          "std": 0.001516036938863943,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.48114250000000003,
+          "std": 0.0009312596308226527,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.377701,
+          "std": 0.0012388510806388142,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.20183,
+          "std": 1.4142135623509579e-05,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.0649900000000001,
+          "std": 0.014721963184303962,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1110.395,
+          "std": 90.10661712660163,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 1.83802,
+          "std": 0.18476700192404477,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1850.4850000000001,
+          "std": 150.1682671205872,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 679.578125,
+          "std": 0.05524271728019903,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.11769500000000033,
+          "per_seed": {
+            "1234": -0.10517999999999983,
+            "1235": -0.13020999999999994
+          }
+        },
+        "bpb": {
+          "mean": -0.07119499999999945,
+          "per_seed": {
+            "1234": -0.06361999999999979,
+            "1235": -0.07877
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.02599000000000018,
+          "per_seed": {
+            "1234": -0.020740000000000425,
+            "1235": -0.031239999999999934
+          }
+        },
+        "val_acc": {
+          "mean": 0.01887300000000003,
+          "per_seed": {
+            "1234": 0.016698000000000046,
+            "1235": 0.02104800000000001
+          }
+        },
+        "val_top5": {
+          "mean": 0.015395000000000048,
+          "per_seed": {
+            "1234": 0.012255000000000016,
+            "1235": 0.018534999999999968
+          }
+        },
+        "val_mrr": {
+          "mean": 0.01727099999999998,
+          "per_seed": {
+            "1234": 0.014546000000000003,
+            "1235": 0.019996000000000014
+          }
+        }
+      }
+    },
+    "105_c8_31_s512": {
+      "meta": {
+        "id": "105_c8_31_s512",
+        "preset": "tessera_wide_hybrid:max_seq_len=512",
+        "base": "tessera_wide_hybrid",
+        "parent": "31_budget_wide_hybrid",
+        "branch": "main",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 250,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=250 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=512 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.02076,
+          "best_val_loss": 4.02076,
+          "val_acc": 0.230846,
+          "val_top5": 0.422578,
+          "val_mrr": 0.328166,
+          "bpb": 2.44639,
+          "ctx_gain": -0.013819999999999943,
+          "loss_by_quarter": [
+            4.02472,
+            4.00928,
+            4.01064,
+            4.03854
+          ],
+          "sec": 2405.14,
+          "step_p50": 8.70935,
+          "tok_s": 851.511,
+          "peak_rss_mb": 1411.78125,
+          "params": 1534712,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=8 heads=4/2 head_dim=64 ffn=329 ctx=512 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=4 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1534712",
+          "preset": "tessera_wide_hybrid:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.01543,
+          "best_val_loss": 4.01543,
+          "val_acc": 0.23092,
+          "val_top5": 0.421649,
+          "val_mrr": 0.328345,
+          "bpb": 2.44315,
+          "ctx_gain": -0.019860000000000433,
+          "loss_by_quarter": [
+            4.01849,
+            3.99283,
+            4.01224,
+            4.03835
+          ],
+          "sec": 2490,
+          "step_p50": 9.04591,
+          "tok_s": 822.49,
+          "peak_rss_mb": 1411.8984375,
+          "params": 1534712,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.018095000000001,
+          "std": 0.003768879143724181,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.018095000000001,
+          "std": 0.003768879143724181,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.230883,
+          "std": 5.2325901807797964e-05,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.42211350000000003,
+          "std": 0.0006569021997223119,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.32825550000000003,
+          "std": 0.00012657211383238122,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.44477,
+          "std": 0.0022910259710443503,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.016840000000000188,
+          "std": 0.004270924958367094,
+          "n": 2
+        },
+        "sec": {
+          "mean": 2447.5699999999997,
+          "std": 60.00508145149052,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 8.87763,
+          "std": 0.2379838582761435,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 837.0005,
+          "std": 20.520945896814766,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 1411.83984375,
+          "std": 0.08286407592029854,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.282705,
+          "per_seed": {
+            "1234": -0.25298,
+            "1235": -0.31243
+          }
+        },
+        "bpb": {
+          "mean": -0.17200999999999977,
+          "per_seed": {
+            "1234": -0.1539299999999999,
+            "1235": -0.19008999999999965
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.010645000000000682,
+          "per_seed": {
+            "1234": -0.013030000000000541,
+            "1235": -0.008260000000000822
+          }
+        },
+        "val_acc": {
+          "mean": 0.0395915,
+          "per_seed": {
+            "1234": 0.03493099999999999,
+            "1235": 0.044251999999999986
+          }
+        },
+        "val_top5": {
+          "mean": 0.05260550000000003,
+          "per_seed": {
+            "1234": 0.04300399999999999,
+            "1235": 0.06220700000000001
+          }
+        },
+        "val_mrr": {
+          "mean": 0.044090000000000074,
+          "per_seed": {
+            "1234": 0.03778500000000001,
+            "1235": 0.05039500000000002
+          }
+        }
+      }
+    },
+    "105_c8_50_s256": {
+      "meta": {
+        "id": "105_c8_50_s256",
+        "preset": "tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1,max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/50-multiscale-ema",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=650 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale ema=4x16@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.74493,
+          "best_val_loss": 3.74493,
+          "val_acc": 0.261428,
+          "val_top5": 0.467433,
+          "val_mrr": 0.3638,
+          "bpb": 2.26525,
+          "ctx_gain": -0.042159999999999975,
+          "loss_by_quarter": [
+            3.74673,
+            3.73345,
+            3.71136,
+            3.78889
+          ],
+          "sec": 1790.9,
+          "step_p50": 3.48694,
+          "tok_s": 1143.56,
+          "peak_rss_mb": 639.9609375,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=650 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale ema=4x16@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=650,ema_groups=4,ema_rank=16,ema_layer=1,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.76825,
+          "best_val_loss": 3.76825,
+          "val_acc": 0.25674,
+          "val_top5": 0.45864,
+          "val_mrr": 0.358616,
+          "bpb": 2.27935,
+          "ctx_gain": -0.02984000000000009,
+          "loss_by_quarter": [
+            3.77692,
+            3.75805,
+            3.73188,
+            3.80676
+          ],
+          "sec": 1758.75,
+          "step_p50": 3.40219,
+          "tok_s": 1164.46,
+          "peak_rss_mb": 639.90625,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.75659,
+          "std": 0.016489730137270293,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.75659,
+          "std": 0.016489730137270293,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.259084,
+          "std": 0.003314916590202514,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.46303649999999996,
+          "std": 0.006217589926973309,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.361208,
+          "std": 0.003665641553671078,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.2723,
+          "std": 0.009970205614730322,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.03600000000000003,
+          "std": 0.008711555544218185,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1774.825,
+          "std": 22.733483015147566,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 3.444565,
+          "std": 0.059927299705559975,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1154.01,
+          "std": 14.778531726798908,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 639.93359375,
+          "std": 0.03866990209613932,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.0011950000000000571,
+          "per_seed": {
+            "1234": -0.00031999999999987594,
+            "1235": -0.0020699999999997942
+          }
+        },
+        "bpb": {
+          "mean": -0.0007249999999996426,
+          "per_seed": {
+            "1234": -0.00018999999999991246,
+            "1235": -0.0012599999999998168
+          }
+        },
+        "ctx_gain": {
+          "mean": 0.0029999999999998916,
+          "per_seed": {
+            "1234": -0.008320000000000327,
+            "1235": 0.01432000000000011
+          }
+        },
+        "val_acc": {
+          "mean": 0.0018540000000000223,
+          "per_seed": {
+            "1234": 0.0030950000000000144,
+            "1235": 0.0006130000000000302
+          }
+        },
+        "val_top5": {
+          "mean": -0.002711000000000019,
+          "per_seed": {
+            "1234": -0.0007960000000000189,
+            "1235": -0.004626000000000019
+          }
+        },
+        "val_mrr": {
+          "mean": 0.0007779999999999454,
+          "per_seed": {
+            "1234": 0.0015209999999999946,
+            "1235": 3.500000000000725e-05
+          }
+        }
+      }
+    },
+    "105_c8_51_s256": {
+      "meta": {
+        "id": "105_c8_51_s256",
+        "preset": "tessera_4l_wide_hd64_lookahead:max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/51-adaptive-latent-lookahead",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=654 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale lookahead=2x17@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536005",
+          "preset": "tessera_4l_wide_hd64_lookahead:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.75614,
+          "best_val_loss": 3.75614,
+          "val_acc": 0.261887,
+          "val_top5": 0.462745,
+          "val_mrr": 0.362858,
+          "bpb": 2.27203,
+          "ctx_gain": -0.03926000000000007,
+          "loss_by_quarter": [
+            3.75364,
+            3.75062,
+            3.72797,
+            3.7929
+          ],
+          "sec": 1576.39,
+          "step_p50": 3.03814,
+          "tok_s": 1299.17,
+          "peak_rss_mb": 614.4296875,
+          "params": 1536005,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=654 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale lookahead=2x17@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536005",
+          "preset": "tessera_4l_wide_hd64_lookahead:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.79528,
+          "best_val_loss": 3.79528,
+          "val_acc": 0.253554,
+          "val_top5": 0.459191,
+          "val_mrr": 0.355816,
+          "bpb": 2.2957,
+          "ctx_gain": -0.038349999999999884,
+          "loss_by_quarter": [
+            3.79794,
+            3.79139,
+            3.75615,
+            3.83629
+          ],
+          "sec": 1498.44,
+          "step_p50": 2.8424,
+          "tok_s": 1366.75,
+          "peak_rss_mb": 614.5,
+          "params": 1536005,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.77571,
+          "std": 0.027676159415641593,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.77571,
+          "std": 0.027676159415641593,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.2577205,
+          "std": 0.005892320807627486,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.46096800000000004,
+          "std": 0.002513057500336991,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.359337,
+          "std": 0.004979445953115663,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.283865,
+          "std": 0.01673721751068564,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.03880499999999998,
+          "std": 0.0006434671708798915,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1537.415,
+          "std": 55.11897359349141,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 2.94027,
+          "std": 0.13840908134945468,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1332.96,
+          "std": 47.78627627258683,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 614.46484375,
+          "std": 0.04971844555217912,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": 0.01792499999999997,
+          "per_seed": {
+            "1234": 0.010889999999999844,
+            "1235": 0.024960000000000093
+          }
+        },
+        "bpb": {
+          "mean": 0.010840000000000405,
+          "per_seed": {
+            "1234": 0.006590000000000096,
+            "1235": 0.01509000000000027
+          }
+        },
+        "ctx_gain": {
+          "mean": 0.00019499999999994522,
+          "per_seed": {
+            "1234": -0.0054200000000004245,
+            "1235": 0.005810000000000315
+          }
+        },
+        "val_acc": {
+          "mean": 0.0004905000000000603,
+          "per_seed": {
+            "1234": 0.0035540000000000016,
+            "1235": -0.002572999999999992
+          }
+        },
+        "val_top5": {
+          "mean": -0.004779499999999937,
+          "per_seed": {
+            "1234": -0.005483999999999989,
+            "1235": -0.004074999999999995
+          }
+        },
+        "val_mrr": {
+          "mean": -0.0010930000000000106,
+          "per_seed": {
+            "1234": 0.0005789999999999962,
+            "1235": -0.002764999999999962
+          }
+        }
+      }
+    },
+    "105_c8_59_s256": {
+      "meta": {
+        "id": "105_c8_59_s256",
+        "preset": "tessera_4l_wide_hd64:ffn_hidden=649,wavelet_rank=8,wavelet_levels=3,wavelet_layer=1,max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/59-wavelet-lifting",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=649 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale wavelet=8x3@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=649,wavelet_rank=8,wavelet_levels=3,wavelet_layer=1,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.74149,
+          "best_val_loss": 3.74149,
+          "val_acc": 0.258487,
+          "val_top5": 0.468382,
+          "val_mrr": 0.361859,
+          "bpb": 2.26316,
+          "ctx_gain": -0.04088000000000003,
+          "loss_by_quarter": [
+            3.74079,
+            3.72826,
+            3.71586,
+            3.78167
+          ],
+          "sec": 1729.95,
+          "step_p50": 3.33145,
+          "tok_s": 1183.85,
+          "peak_rss_mb": 614.23046875,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=649 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale wavelet=8x3@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=649,wavelet_rank=8,wavelet_levels=3,wavelet_layer=1,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.7574,
+          "best_val_loss": 3.7574,
+          "val_acc": 0.259498,
+          "val_top5": 0.459589,
+          "val_mrr": 0.360838,
+          "bpb": 2.27279,
+          "ctx_gain": -0.04622999999999999,
+          "loss_by_quarter": [
+            3.75761,
+            3.75076,
+            3.71813,
+            3.80384
+          ],
+          "sec": 1713.7,
+          "step_p50": 3.29067,
+          "tok_s": 1195.07,
+          "peak_rss_mb": 614.015625,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.749445,
+          "std": 0.011250068888677878,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.749445,
+          "std": 0.011250068888677878,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.2589925,
+          "std": 0.0007148849557795883,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.46398550000000005,
+          "std": 0.006217589926973309,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.36134849999999996,
+          "std": 0.000721956023591461,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.267975,
+          "std": 0.006809438302826472,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.04355500000000001,
+          "std": 0.0037830212793480054,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1721.825,
+          "std": 11.490485194281398,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 3.31106,
+          "std": 0.02883581453678728,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1189.46,
+          "std": 7.933738084913083,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 614.123046875,
+          "std": 0.15191747252054733,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.008340000000000014,
+          "per_seed": {
+            "1234": -0.0037599999999997635,
+            "1235": -0.01291999999999982
+          }
+        },
+        "bpb": {
+          "mean": -0.005049999999999777,
+          "per_seed": {
+            "1234": -0.0022799999999998377,
+            "1235": -0.007819999999999716
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.004555000000000087,
+          "per_seed": {
+            "1234": -0.007040000000000379,
+            "1235": -0.0020699999999997942
+          }
+        },
+        "val_acc": {
+          "mean": 0.0017625000000000557,
+          "per_seed": {
+            "1234": 0.000154000000000043,
+            "1235": 0.003371000000000013
+          }
+        },
+        "val_top5": {
+          "mean": -0.0017619999999999303,
+          "per_seed": {
+            "1234": 0.00015300000000001424,
+            "1235": -0.003676999999999986
+          }
+        },
+        "val_mrr": {
+          "mean": 0.0009184999999999333,
+          "per_seed": {
+            "1234": -0.00042000000000003146,
+            "1235": 0.002257000000000009
+          }
+        }
+      }
+    },
+    "105_c8_60_s256": {
+      "meta": {
+        "id": "105_c8_60_s256",
+        "preset": "tessera_4l_wide_hd64:ffn_hidden=655,morphogen_rank=8,morphogen_layer=1,morphogen_steps=2,morphogen_hidden=59,max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/60-morphogen-field",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=655 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale morphogen=8x2h59@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536129",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=655,morphogen_rank=8,morphogen_layer=1,morphogen_steps=2,morphogen_hidden=59,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.7172,
+          "best_val_loss": 3.7172,
+          "val_acc": 0.265625,
+          "val_top5": 0.470803,
+          "val_mrr": 0.367021,
+          "bpb": 2.24847,
+          "ctx_gain": -0.03318000000000021,
+          "loss_by_quarter": [
+            3.72021,
+            3.70604,
+            3.68972,
+            3.75339
+          ],
+          "sec": 1876.04,
+          "step_p50": 3.63723,
+          "tok_s": 1091.66,
+          "peak_rss_mb": 627.6328125,
+          "params": 1536129,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=655 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale morphogen=8x2h59@1 layer_rope_theta layer_partial_rope qk_norm tied params=1536129",
+          "preset": "tessera_4l_wide_hd64:ffn_hidden=655,morphogen_rank=8,morphogen_layer=1,morphogen_steps=2,morphogen_hidden=59,max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.73019,
+          "best_val_loss": 3.73019,
+          "val_acc": 0.266912,
+          "val_top5": 0.469792,
+          "val_mrr": 0.368131,
+          "bpb": 2.25633,
+          "ctx_gain": -0.046880000000000255,
+          "loss_by_quarter": [
+            3.72794,
+            3.72086,
+            3.69784,
+            3.77482
+          ],
+          "sec": 1803.92,
+          "step_p50": 3.45439,
+          "tok_s": 1135.31,
+          "peak_rss_mb": 621.3828125,
+          "params": 1536129,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.723695,
+          "std": 0.009185317087613136,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.723695,
+          "std": 0.009185317087613136,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.2662685,
+          "std": 0.0009100464273870744,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.47029750000000003,
+          "std": 0.0007148849557796276,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.367576,
+          "std": 0.0007848885271170677,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.2524,
+          "std": 0.005557859300126248,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.04003000000000023,
+          "std": 0.009687362902255733,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1839.98,
+          "std": 50.99654105917373,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 3.5458100000000004,
+          "std": 0.12928740387214843,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1113.4850000000001,
+          "std": 30.8652109987927,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 624.5078125,
+          "std": 4.419417382415922,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.034089999999999954,
+          "per_seed": {
+            "1234": -0.02804999999999991,
+            "1235": -0.04013
+          }
+        },
+        "bpb": {
+          "mean": -0.02062499999999945,
+          "per_seed": {
+            "1234": -0.016969999999999708,
+            "1235": -0.024279999999999635
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.0010300000000003084,
+          "per_seed": {
+            "1234": 0.0006599999999994388,
+            "1235": -0.0027200000000000557
+          }
+        },
+        "val_acc": {
+          "mean": 0.00903850000000006,
+          "per_seed": {
+            "1234": 0.007292000000000021,
+            "1235": 0.010784999999999989
+          }
+        },
+        "val_top5": {
+          "mean": 0.004550000000000054,
+          "per_seed": {
+            "1234": 0.0025740000000000207,
+            "1235": 0.006525999999999976
+          }
+        },
+        "val_mrr": {
+          "mean": 0.007145999999999986,
+          "per_seed": {
+            "1234": 0.0047419999999999685,
+            "1235": 0.009550000000000003
+          }
+        }
+      }
+    },
+    "105_c8_77_s256": {
+      "meta": {
+        "id": "105_c8_77_s256",
+        "preset": "tessera_4l_pure_gdn:max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/77-pure-ssm-stack",
+        "git_commit": "4009e23d51d46042cc21c4f8d8450b65f103e9ce",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=256 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.6441,
+          "best_val_loss": 3.6441,
+          "val_acc": 0.270098,
+          "val_top5": 0.477328,
+          "val_mrr": 0.373211,
+          "bpb": 2.20426,
+          "ctx_gain": -0.04413,
+          "loss_by_quarter": [
+            3.63744,
+            3.63407,
+            3.62392,
+            3.68157
+          ],
+          "sec": 1266.55,
+          "step_p50": 2.18836,
+          "tok_s": 1616.99,
+          "peak_rss_mb": 508.90234375,
+          "params": 1535696,
+          "threads": 2,
+          "git_commit": "98d7f85b4c830d90ef227bdd888fcdfbcdc1a98c",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=256 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.63935,
+          "best_val_loss": 3.63935,
+          "val_acc": 0.275398,
+          "val_top5": 0.479779,
+          "val_mrr": 0.377077,
+          "bpb": 2.20138,
+          "ctx_gain": -0.04676999999999998,
+          "loss_by_quarter": [
+            3.62202,
+            3.63725,
+            3.6298,
+            3.66879
+          ],
+          "sec": 691.751,
+          "step_p50": 1.26635,
+          "tok_s": 2960.6,
+          "peak_rss_mb": 510.7265625,
+          "params": 1535696,
+          "threads": 2,
+          "git_commit": "4009e23d51d46042cc21c4f8d8450b65f103e9ce",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.641725,
+          "std": 0.0033587572106361235,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.641725,
+          "std": 0.0033587572106361235,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.272748,
+          "std": 0.0037476659402886814,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.47855349999999997,
+          "std": 0.0017331187206882537,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.37514400000000003,
+          "std": 0.002733674816067179,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.20282,
+          "std": 0.0020364675298174097,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.04544999999999999,
+          "std": 0.0018667619023324683,
+          "n": 2
+        },
+        "sec": {
+          "mean": 979.1505,
+          "std": 406.44427071924633,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 1.727355,
+          "std": 0.6519595233218085,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 2288.795,
+          "std": 950.075742270057,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 509.814453125,
+          "std": 1.2899174484926472,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.11606000000000005,
+          "per_seed": {
+            "1234": -0.10115000000000007,
+            "1235": -0.13097000000000003
+          }
+        },
+        "bpb": {
+          "mean": -0.07020499999999963,
+          "per_seed": {
+            "1234": -0.06117999999999979,
+            "1235": -0.07922999999999991
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.006450000000000067,
+          "per_seed": {
+            "1234": -0.010290000000000354,
+            "1235": -0.002609999999999779
+          }
+        },
+        "val_acc": {
+          "mean": 0.015518000000000032,
+          "per_seed": {
+            "1234": 0.011765000000000025,
+            "1235": 0.019270999999999983
+          }
+        },
+        "val_top5": {
+          "mean": 0.012805999999999984,
+          "per_seed": {
+            "1234": 0.009098999999999968,
+            "1235": 0.016513
+          }
+        },
+        "val_mrr": {
+          "mean": 0.014714000000000005,
+          "per_seed": {
+            "1234": 0.010931999999999997,
+            "1235": 0.018496000000000012
+          }
+        }
+      }
+    },
+    "105_c8_77_s512": {
+      "meta": {
+        "id": "105_c8_77_s512",
+        "preset": "tessera_4l_pure_gdn:max_seq_len=512",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "mech/77-pure-ssm-stack",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 250,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=250 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=512 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.01538,
+          "best_val_loss": 4.01538,
+          "val_acc": 0.227691,
+          "val_top5": 0.425098,
+          "val_mrr": 0.32703,
+          "bpb": 2.44312,
+          "ctx_gain": -0.017549999999999955,
+          "loss_by_quarter": [
+            4.01622,
+            3.99879,
+            4.01289,
+            4.03377
+          ],
+          "sec": 1454.63,
+          "step_p50": 5.30496,
+          "tok_s": 1407.92,
+          "peak_rss_mb": 952.0078125,
+          "params": 1535696,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=858 ctx=512 norm=rms/pre pos=rope ffn_kind=swiglu head_dim_override=64 qk_norm qwen35 interval=0 linear=(2x16,2x16,k4) partial_rope=8 attn_gate tied params=1535696",
+          "preset": "tessera_4l_pure_gdn:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.01241,
+          "best_val_loss": 4.01241,
+          "val_acc": 0.230553,
+          "val_top5": 0.425245,
+          "val_mrr": 0.329849,
+          "bpb": 2.44131,
+          "ctx_gain": -0.04496000000000011,
+          "loss_by_quarter": [
+            3.99717,
+            3.99312,
+            4.01746,
+            4.04213
+          ],
+          "sec": 1424.17,
+          "step_p50": 5.17011,
+          "tok_s": 1438.03,
+          "peak_rss_mb": 946.58984375,
+          "params": 1535696,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.013895,
+          "std": 0.002100107140124302,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.013895,
+          "std": 0.002100107140124302,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.229122,
+          "std": 0.0020237396077559017,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.4251715,
+          "std": 0.0001039446968344283,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.3284395,
+          "std": 0.0019933340161648887,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.442215,
+          "std": 0.0012798632739475571,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.03125500000000003,
+          "std": 0.01938179687232338,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1439.4,
+          "std": 21.538472554942263,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 5.237535,
+          "std": 0.09535334944300602,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1422.975,
+          "std": 21.290985181526874,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 949.298828125,
+          "std": 3.8310824433818023,
+          "n": 2
+        }
+      },
+      "delta": {
+        "val_loss": {
+          "mean": -0.28690500000000085,
+          "per_seed": {
+            "1234": -0.2583599999999997,
+            "1235": -0.31545000000000023
+          }
+        },
+        "bpb": {
+          "mean": -0.17456499999999986,
+          "per_seed": {
+            "1234": -0.1572,
+            "1235": -0.1919299999999997
+          }
+        },
+        "ctx_gain": {
+          "mean": -0.025060000000000526,
+          "per_seed": {
+            "1234": -0.016760000000000552,
+            "1235": -0.0333600000000005
+          }
+        },
+        "val_acc": {
+          "mean": 0.03783049999999999,
+          "per_seed": {
+            "1234": 0.031776,
+            "1235": 0.04388500000000001
+          }
+        },
+        "val_top5": {
+          "mean": 0.05566349999999998,
+          "per_seed": {
+            "1234": 0.04552399999999995,
+            "1235": 0.065803
+          }
+        },
+        "val_mrr": {
+          "mean": 0.044274000000000036,
+          "per_seed": {
+            "1234": 0.03664899999999999,
+            "1235": 0.05189900000000003
+          }
+        }
+      }
+    },
+    "105_c8_ctrl_s256": {
+      "meta": {
+        "id": "105_c8_ctrl_s256",
+        "preset": "tessera_4l_wide_hd64:max_seq_len=256",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "main",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 500,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=500 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.74525,
+          "best_val_loss": 3.74525,
+          "val_acc": 0.258333,
+          "val_top5": 0.468229,
+          "val_mrr": 0.362279,
+          "bpb": 2.26544,
+          "ctx_gain": -0.03383999999999965,
+          "loss_by_quarter": [
+            3.74975,
+            3.74291,
+            3.70536,
+            3.78359
+          ],
+          "sec": 1212.59,
+          "step_p50": 2.11398,
+          "tok_s": 1688.94,
+          "peak_rss_mb": 607.83984375,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "98d7f85b4c830d90ef227bdd888fcdfbcdc1a98c",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=256 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=256",
+          "seq_len": 256,
+          "steps": 500,
+          "warmup_steps": 26,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 32640,
+          "val_batches": 8,
+          "val_loss": 3.77032,
+          "best_val_loss": 3.77032,
+          "val_acc": 0.256127,
+          "val_top5": 0.463266,
+          "val_mrr": 0.358581,
+          "bpb": 2.28061,
+          "ctx_gain": -0.0441600000000002,
+          "loss_by_quarter": [
+            3.77664,
+            3.76052,
+            3.72412,
+            3.8208
+          ],
+          "sec": 1223.59,
+          "step_p50": 2.14233,
+          "tok_s": 1673.76,
+          "peak_rss_mb": 607.48046875,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "98d7f85b4c830d90ef227bdd888fcdfbcdc1a98c",
+          "val_history_steps": [
+            200,
+            400,
+            500
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.757785,
+          "std": 0.01772716700434669,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 3.757785,
+          "std": 0.01772716700434669,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.25722999999999996,
+          "std": 0.0015598775592975138,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.4657475,
+          "std": 0.003509370955028832,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.36043000000000003,
+          "std": 0.002614880876827877,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.2730249999999996,
+          "std": 0.01072680987059986,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.038999999999999924,
+          "std": 0.00729734198184556,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1218.09,
+          "std": 7.7781745930520225,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 2.128155,
+          "std": 0.020046477246638376,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1681.35,
+          "std": 10.733880938411836,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 607.66015625,
+          "std": 0.2541164994889155,
+          "n": 2
+        }
+      }
+    },
+    "105_c8_ctrl_s512": {
+      "meta": {
+        "id": "105_c8_ctrl_s512",
+        "preset": "tessera_4l_wide_hd64:max_seq_len=512",
+        "base": "tessera_4l_wide_hd64",
+        "parent": "28_budget_4l_wide_hd64",
+        "branch": "main",
+        "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+        "seq_len": "from preset max_seq_len override",
+        "seeds": [
+          1234,
+          1235
+        ],
+        "steps": 250,
+        "batch": 16,
+        "dropout": 0,
+        "grad_clip": 5,
+        "lr": 0.0007,
+        "weight_decay": 0.1,
+        "eval_batches": 8,
+        "warmup_steps": -1,
+        "threads": 2,
+        "protocol": "TinyShakespeare vocab=1024 steps=250 batch=16 dropout=0 diagnostics_every=200 ReleaseAVX2 threads=2 grad_clip=5 lr=0.0007 weight_decay=0.1 eval_batches=8",
+        "binary": "out/build/msvc-release-avx2/train.exe"
+      },
+      "seeds": {
+        "1234": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=512 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.27374,
+          "best_val_loss": 4.27374,
+          "val_acc": 0.195915,
+          "val_top5": 0.379574,
+          "val_mrr": 0.290381,
+          "bpb": 2.60032,
+          "ctx_gain": -0.0007899999999994023,
+          "loss_by_quarter": [
+            4.28467,
+            4.25734,
+            4.26759,
+            4.28546
+          ],
+          "sec": 1774.58,
+          "step_p50": 7.2775,
+          "tok_s": 1154.08,
+          "peak_rss_mb": 1362.5078125,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        },
+        "1235": {
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=512 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132",
+          "preset": "tessera_4l_wide_hd64:max_seq_len=512",
+          "seq_len": 512,
+          "steps": 250,
+          "warmup_steps": 13,
+          "eval_batches": 8,
+          "grad_clip": 5,
+          "lr": 0.0007,
+          "weight_decay": 0.1,
+          "val_tokens_evaluated": 40880,
+          "val_batches": 5,
+          "val_loss": 4.32786,
+          "best_val_loss": 4.32786,
+          "val_acc": 0.186668,
+          "val_top5": 0.359442,
+          "val_mrr": 0.27795,
+          "bpb": 2.63324,
+          "ctx_gain": -0.01159999999999961,
+          "loss_by_quarter": [
+            4.33359,
+            4.31034,
+            4.32245,
+            4.34519
+          ],
+          "sec": 1787.09,
+          "step_p50": 7.39372,
+          "tok_s": 1146,
+          "peak_rss_mb": 1362.609375,
+          "params": 1536132,
+          "threads": 2,
+          "git_commit": "0571882c90f101dd8a6ba6d747b2709d94d2d9a2",
+          "val_history_steps": [
+            200,
+            250
+          ]
+        }
+      },
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.300800000000001,
+          "std": 0.03826861899781607,
+          "n": 2
+        },
+        "best_val_loss": {
+          "mean": 4.300800000000001,
+          "std": 0.03826861899781607,
+          "n": 2
+        },
+        "val_acc": {
+          "mean": 0.1912915,
+          "std": 0.006538616405632009,
+          "n": 2
+        },
+        "val_top5": {
+          "mean": 0.369508,
+          "std": 0.014235473718847601,
+          "n": 2
+        },
+        "val_mrr": {
+          "mean": 0.28416549999999996,
+          "std": 0.008790044396929991,
+          "n": 2
+        },
+        "bpb": {
+          "mean": 2.61678,
+          "std": 0.02327795523666103,
+          "n": 2
+        },
+        "ctx_gain": {
+          "mean": -0.0061949999999995065,
+          "std": 0.007643824304626726,
+          "n": 2
+        },
+        "sec": {
+          "mean": 1780.835,
+          "std": 8.845905832643703,
+          "n": 2
+        },
+        "step_p50": {
+          "mean": 7.33561,
+          "std": 0.0821799501095007,
+          "n": 2
+        },
+        "tok_s": {
+          "mean": 1150.04,
+          "std": 5.713422791987252,
+          "n": 2
+        },
+        "peak_rss_mb": {
+          "mean": 1362.55859375,
+          "std": 0.07181553246425873,
+          "n": 2
+        }
+      }
+    }
+  }
+}
