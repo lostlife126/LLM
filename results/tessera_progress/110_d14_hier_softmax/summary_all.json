@@ -1,0 +1,583 @@
+{
+  "baseline_28_4l_seeds_1234_1235": {
+    "experiment": "28_budget_4l_wide_hd64",
+    "seeds": [
+      {
+        "seed": 1234,
+        "val_loss": 3.3953,
+        "train_final": 3.07875,
+        "train_first": 6.96157,
+        "acc": 0.301215,
+        "top5": 0.505952,
+        "bpb": 2.07276,
+        "ece": 0.0241031,
+        "entropy": 3.32933,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 653.724,
+        "tokens_per_second": 3132.82,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      {
+        "seed": 1235,
+        "val_loss": 3.38752,
+        "train_final": 2.89683,
+        "train_first": 6.95681,
+        "acc": 0.300347,
+        "top5": 0.507192,
+        "bpb": 2.06801,
+        "ece": 0.0319561,
+        "entropy": 3.29588,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 622.298,
+        "tokens_per_second": 3291.03,
+        "best_step": 1800,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      }
+    ],
+    "val_loss": {
+      "mean": 3.39141,
+      "std": 0.005501290757631581,
+      "n": 2
+    },
+    "train_final": {
+      "mean": 2.98779,
+      "std": 0.1286368656334566,
+      "n": 2
+    },
+    "acc": {
+      "mean": 0.30078099999999997,
+      "std": 0.0006137686860699484,
+      "n": 2
+    },
+    "top5": {
+      "mean": 0.506572,
+      "std": 0.0008768124086713323,
+      "n": 2
+    },
+    "bpb": {
+      "mean": 2.070385,
+      "std": 0.0033587572106361235,
+      "n": 2
+    },
+    "ece": {
+      "mean": 0.028029600000000002,
+      "std": 0.005552909552657959,
+      "n": 2
+    },
+    "entropy": {
+      "mean": 3.312605,
+      "std": 0.023652721830690157,
+      "n": 2
+    },
+    "params_total": {
+      "mean": 1536132.0,
+      "std": 0.0,
+      "n": 2
+    },
+    "seconds": {
+      "mean": 638.011,
+      "std": 22.221537705568473,
+      "n": 2
+    },
+    "tokens_per_second": {
+      "mean": 3211.925,
+      "std": 111.87136385152371,
+      "n": 2
+    }
+  },
+  "baseline_28_4l_5seeds": {
+    "experiment": "28_budget_4l_wide_hd64",
+    "seeds": [
+      {
+        "seed": 1234,
+        "val_loss": 3.3953,
+        "train_final": 3.07875,
+        "train_first": 6.96157,
+        "acc": 0.301215,
+        "top5": 0.505952,
+        "bpb": 2.07276,
+        "ece": 0.0241031,
+        "entropy": 3.32933,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 653.724,
+        "tokens_per_second": 3132.82,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      {
+        "seed": 1235,
+        "val_loss": 3.38752,
+        "train_final": 2.89683,
+        "train_first": 6.95681,
+        "acc": 0.300347,
+        "top5": 0.507192,
+        "bpb": 2.06801,
+        "ece": 0.0319561,
+        "entropy": 3.29588,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 622.298,
+        "tokens_per_second": 3291.03,
+        "best_step": 1800,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      {
+        "seed": 1236,
+        "val_loss": 3.39431,
+        "train_final": 2.82367,
+        "train_first": 6.96857,
+        "acc": 0.304688,
+        "top5": 0.507813,
+        "bpb": 2.07215,
+        "ece": 0.0253764,
+        "entropy": 3.30232,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 440.777,
+        "tokens_per_second": 4646.34,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      {
+        "seed": 1237,
+        "val_loss": 3.40689,
+        "train_final": 3.11819,
+        "train_first": 6.95493,
+        "acc": 0.304067,
+        "top5": 0.504836,
+        "bpb": 2.07983,
+        "ece": 0.0248743,
+        "entropy": 3.30793,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 529.078,
+        "tokens_per_second": 3870.89,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      },
+      {
+        "seed": 1238,
+        "val_loss": 3.40171,
+        "train_final": 2.9877,
+        "train_first": 6.94386,
+        "acc": 0.304936,
+        "top5": 0.503844,
+        "bpb": 2.07667,
+        "ece": 0.0260792,
+        "entropy": 3.2975,
+        "head_time_share": null,
+        "empty_fraction": null,
+        "extra_parameters": null,
+        "params_total": 1536132,
+        "seconds": 502.613,
+        "tokens_per_second": 4074.71,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm tied params=1536132"
+      }
+    ],
+    "val_loss": {
+      "mean": 3.397146,
+      "std": 0.007414278791629131,
+      "n": 5
+    },
+    "train_final": {
+      "mean": 2.9810280000000002,
+      "std": 0.12273789398551689,
+      "n": 5
+    },
+    "acc": {
+      "mean": 0.3030506,
+      "std": 0.002118239906148501,
+      "n": 5
+    },
+    "top5": {
+      "mean": 0.5059274,
+      "std": 0.001634550029824727,
+      "n": 5
+    },
+    "bpb": {
+      "mean": 2.073884,
+      "std": 0.0045246745739333525,
+      "n": 5
+    },
+    "ece": {
+      "mean": 0.026477820000000003,
+      "std": 0.0031461940161089884,
+      "n": 5
+    },
+    "entropy": {
+      "mean": 3.3065919999999998,
+      "std": 0.013550537627710661,
+      "n": 5
+    },
+    "params_total": {
+      "mean": 1536132.0,
+      "std": 0.0,
+      "n": 5
+    },
+    "seconds": {
+      "mean": 549.698,
+      "std": 87.4616123536492,
+      "n": 5
+    },
+    "tokens_per_second": {
+      "mean": 3803.1580000000004,
+      "std": 612.5585931729306,
+      "n": 5
+    }
+  },
+  "hier71_seeds_1234_1235": {
+    "experiment": "71_hierarchical_softmax_spectral",
+    "seeds": [
+      {
+        "seed": 1234,
+        "val_loss": 5.30749,
+        "train_final": 5.1268,
+        "train_first": 8.58114,
+        "acc": 0.109375,
+        "top5": 0.218254,
+        "bpb": 3.24011,
+        "ece": 0.0959972,
+        "entropy": 4.52538,
+        "head_time_share": 0.372701,
+        "empty_fraction": 0.352989,
+        "extra_parameters": 0,
+        "params_total": 1536132,
+        "seconds": 665.034,
+        "tokens_per_second": 3079.54,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head tied params=1536132"
+      },
+      {
+        "seed": 1235,
+        "val_loss": 5.26575,
+        "train_final": 5.03156,
+        "train_first": 8.5699,
+        "acc": 0.115079,
+        "top5": 0.225694,
+        "bpb": 3.21463,
+        "ece": 0.093263,
+        "entropy": 4.50396,
+        "head_time_share": 0.234244,
+        "empty_fraction": 0.353409,
+        "extra_parameters": 0,
+        "params_total": 1536132,
+        "seconds": 650.181,
+        "tokens_per_second": 3149.89,
+        "best_step": 2000,
+        "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=657 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head tied params=1536132"
+      }
+    ],
+    "val_loss": {
+      "mean": 5.286619999999999,
+      "std": 0.029514637046726414,
+      "n": 2
+    },
+    "train_final": {
+      "mean": 5.07918,
+      "std": 0.0673448498402071,
+      "n": 2
+    },
+    "acc": {
+      "mean": 0.112227,
+      "std": 0.004033337079888067,
+      "n": 2
+    },
+    "top5": {
+      "mean": 0.221974,
+      "std": 0.005260874452027915,
+      "n": 2
+    },
+    "bpb": {
+      "mean": 3.22737,
+      "std": 0.018017080784633193,
+      "n": 2
+    },
+    "ece": {
+      "mean": 0.0946301,
+      "std": 0.0019333713611202625,
+      "n": 2
+    },
+    "entropy": {
+      "mean": 4.514670000000001,
+      "std": 0.015146227253015844,
+      "n": 2
+    },
+    "head_time_share": {
+      "mean": 0.30347250000000003,
+      "std": 0.0979038836027458,
+      "n": 2
+    },
+    "empty_fraction": {
+      "mean": 0.353199,
+      "std": 0.00029698484809833296,
+      "n": 2
+    },
+    "params_total": {
+      "mean": 1536132.0,
+      "std": 0.0,
+      "n": 2
+    },
+    "extra_parameters": {
+      "mean": 0.0,
+      "std": 0.0,
+      "n": 2
+    },
+    "seconds": {
+      "mean": 657.6075000000001,
+      "std": 10.502657020963756,
+      "n": 2
+    },
+    "tokens_per_second": {
+      "mean": 3114.715,
+      "std": 49.744962056473554,
+      "n": 2
+    }
+  },
+  "experiments": {
+    "110_d14_hier_learn_rand": {
+      "experiment": "110_d14_hier_learn_rand",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val_loss": 3.49627,
+          "train_final": 3.16886,
+          "train_first": 8.67185,
+          "acc": 0.292287,
+          "top5": 0.493924,
+          "bpb": 2.1344,
+          "ece": 0.0171514,
+          "entropy": 3.39374,
+          "head_time_share": 0.864936,
+          "empty_fraction": 0.402821,
+          "extra_parameters": 131967,
+          "params_total": 1536003,
+          "seconds": 887.005,
+          "tokens_per_second": 2308.89,
+          "best_step": 1800,
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=random tied params=1536003"
+        },
+        {
+          "seed": 1235,
+          "val_loss": 3.50205,
+          "train_final": 3.02592,
+          "train_first": 8.67048,
+          "acc": 0.290303,
+          "top5": 0.494048,
+          "bpb": 2.13793,
+          "ece": 0.0237887,
+          "entropy": 3.39123,
+          "head_time_share": 0.483867,
+          "empty_fraction": 0.400093,
+          "extra_parameters": 131967,
+          "params_total": 1536003,
+          "seconds": 941.243,
+          "tokens_per_second": 2175.85,
+          "best_step": 2000,
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=random tied params=1536003"
+        }
+      ],
+      "val_loss": {
+        "mean": 3.49916,
+        "std": 0.004087077195258328,
+        "n": 2
+      },
+      "train_final": {
+        "mean": 3.09739,
+        "std": 0.101073843302805,
+        "n": 2
+      },
+      "acc": {
+        "mean": 0.29129499999999997,
+        "std": 0.0014028998538741396,
+        "n": 2
+      },
+      "top5": {
+        "mean": 0.493986,
+        "std": 8.768124086714108e-05,
+        "n": 2
+      },
+      "bpb": {
+        "mean": 2.136165,
+        "std": 0.002496086937588536,
+        "n": 2
+      },
+      "ece": {
+        "mean": 0.02047005,
+        "std": 0.004693279838769471,
+        "n": 2
+      },
+      "entropy": {
+        "mean": 3.392485,
+        "std": 0.0017748380207782428,
+        "n": 2
+      },
+      "head_time_share": {
+        "mean": 0.6744015,
+        "std": 0.2694564739999765,
+        "n": 2
+      },
+      "empty_fraction": {
+        "mean": 0.40145699999999995,
+        "std": 0.0019289872990769074,
+        "n": 2
+      },
+      "params_total": {
+        "mean": 1536003.0,
+        "std": 0.0,
+        "n": 2
+      },
+      "extra_parameters": {
+        "mean": 131967.0,
+        "std": 0.0,
+        "n": 2
+      },
+      "seconds": {
+        "mean": 914.124,
+        "std": 38.35205759799601,
+        "n": 2
+      },
+      "tokens_per_second": {
+        "mean": 2242.37,
+        "std": 94.07348616905826,
+        "n": 2
+      }
+    },
+    "110_d14_hier_learn_proto": {
+      "experiment": "110_d14_hier_learn_proto",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val_loss": 3.62554,
+          "train_final": 3.4023,
+          "train_first": 8.57563,
+          "acc": 0.273065,
+          "top5": 0.470486,
+          "bpb": 2.21332,
+          "ece": 0.0219419,
+          "entropy": 3.60959,
+          "head_time_share": 0.206737,
+          "empty_fraction": 0.391922,
+          "extra_parameters": 131967,
+          "params_total": 1536003,
+          "seconds": 1048.79,
+          "tokens_per_second": 1952.73,
+          "best_step": 2000,
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=proto tied params=1536003"
+        },
+        {
+          "seed": 1235,
+          "val_loss": 3.602,
+          "train_final": 3.21312,
+          "train_first": 8.57649,
+          "acc": 0.279018,
+          "top5": 0.46689,
+          "bpb": 2.19894,
+          "ece": 0.0312292,
+          "entropy": 3.61862,
+          "head_time_share": 0.490916,
+          "empty_fraction": 0.391663,
+          "extra_parameters": 131967,
+          "params_total": 1536003,
+          "seconds": 832.372,
+          "tokens_per_second": 2460.44,
+          "best_step": 2000,
+          "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=proto tied params=1536003"
+        }
+      ],
+      "val_loss": {
+        "mean": 3.6137699999999997,
+        "std": 0.01664529362913141,
+        "n": 2
+      },
+      "train_final": {
+        "mean": 3.30771,
+        "std": 0.133770460864871,
+        "n": 2
+      },
+      "acc": {
+        "mean": 0.2760415,
+        "std": 0.004209406668403508,
+        "n": 2
+      },
+      "top5": {
+        "mean": 0.468688,
+        "std": 0.0025427559851468164,
+        "n": 2
+      },
+      "bpb": {
+        "mean": 2.20613,
+        "std": 0.010168195513462595,
+        "n": 2
+      },
+      "ece": {
+        "mean": 0.02658555,
+        "std": 0.006567112808913821,
+        "n": 2
+      },
+      "entropy": {
+        "mean": 3.614105,
+        "std": 0.00638517423411459,
+        "n": 2
+      },
+      "head_time_share": {
+        "mean": 0.34882650000000004,
+        "std": 0.2009448979708119,
+        "n": 2
+      },
+      "empty_fraction": {
+        "mean": 0.3917925,
+        "std": 0.00018314065632732234,
+        "n": 2
+      },
+      "params_total": {
+        "mean": 1536003.0,
+        "std": 0.0,
+        "n": 2
+      },
+      "extra_parameters": {
+        "mean": 131967.0,
+        "std": 0.0,
+        "n": 2
+      },
+      "seconds": {
+        "mean": 940.5809999999999,
+        "std": 153.03063537083023,
+        "n": 2
+      },
+      "tokens_per_second": {
+        "mean": 2206.585,
+        "std": 359.0051838762221,
+        "n": 2
+      }
+    }
+  },
+  "deltas": {
+    "110_d14_hier_learn_rand": {
+      "vs_28_4l_2seed": 0.10774999999999979,
+      "vs_28_4l_5seed": 0.1020139999999996,
+      "vs_71": -1.7874599999999994
+    },
+    "110_d14_hier_learn_proto": {
+      "vs_28_4l_2seed": 0.22235999999999967,
+      "vs_28_4l_5seed": 0.21662399999999948,
+      "vs_71": -1.6728499999999995
+    }
+  }
+}

@@ -1,0 +1,108 @@
+{
+  "experiment": "110_d14_hier_learn_proto",
+  "seeds": [
+    {
+      "seed": 1234,
+      "val_loss": 3.62554,
+      "train_final": 3.4023,
+      "train_first": 8.57563,
+      "acc": 0.273065,
+      "top5": 0.470486,
+      "bpb": 2.21332,
+      "ece": 0.0219419,
+      "entropy": 3.60959,
+      "head_time_share": 0.206737,
+      "empty_fraction": 0.391922,
+      "extra_parameters": 131967,
+      "params_total": 1536003,
+      "seconds": 1048.79,
+      "tokens_per_second": 1952.73,
+      "best_step": 2000,
+      "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=proto tied params=1536003"
+    },
+    {
+      "seed": 1235,
+      "val_loss": 3.602,
+      "train_final": 3.21312,
+      "train_first": 8.57649,
+      "acc": 0.279018,
+      "top5": 0.46689,
+      "bpb": 2.19894,
+      "ece": 0.0312292,
+      "entropy": 3.61862,
+      "head_time_share": 0.490916,
+      "empty_fraction": 0.391663,
+      "extra_parameters": 131967,
+      "params_total": 1536003,
+      "seconds": 832.372,
+      "tokens_per_second": 2460.44,
+      "best_step": 2000,
+      "model": "vocab=1024 d_model=128 layers=4 heads=4/2 head_dim=64 ffn=571 ctx=64 norm=rms/sandwich pos=rope ffn_kind=swiglu head_dim_override=64 window=16/array layer_scale layer_rope_theta layer_partial_rope qk_norm hier_head hier_learnable=proto tied params=1536003"
+    }
+  ],
+  "val_loss": {
+    "mean": 3.6137699999999997,
+    "std": 0.01664529362913141,
+    "n": 2
+  },
+  "train_final": {
+    "mean": 3.30771,
+    "std": 0.133770460864871,
+    "n": 2
+  },
+  "acc": {
+    "mean": 0.2760415,
+    "std": 0.004209406668403508,
+    "n": 2
+  },
+  "top5": {
+    "mean": 0.468688,
+    "std": 0.0025427559851468164,
+    "n": 2
+  },
+  "bpb": {
+    "mean": 2.20613,
+    "std": 0.010168195513462595,
+    "n": 2
+  },
+  "ece": {
+    "mean": 0.02658555,
+    "std": 0.006567112808913821,
+    "n": 2
+  },
+  "entropy": {
+    "mean": 3.614105,
+    "std": 0.00638517423411459,
+    "n": 2
+  },
+  "head_time_share": {
+    "mean": 0.34882650000000004,
+    "std": 0.2009448979708119,
+    "n": 2
+  },
+  "empty_fraction": {
+    "mean": 0.3917925,
+    "std": 0.00018314065632732234,
+    "n": 2
+  },
+  "params_total": {
+    "mean": 1536003.0,
+    "std": 0.0,
+    "n": 2
+  },
+  "extra_parameters": {
+    "mean": 131967.0,
+    "std": 0.0,
+    "n": 2
+  },
+  "seconds": {
+    "mean": 940.5809999999999,
+    "std": 153.03063537083023,
+    "n": 2
+  },
+  "tokens_per_second": {
+    "mean": 2206.585,
+    "std": 359.0051838762221,
+    "n": 2
+  }
+}
