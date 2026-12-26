@@ -531,3 +531,24 @@ wd/clip sweep не делался.
     2.1919 / 0.0208; fullval BPB 2.2907 → 2.2608 → 2.2590.
 - **Вывод:** PPMI-init уверенно переносится на Qwen4 (untied + HC/PLE/MoE/GDN);
   `qwen4 + PPMI + EMA` практически догоняет `gemma3` (3.59040 vs 3.58861, +0.00179).
+
+## 19. D12: EMA — β, partial EMA, self-distill KL (26.12.2026)
+
+Ветка `mech/107-d12-ema` от 103 (коммит `aa7239a`), отчёт
+`results/tessera_progress/107_d12_ema/experiment.md`.
+
+- Реализованы `LLM_EMA_PARTIAL`/`LLM_EMA_SCOPE` (0=все параметры, 1=только `block.*`,
+  2=блоки без norm/scale) и **self-distill KL** (`LLM_SELF_DISTILL=λ`,
+  `LLM_SELF_DISTILL_TEMP=T`; учитель — EMA-веса θ̄, KL(p_student‖p_teacher), градиент
+  только в студента). Clean Debug/Release: Model 49/49, Train 58/58.
+- На рецепте чемпиона (EMA β=0.995 + rms2 + lr=1e-3; 3.32339 / fullval 3.44795):
+  - β=0.99 — +0.00695 (2 сида, хуже);
+  - partial EMA (scope=1) — +0.00477 (2 сида, хуже);
+  - **β=0.997** (5 сидов): val **3.32086 ± 0.00410** (Δ −0.00253, 5/5); fullval
+    **3.44345 ± 0.00830** (Δ −0.00450, 5/5); acc 31.51 %, top5 51.65 %, BPB 2.0273;
+  - **self-distill KL λ=0.1, T=1** (5 сидов): val **3.31594 ± 0.00479** (Δ −0.00745,
+    5/5; top5 51.94 %, BPB 2.0243); fullval **3.44622 ± 0.00848** (Δ −0.00173, 3/5 —
+    в пределах std); +один forward учителя на шаг (~580–713 с/сид).
+- **Вывод:** β=0.997 — наиболее устойчив по обеим метрикам; self-distill силён по val,
+  но fullval-эффект в пределах шума; partial EMA вредна; однозначного нового чемпиона
+  нет — рекомендована проверка комбинации `β=0.997 + self-distill λ=0.1`.
