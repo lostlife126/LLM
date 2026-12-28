@@ -2170,11 +2170,24 @@ C — ~8–14 ч; D — ~13–20 ч; E — не сейчас.
   не grad_clip (±0.003–0.005); warmup 201 −0.008. Выводы: главные вредные фичи gemma4_wide —
   `attn_scale_scalar=1`, sliding window, softcap, shared KV, partial RoPE; полезна PLE (+0.135 при off)
   и per-layer head_dim; GQA2 не нужен; для gemma4 использовать lr≈7e-4.
-- **Волна 1 (следующая)**: PPMI rms0.04 + scale24/scale_per_layer + sliding_off/softcap_off на
-  `gemma4_wide` (5 сидов + fullval при позитиве); shared KV + per-layer low-rank адаптеры; untied head;
-  lr=7e-4 на wide; комбинации лучших фиксов.
-- **Волна 2**: PLE 2.0 (n-gram/contextual, shared/factorized, PLE-PPMI init, ple_dim), MoE глубже
-  (fine-grained + 2 shared / top-8 / MoE по слоям / expert-choice), Mixture-of-Depths.
+- **Волна 1 — выполнена 28.12.2026** (коммит ветки `39ed69a`, отчёт
+  `results/tessera_progress/118_gemma4_wave1/experiment.md`): найден и исправлен баг сериализации
+  `attn_scale_per_layer` (kVersion 22→23; старые v22 — через `LLM_EVAL_ATTN_SCALE_PER_LAYER=1`).
+  Ref-протокол, 5 сидов:
+  * **лучший dense — `gemma4_wide:attn_scale_per_layer=true` + PPMI rms0.04: val 3.51311 ± 0.00926,
+    fullval 3.60855 ± 0.00695** — лучше `gemma4_moe` combo+PPMI (3.54304/3.63511) и gemma3 ref
+    (3.58861/3.68160); PPMI на dense wide даёт −0.127 к perscale;
+  * `perscale + untied lm_head` (бюджет-компенсация FFN): **3.59467 ± 0.01156 / fullval 3.68910** —
+    сильный структурный фикс (−0.058 к scale24), уступает только PPMI-dense;
+  * `perscale + shared_kv_rank=4` (адаптеры shared KV): **3.63834 ± 0.01156 / fullval 3.72938** —
+    небольшой плюс (−0.014 к scale24), +1408 params;
+  * `lr=7e-4, clip=5` на wide `scale24`: **3.41469 ± 0.03203** (2 сида, −0.230 к ref scale24) —
+    большой буст и на wide; нужен matched-протокол (Волна 2);
+  * комбинации `sliding_window_off`/`softcap_off`/`partial_rope=false` с scale24/perscale не
+    аддитивны (≈уровень scale24/perscale).
+- **Волна 2 (выполняется)**: PLE 2.0 (n-gram/contextual, shared/factorized PLE, PLE-PPMI init,
+  ple_dim), MoE глубже (fine-grained + 2 shared / top-8 / MoE по слоям / expert-choice),
+  Mixture-of-Depths; плюс matched-протокол lr=7e-4 (контроль + фичи), PPMI+untied, PPMI+kvrank4.
 - **Волна 3 (позже)**: Gemma4-GDN hybrid (local→GDN, global→full), топологический ребаланс
   (6L/8L×128 vs 10L×112).
 
