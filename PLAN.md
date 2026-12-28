@@ -2185,9 +2185,32 @@ C — ~8–14 ч; D — ~13–20 ч; E — не сейчас.
     большой буст и на wide; нужен matched-протокол (Волна 2);
   * комбинации `sliding_window_off`/`softcap_off`/`partial_rope=false` с scale24/perscale не
     аддитивны (≈уровень scale24/perscale).
-- **Волна 2 (выполняется)**: PLE 2.0 (n-gram/contextual, shared/factorized PLE, PLE-PPMI init,
-  ple_dim), MoE глубже (fine-grained + 2 shared / top-8 / MoE по слоям / expert-choice),
-  Mixture-of-Depths; плюс matched-протокол lr=7e-4 (контроль + фичи), PPMI+untied, PPMI+kvrank4.
+- **Волна 2 — выполнена 28.12.2026** (коммит ветки `ad339ed`, отчёт
+  `results/tessera_progress/119_gemma4_wave2/experiment.md`): реализованы `ple_shared_table`
+  (общая PLE-таблица, `gemma4_wide` 1 536 130 → 1 241 218, −19.2 %), `LLM_PLE_INIT`
+  (PPMI-инициализация PLE), `moe_layer_mask`, `moe_expert_choice`, `mod_capacity`
+  (Mixture-of-Depths прототип); `kVersion 24`; `Model`/`Train`/smoke зелёные.
+  * **Новый лучший gemma4:** `gemma4_wide:attn_scale_per_layer=true` + PPMI rms0.04 +
+    **lr=7e-4, clip=5**: 5с val **3.38405 ± 0.01276**, fullval **3.50012 ± 0.00936** —
+    лучше `gemma3` screening val (3.40398) на −0.0199, `gemma3` ref fullval (3.68160) на
+    −0.1815, `gemma4_moe combo+PPMI` (3.54304/3.63511) на −0.159/−0.135, прежнего
+    `perscale+PPMI` (3.51311/3.60855) на −0.129/−0.108; matched lr7e-4 control wide
+    3.43841; perscale lr7e-4 3.40562; PPMI поверх perscale lr7e-4 −0.0214.
+  * **PLE 2.0:** `ple_shared_table` + perscale + PPMI (ref): 5с val **3.51587 ± 0.00663**,
+    fullval **3.61100 ± 0.00475** — паритет с `perscale+PPMI` (3.51311/3.60855) при
+    −19.2 % параметров (лучший efficiency-вариант); `LLM_PLE_INIT` +0.0052 (не помогает);
+    `ple_dim=16` +0.0163 (хуже); `ple_dim=64` не запускался.
+  * **PPMI+untied:** 3.53098 (+0.018 к tied `perscale+PPMI` — хуже); **PPMI+kvrank4
+    strict-budget** (1 536 194): 3.50626 (2с, −0.014 к 2с-базе, 5 сидов не добирались).
+  * **MoE глубже:** `gemma4_moe perscale top4+PPMI` 3.53838 (≈ combo+PPMI, хуже dense);
+    16 routed top4 h11 3.55034 (хуже); MoD/MoE top8/2shared/mask/EC — не запускались.
+  * **lr7e-4 matched:** lr/clip даёт большой буст (control 3.43841 против ref 3.71165);
+    perscale (−0.0328) и PPMI (−0.0214) складываются.
+- **Волна 3 (следующая, обсуждается)**: Gemma4-GDN hybrid (local→GDN, global→full),
+  топологический ребаланс (6L/8L×128 vs 10L×112), контекстный/n-gram PLE (порт Qwen4 PLE),
+  `ple_shared + ple_dim=64`, MoD causal 2 сида, MoE top8/2shared/mask/EC; плюс проверка
+  соседних lr/clip и EMA на новом лучшем рецепте; 5-сидовый `gemma3` на lr7e-4 для
+  честного сравнения.
 - **Волна 3 (позже)**: Gemma4-GDN hybrid (local→GDN, global→full), топологический ребаланс
   (6L/8L×128 vs 10L×112).
 
