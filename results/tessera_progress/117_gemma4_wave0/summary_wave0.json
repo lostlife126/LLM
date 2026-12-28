@@ -1,0 +1,564 @@
+{
+  "runs": {
+    "117_w0_wide_layer_scale_off": {
+      "experiment": "117_w0_wide_layer_scale_off",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.73338,
+          "acc": 0.267733,
+          "top5": 0.462674,
+          "bpb": 2.27915,
+          "mrr": 0.365738,
+          "params": 1536120,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm rope_freqs=12 qk_norm tied params=1536120",
+          "preset": "gemma4_wide:layer_output_scale=false",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.70203,
+          "acc": 0.276538,
+          "top5": 0.470858,
+          "bpb": 2.26001,
+          "mrr": 0.374499,
+          "params": 1536120,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm rope_freqs=12 qk_norm tied params=1536120",
+          "preset": "gemma4_wide:layer_output_scale=false",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.717705,
+      "std": 0.022167797590198098,
+      "acc": 0.2721355,
+      "top5": 0.466766,
+      "bpb": 2.26958,
+      "params": 1536120,
+      "delta_wide": 0.0019450000000000855,
+      "delta_scale24": 0.0730350000000004,
+      "delta_wide_per_seed": [
+        -0.0004300000000001525,
+        0.004320000000000324
+      ]
+    },
+    "117_w0_wide_softcap_off": {
+      "experiment": "117_w0_wide_softcap_off",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.71595,
+          "acc": 0.271577,
+          "top5": 0.464038,
+          "bpb": 2.26851,
+          "mrr": 0.369123,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:final_logit_softcapping=0",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.68031,
+          "acc": 0.280506,
+          "top5": 0.474082,
+          "bpb": 2.24675,
+          "mrr": 0.377612,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:final_logit_softcapping=0",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.69813,
+      "std": 0.025201285681488477,
+      "acc": 0.2760415,
+      "top5": 0.46906000000000003,
+      "bpb": 2.25763,
+      "params": 1536130,
+      "delta_wide": -0.017630000000000035,
+      "delta_scale24": 0.053460000000000285,
+      "delta_wide_per_seed": [
+        -0.01786000000000021,
+        -0.01739999999999986
+      ]
+    },
+    "117_w0_wide_sliding_off": {
+      "experiment": "117_w0_wide_sliding_off",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.66207,
+          "acc": 0.273686,
+          "top5": 0.47309,
+          "bpb": 2.23562,
+          "mrr": 0.374182,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:sliding_window_off=true",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.63692,
+          "acc": 0.279142,
+          "top5": 0.480531,
+          "bpb": 2.22026,
+          "mrr": 0.379402,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:sliding_window_off=true",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.649495,
+      "std": 0.017783735546841675,
+      "acc": 0.276414,
+      "top5": 0.4768105,
+      "bpb": 2.2279400000000003,
+      "params": 1536130,
+      "delta_wide": -0.06626500000000002,
+      "delta_scale24": 0.004825000000000301,
+      "delta_wide_per_seed": [
+        -0.07174000000000014,
+        -0.0607899999999999
+      ]
+    },
+    "117_w0_wide_uniform_ffn192": {
+      "experiment": "117_w0_wide_uniform_ffn192",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.73661,
+          "acc": 0.270461,
+          "top5": 0.460565,
+          "bpb": 2.28112,
+          "mrr": 0.366852,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=192 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:layer_ffn_hidden=192",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.68232,
+          "acc": 0.277034,
+          "top5": 0.472966,
+          "bpb": 2.24798,
+          "mrr": 0.375598,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=192 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:layer_ffn_hidden=192",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.709465,
+      "std": 0.03838882715061794,
+      "acc": 0.27374750000000003,
+      "top5": 0.4667655,
+      "bpb": 2.26455,
+      "params": 1536130,
+      "delta_wide": -0.006295000000000162,
+      "delta_scale24": 0.06479500000000016,
+      "delta_wide_per_seed": [
+        0.0028000000000001357,
+        -0.015390000000000015
+      ]
+    },
+    "117_w0_wide_gqa2_scale24": {
+      "experiment": "117_w0_wide_gqa2_scale24",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.64378,
+          "acc": 0.282614,
+          "top5": 0.475446,
+          "bpb": 2.22445,
+          "mrr": 0.381025,
+          "params": 1536018,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/2 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536018",
+          "preset": "gemma4_wide:n_kv_heads=2,attn_scale_scalar=24,layer_ffn_hidden=153:153:153:153:318:153:153:153:153:319",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.64343,
+          "acc": 0.278398,
+          "top5": 0.475818,
+          "bpb": 2.22424,
+          "mrr": 0.377972,
+          "params": 1536018,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/2 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536018",
+          "preset": "gemma4_wide:n_kv_heads=2,attn_scale_scalar=24,layer_ffn_hidden=153:153:153:153:318:153:153:153:153:319",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.643605,
+      "std": 0.0002474873734153429,
+      "acc": 0.280506,
+      "top5": 0.475632,
+      "bpb": 2.224345,
+      "params": 1536018,
+      "delta_wide": -0.07215499999999997,
+      "delta_scale24": -0.0010649999999996496,
+      "delta_wide_per_seed": [
+        -0.09003000000000005,
+        -0.054279999999999884
+      ]
+    },
+    "117_w0_wide_perscale": {
+      "experiment": "117_w0_wide_perscale",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.65599,
+          "acc": 0.278274,
+          "top5": 0.478671,
+          "bpb": 2.23191,
+          "mrr": 0.376514,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_per_layer attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:attn_scale_per_layer=true",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.62493,
+          "acc": 0.283358,
+          "top5": 0.482143,
+          "bpb": 2.21294,
+          "mrr": 0.382901,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_per_layer attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:attn_scale_per_layer=true",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.64046,
+      "std": 0.02196273662365423,
+      "acc": 0.280816,
+      "top5": 0.48040700000000003,
+      "bpb": 2.2224250000000003,
+      "params": 1536130,
+      "delta_wide": -0.07529999999999992,
+      "delta_scale24": -0.004209999999999603,
+      "delta_wide_per_seed": [
+        -0.07782,
+        -0.07277999999999984
+      ]
+    },
+    "117_w0_g4_lr7_clip1": {
+      "experiment": "117_w0_g4_lr7_clip1",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.57185,
+          "acc": 0.28497,
+          "top5": 0.479663,
+          "bpb": 2.18054,
+          "mrr": 0.383056,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.53074,
+          "acc": 0.28745,
+          "top5": 0.485367,
+          "bpb": 2.15544,
+          "mrr": 0.387167,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.551295,
+      "std": 0.029069159774578798,
+      "acc": 0.28620999999999996,
+      "top5": 0.482515,
+      "bpb": 2.16799,
+      "params": 863754,
+      "delta_wide": -0.16446499999999986,
+      "delta_scale24": -0.09337499999999954,
+      "delta_wide_per_seed": [
+        -0.1619600000000001,
+        -0.16696999999999962
+      ]
+    },
+    "117_w0_g4_lr3_clip5": {
+      "experiment": "117_w0_g4_lr3_clip5",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 4.03162,
+          "acc": 0.234251,
+          "top5": 0.420759,
+          "bpb": 2.46122,
+          "mrr": 0.32944,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 5,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 4.01838,
+          "acc": 0.234747,
+          "top5": 0.420139,
+          "bpb": 2.45314,
+          "mrr": 0.328247,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 5,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 4.025,
+      "std": 0.009362093782910303,
+      "acc": 0.234499,
+      "top5": 0.42044899999999996,
+      "bpb": 2.45718,
+      "params": 863754,
+      "delta_wide": 0.3092400000000004,
+      "delta_scale24": 0.3803300000000007,
+      "delta_wide_per_seed": [
+        0.29781000000000013,
+        0.3206699999999998
+      ]
+    },
+    "117_w0_g4_lr7_clip5_w201": {
+      "experiment": "117_w0_g4_lr7_clip5_w201",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.55202,
+          "acc": 0.284102,
+          "top5": 0.482887,
+          "bpb": 2.16843,
+          "mrr": 0.38346,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 5,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.54066,
+          "acc": 0.28559,
+          "top5": 0.485863,
+          "bpb": 2.1615,
+          "mrr": 0.38521,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 5,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.54634,
+      "std": 0.008032733034279363,
+      "acc": 0.28484600000000004,
+      "top5": 0.484375,
+      "bpb": 2.164965,
+      "params": 863754,
+      "delta_wide": -0.16942000000000013,
+      "delta_scale24": -0.0983299999999998,
+      "delta_wide_per_seed": [
+        -0.1817899999999999,
+        -0.1570499999999999
+      ]
+    }
+  },
+  "baselines": {
+    "wide_base": {
+      "experiment": "91_gemma4_wide",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.73381,
+          "acc": 0.267981,
+          "top5": 0.464286,
+          "bpb": 2.27941,
+          "mrr": 0.366019,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.69771,
+          "acc": 0.275794,
+          "top5": 0.473586,
+          "bpb": 2.25737,
+          "mrr": 0.374708,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.71576,
+      "std": 0.025526554800834537,
+      "acc": 0.2718875,
+      "top5": 0.468936,
+      "bpb": 2.26839,
+      "params": 1536130
+    },
+    "scale24": {
+      "experiment": "100_d19_attn_scale24",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.65881,
+          "acc": 0.277778,
+          "top5": 0.474578,
+          "bpb": 2.23363,
+          "mrr": 0.376173,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:attn_scale_scalar=24",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.63053,
+          "acc": 0.282614,
+          "top5": 0.484375,
+          "bpb": 2.21636,
+          "mrr": 0.382226,
+          "params": 1536130,
+          "model": "vocab=1024 d_model=112 layers=10 heads=8/1 head_dim=24 ffn=160 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=24 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=24 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=12 qk_norm tied params=1536130",
+          "preset": "gemma4_wide:attn_scale_scalar=24",
+          "steps_run": 2000,
+          "lr": 0.0003,
+          "grad_clip": 1,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.6446699999999996,
+      "std": 0.019996979771955622,
+      "acc": 0.280196,
+      "top5": 0.47947649999999997,
+      "bpb": 2.224995,
+      "params": 1536130
+    },
+    "control90": {
+      "experiment": "90_gemma4_control",
+      "seeds": [
+        {
+          "seed": 1234,
+          "val": 3.56726,
+          "acc": 0.279638,
+          "top5": 0.477555,
+          "bpb": 2.17773,
+          "mrr": 0.379443,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 5,
+          "runtime_s": null
+        },
+        {
+          "seed": 1235,
+          "val": 3.54171,
+          "acc": 0.283358,
+          "top5": 0.484499,
+          "bpb": 2.16214,
+          "mrr": 0.383684,
+          "params": 863754,
+          "model": "vocab=1024 d_model=64 layers=10 heads=4/1 head_dim=32 ffn=128 ctx=64 norm=rms/sandwich pos=rope ffn_kind=geglu head_dim_override=32 emb_scale logit_softcap=30 window=16/5 rope_local=10000 attn_scalar=1 per_layer_head_dim per_layer_ffn shared_kv=5 ple=32 v_norm layer_scale rope_freqs=16 qk_norm tied params=863754",
+          "preset": "gemma4",
+          "steps_run": 2000,
+          "lr": 0.0007,
+          "grad_clip": 5,
+          "runtime_s": null
+        }
+      ],
+      "n": 2,
+      "mean": 3.554485,
+      "std": 0.018066578259316263,
+      "acc": 0.281498,
+      "top5": 0.481027,
+      "bpb": 2.1699349999999997,
+      "params": 863754
+    }
+  }
+}

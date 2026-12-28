@@ -2153,4 +2153,29 @@ C — ~8–14 ч; D — ~13–20 ч; E — не сейчас.
 
 **Приоритет (предложение):** A1–A3 → D19 (разобраться с `gemma4_wide`) → C8/D11 по ресурсу.
 
+### Gemma4 Lab — улучшение Gemma 4 на отдельной ветке (28.12.2026)
+
+Ветка **`arch/gemma4-lab`** (от `mech/102-d11-gemma4-moe`); оригинальный пресет `gemma4` не изменяется
+(все варианты — override/новые имена). План: Волна 0 (диагностика) → Волна 1 (проверенные фиксы + бюджет)
+→ Волна 2 (PLE 2.0 / MoE глубже / MoD) → далее гибридизация GDN и топология.
+
+- **Волна 0 — выполнена 28.12.2026** (коммит ветки `d87443b`; отчёт
+  `results/tessera_progress/117_gemma4_wave0/experiment.md`): портированы override-ключи D19
+  (`layer_head_dim`, `layer_ffn_hidden`, `partial_rope=false`, `sliding_window_off=true`) и
+  добавлен `attn_scale_per_layer` (масштаб `1/√head_dim(layer)`). `gemma4_wide` (ref-протокол, 2 сида;
+  база 3.71576, scale24 3.64467): **`sliding_window_off` −0.06627** (3.64949, 2/2 — скользящее окно
+  вредит на seq64), **`softcap_off` −0.01763** (3.69813, 2/2), `attn_scale_per_layer` −0.00421
+  (3.64046, 2/2), GQA2 −0.00106 (1/2, шум), `layer_output_scale_off` +0.00195, `uniform_ffn192` −0.00630.
+  Оригинальная `gemma4`: разница ref 4.03 vs screening 3.56 объясняется **lr** (3e-4→7e-4: −0.475…−0.483),
+  не grad_clip (±0.003–0.005); warmup 201 −0.008. Выводы: главные вредные фичи gemma4_wide —
+  `attn_scale_scalar=1`, sliding window, softcap, shared KV, partial RoPE; полезна PLE (+0.135 при off)
+  и per-layer head_dim; GQA2 не нужен; для gemma4 использовать lr≈7e-4.
+- **Волна 1 (следующая)**: PPMI rms0.04 + scale24/scale_per_layer + sliding_off/softcap_off на
+  `gemma4_wide` (5 сидов + fullval при позитиве); shared KV + per-layer low-rank адаптеры; untied head;
+  lr=7e-4 на wide; комбинации лучших фиксов.
+- **Волна 2**: PLE 2.0 (n-gram/contextual, shared/factorized, PLE-PPMI init, ple_dim), MoE глубже
+  (fine-grained + 2 shared / top-8 / MoE по слоям / expert-choice), Mixture-of-Depths.
+- **Волна 3 (позже)**: Gemma4-GDN hybrid (local→GDN, global→full), топологический ребаланс
+  (6L/8L×128 vs 10L×112).
+
 
