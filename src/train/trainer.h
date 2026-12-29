@@ -110,6 +110,12 @@ struct TrainConfig {
   int64_t jepa_mask_len = 6;     // masked: длина блока
   int64_t jepa_mask_id = 0;      // masked: id токена-маски
   int64_t jepa_pretrain_steps = 0;  // masked: шагов JEPA-претрейна (затем CE)
+  // 122_jepa_v3: расписание lambda и masked-view aux (env-gated, default off).
+  int64_t jepa_lambda_ramp = 0;   // шагов линейного роста lambda от 0 до jepa_lambda (0 = без ramp)
+  int64_t jepa_stop = 0;          // шаг (0-based), с которого JEPA выключается (0 = до конца)
+  int64_t jepa_view = 0;          // 0 = A/B (next/mean_span/masked_pretrain), 1 = masked-view aux
+  int64_t jepa_view_target = 0;   // view=1: 0 = EMA-учитель (ema), 1 = stop-grad чистого студента (self)
+  float jepa_temperature = 0.1f;  // loss_kind=2 (InfoNCE): температура
 
   uint64_t seed = 1234;
   bool verbose = true;
@@ -300,6 +306,12 @@ struct TrainReport {
   int64_t jepa_loss_kind = 0;
   int64_t jepa_vicreg_mode = 0;
   int64_t jepa_pretrain_steps = 0;
+  int64_t jepa_lambda_ramp = 0;
+  int64_t jepa_stop = 0;
+  int64_t jepa_view = 0;
+  int64_t jepa_view_target = 0;
+  float jepa_temperature = 0.0f;
+  float jepa_lambda_eff_mean = 0.0f;
   float jepa_p_norm_mean = 0.0f;
   float jepa_p_norm_final = 0.0f;
   float jepa_z_norm_mean = 0.0f;

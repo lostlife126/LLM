@@ -1028,9 +1028,12 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   // 120_jepa: активен только при явном флаге и lambda>0. lambda=0/off даёт
   // бит-в-бит поведение как без механизма (ни предиктора, ни учителя).
   const bool jepa_active =
-      config.jepa && (config.jepa_lambda > 0.0f ||
-                      (config.jepa_target == 2 &&
-                       config.jepa_pretrain_steps > 0));
+      config.jepa &&
+      (config.jepa_lambda > 0.0f ||
+       (config.jepa_view == 0 && config.jepa_target == 2 &&
+        config.jepa_pretrain_steps > 0));
+  const bool jepa_needs_teacher =
+      jepa_active && !(config.jepa_view == 1 && config.jepa_view_target == 1);
   if (config.jepa) {
     LLM_CHECK_MSG(std::isfinite(config.jepa_lambda) &&
                       config.jepa_lambda >= 0.0f,
@@ -1038,9 +1041,21 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
                       << config.jepa_lambda);
   }
   if (config.jepa) {
+    LLM_CHECK_MSG(config.jepa_view >= 0 && config.jepa_view <= 1,
+                  "JEPA: view must be 0|1");
+    LLM_CHECK_MSG(config.jepa_view_target >= 0 && config.jepa_view_target <= 1,
+                  "JEPA: view_target must be 0|1");
+    LLM_CHECK_MSG(config.jepa_lambda_ramp >= 0,
+                  "JEPA: lambda_ramp must be >= 0");
+    LLM_CHECK_MSG(config.jepa_stop >= 0 &&
+                      (config.jepa_stop == 0 || config.jepa_stop <= config.steps),
+                  "JEPA: stop out of [0, steps]");
+    LLM_CHECK_MSG(std::isfinite(config.jepa_temperature) &&
+                      config.jepa_temperature > 0.0f,
+                  "JEPA: temperature must be finite and > 0");
     LLM_CHECK_MSG(config.jepa_target >= 0 && config.jepa_target <= 2,
                   "JEPA: target должен быть 0|1|2");
-    LLM_CHECK_MSG(config.jepa_loss_kind >= 0 && config.jepa_loss_kind <= 1,
+    LLM_CHECK_MSG(config.jepa_loss_kind >= 0 && config.jepa_loss_kind <= 2,
                   "JEPA: loss_kind должен быть 0|1");
     LLM_CHECK_MSG(config.jepa_vicreg_mode >= 0 &&
                       config.jepa_vicreg_mode <= 1,
@@ -1053,15 +1068,18 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     LLM_CHECK_MSG(config.jepa_pretrain_steps >= 0 &&
                       config.jepa_pretrain_steps <= config.steps,
                   "JEPA: pretrain_steps вне [0, steps]");
-    LLM_CHECK_MSG(config.jepa_target != 2 || config.jepa_pretrain_steps > 0,
+    LLM_CHECK_MSG(config.jepa_view != 0 || config.jepa_target != 2 ||
+                      config.jepa_pretrain_steps > 0,
                   "JEPA: target=masked требует pretrain_steps > 0");
-    LLM_CHECK_MSG(config.jepa_target != 2 ||
+    LLM_CHECK_MSG((config.jepa_view == 0 && config.jepa_target != 2) ||
                       (config.jepa_mask_len <= seq &&
                        config.jepa_mask_id >= 0 &&
                        config.jepa_mask_id < model->config().vocab_size),
                   "JEPA: некорректные параметры masked-режима");
   }
   if (jepa_active) {
+    LLM_CHECK_MSG(config.jepa_stop == 0 || config.jepa_stop > config.jepa_start,
+                  "JEPA: stop must be greater than start");
     LLM_CHECK_MSG(config.jepa_k >= 1, "JEPA: K должен быть >= 1, задано "
                                           << config.jepa_k);
     LLM_CHECK_MSG(config.jepa_dim > 0, "JEPA: DIM должен быть > 0, задано "
@@ -1213,11 +1231,13 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   std::vector<Tensor> jepa_student_backup;
   Tensor jepa_cov_mask;
   if (jepa_active) {
-    snapshot_weights(model_params, &jepa_teacher_weights);
-    jepa_student_backup.reserve(model_params.size());
-    for (std::size_t i = 0; i < model_params.size(); ++i) {
-      jepa_student_backup.push_back(
-          Tensor::zeros(model_params[i].value->value().shape()));
+    if (jepa_needs_teacher) {
+      snapshot_weights(model_params, &jepa_teacher_weights);
+      jepa_student_backup.reserve(model_params.size());
+      for (std::size_t i = 0; i < model_params.size(); ++i) {
+        jepa_student_backup.push_back(
+            Tensor::zeros(model_params[i].value->value().shape()));
+      }
     }
     const int64_t d_model = model->config().d_model;
     if (config.jepa_vicreg > 0.0f) {
@@ -1240,6 +1260,11 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     report.jepa_loss_kind = config.jepa_loss_kind;
     report.jepa_vicreg_mode = config.jepa_vicreg_mode;
     report.jepa_pretrain_steps = config.jepa_pretrain_steps;
+    report.jepa_lambda_ramp = config.jepa_lambda_ramp;
+    report.jepa_stop = config.jepa_stop;
+    report.jepa_view = config.jepa_view;
+    report.jepa_view_target = config.jepa_view_target;
+    report.jepa_temperature = config.jepa_temperature;
   }
   std::vector<double> group_grad_sums(static_cast<std::size_t>(group_count), 0.0);
   std::vector<double> group_grad_max_sq(static_cast<std::size_t>(group_count), 0.0);
@@ -1256,6 +1281,7 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   double jepa_p_norm_sum = 0.0;
   double jepa_z_norm_sum = 0.0;
   double jepa_pred_grad_norm_sum = 0.0;
+  double jepa_lambda_eff_sum = 0.0;
   double backward_total = 0.0;
   double optimizer_total = 0.0;
   double validation_total = 0.0;
@@ -1293,13 +1319,30 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     autograd::Var loss;
     double forward_seconds = 0.0;
     double backward_seconds = 0.0;
+    const bool jepa_in_window =
+        jepa_active && (config.jepa_stop <= 0 || step < config.jepa_stop);
+    const bool jepa_view_masked = jepa_active && config.jepa_view == 1;
     const bool masked_pretrain =
-        jepa_active && config.jepa_target == 2 &&
+        jepa_in_window && config.jepa_view == 0 && config.jepa_target == 2 &&
         step < config.jepa_pretrain_steps;
     const bool jepa_step =
-        jepa_active &&
-        (masked_pretrain ||
-         (config.jepa_target != 2 && step >= config.jepa_start));
+        jepa_in_window &&
+        (jepa_view_masked
+             ? step >= config.jepa_start
+             : (masked_pretrain ||
+                (config.jepa_target != 2 && step >= config.jepa_start)));
+    float jepa_lambda_eff = config.jepa_lambda;
+    if (config.jepa_lambda_ramp > 0) {
+      int64_t since = step - config.jepa_start + 1;
+      if (since < 0) {
+        since = 0;
+      }
+      if (since > config.jepa_lambda_ramp) {
+        since = config.jepa_lambda_ramp;
+      }
+      jepa_lambda_eff *= static_cast<float>(since) /
+                         static_cast<float>(config.jepa_lambda_ramp);
+    }
     float jepa_loss_step = 0.0f;
     float jepa_inv_step = 0.0f;
     float jepa_var_step = 0.0f;
@@ -1310,7 +1353,7 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     Tensor jepa_teacher_hidden;
     std::vector<int32_t> student_ids = ids;
     std::vector<uint8_t> jepa_mask;  // 1 = целевая (замаскированная) позиция
-    if (masked_pretrain) {
+    if (masked_pretrain || (jepa_step && jepa_view_masked)) {
       jepa_mask.assign(static_cast<std::size_t>(config.batch_size * seq), 0);
       Rng mask_rng(config.seed * 0x9e3779b97f4a7c15ULL ^
                    (static_cast<std::uint64_t>(step) + 1) *
@@ -1338,33 +1381,41 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
       // Учитель: временно подменяем веса модели на EMA-веса θ̄, считаем
       // скрытые состояния без графа и без dropout (вне TrainingScope),
       // затем восстанавливаем веса студента θ до прямого прохода студента.
-      copy_params_to_tensors(model_params, &jepa_student_backup);
-      ema_copy_weights(model_params, jepa_teacher_weights);
-      {
-        const autograd::NoGradGuard no_grad;
-        autograd::Var teacher_hidden;
-        model->forward(ids, config.batch_size, seq, 0, nullptr, nullptr,
-                       nullptr, &teacher_hidden, masked_pretrain);
-        jepa_teacher_hidden = teacher_hidden.value().clone().contiguous();
+      if (jepa_needs_teacher) {
+        copy_params_to_tensors(model_params, &jepa_student_backup);
+        ema_copy_weights(model_params, jepa_teacher_weights);
+        {
+          const autograd::NoGradGuard no_grad;
+          autograd::Var teacher_hidden;
+          model->forward(ids, config.batch_size, seq, 0, nullptr, nullptr,
+                         nullptr, &teacher_hidden, masked_pretrain);
+          jepa_teacher_hidden = teacher_hidden.value().clone().contiguous();
+        }
+        ema_copy_weights(model_params, jepa_student_backup);
       }
-      ema_copy_weights(model_params, jepa_student_backup);
     }
     {
       const nn::TrainingScope training(config.seed * 1000003u +
                                        static_cast<uint64_t>(step));
       const Clock::time_point forward_start = Clock::now();
       autograd::Var student_hidden;
+      autograd::Var masked_student_hidden;
       if (masked_pretrain) {
         model->forward(student_ids, config.batch_size, seq, 0, nullptr,
                        nullptr, nullptr, &student_hidden, true);
       } else {
         loss = model->loss(ids, config.batch_size, seq, stats_pointer,
                            jepa_step ? &student_hidden : nullptr);
+        if (jepa_step && jepa_view_masked) {
+          model->forward(student_ids, config.batch_size, seq, 0, nullptr,
+                         nullptr, nullptr, &masked_student_hidden, false);
+        }
       }
       if (jepa_step) {
         const int64_t k = config.jepa_k;
         const int64_t d_model = model->config().d_model;
-        const int64_t count = masked_pretrain ? seq : seq - k;
+        const bool jepa_masked_weighting = masked_pretrain || jepa_view_masked;
+        const int64_t count = jepa_masked_weighting ? seq : seq - k;
         const int64_t rows = config.batch_size * count;
         // Предиктор g(h): MLP d -> hidden -> d с SiLU.
         autograd::Var p_flat;
@@ -1376,6 +1427,18 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
           z_flat = autograd::reshape(
               autograd::Var::constant(jepa_teacher_hidden),
               Shape({rows, d_model}));
+        } else if (jepa_view_masked) {
+          const autograd::Var pred3d = jepa_fc2.forward(
+              autograd::silu(jepa_fc1.forward(masked_student_hidden)));
+          p_flat = autograd::reshape(pred3d, Shape({rows, d_model}));
+          Tensor target_hidden;
+          if (config.jepa_view_target == 1) {
+            target_hidden = student_hidden.value().clone().contiguous();
+          } else {
+            target_hidden = jepa_teacher_hidden;
+          }
+          z_flat = autograd::reshape(autograd::Var::constant(target_hidden),
+                                     Shape({rows, d_model}));
         } else {
           const autograd::Var h_slice =
               autograd::slice(student_hidden, 1, 0, count);
@@ -1411,7 +1474,16 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
         const autograd::Var mse_row =
             autograd::sum(autograd::mul(diff, diff), {1}, false);
         autograd::Var inv_loss;
-        if (masked_pretrain) {
+        if (config.jepa_loss_kind == 2) {
+          const autograd::Var logits = autograd::mul_scalar(
+              autograd::matmul(p_hat, autograd::transpose(z_hat, 0, 1)),
+              1.0f / config.jepa_temperature);
+          std::vector<int32_t> targets(static_cast<std::size_t>(rows));
+          for (int64_t i = 0; i < rows; ++i) {
+            targets[static_cast<std::size_t>(i)] = static_cast<int32_t>(i);
+          }
+          inv_loss = autograd::cross_entropy(logits, targets);
+        } else if (jepa_masked_weighting) {
           const autograd::Var cos_row =
               autograd::sum(autograd::mul(p_hat, z_hat), {1}, false);
           Tensor w_tensor = Tensor::uninitialized(Shape({rows}));
@@ -1493,8 +1565,10 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
           loss = jepa_total;
         } else {
           loss = autograd::add(
-              loss, autograd::mul_scalar(jepa_total, config.jepa_lambda));
+              loss, autograd::mul_scalar(jepa_total, jepa_lambda_eff));
         }
+        jepa_lambda_eff_sum +=
+            masked_pretrain ? 0.0 : static_cast<double>(jepa_lambda_eff);
         jepa_loss_step = *jepa_total.value().data();
         jepa_inv_step = *inv_loss.value().data();
         jepa_var_step =
@@ -1604,8 +1678,10 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     }
     if (jepa_active) {
       // Учитель — EMA весов студента, обновляется после шага оптимизатора.
-      ema_update_weights(model_params, &jepa_teacher_weights,
-                         config.jepa_ema_beta);
+      if (jepa_needs_teacher) {
+        ema_update_weights(model_params, &jepa_teacher_weights,
+                           config.jepa_ema_beta);
+      }
     }
     const double optimizer_seconds = seconds_since(optimize_start);
     const double step_seconds = seconds_since(step_start);
@@ -1850,6 +1926,8 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     report.jepa_z_norm_mean = static_cast<float>(jepa_z_norm_sum / count);
     report.jepa_pred_grad_norm_mean =
         static_cast<float>(jepa_pred_grad_norm_sum / count);
+    report.jepa_lambda_eff_mean =
+        static_cast<float>(jepa_lambda_eff_sum / count);
   }
   report.seconds = seconds_since(start_time);
   const int64_t steps_run = static_cast<int64_t>(report.train_loss.size());

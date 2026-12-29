@@ -1260,6 +1260,14 @@ void write_metrics_json(const std::string& path, const std::string& preset,
     out << ",\n    \"loss_kind\": " << report.jepa_loss_kind;
     out << ",\n    \"vicreg_mode\": " << report.jepa_vicreg_mode;
     out << ",\n    \"pretrain_steps\": " << report.jepa_pretrain_steps;
+    out << ",\n    \"lambda_ramp\": " << report.jepa_lambda_ramp;
+    out << ",\n    \"stop\": " << report.jepa_stop;
+    out << ",\n    \"view\": " << report.jepa_view;
+    out << ",\n    \"view_target\": " << report.jepa_view_target;
+    out << ",\n    \"temperature\": ";
+    write_json_number(&out, report.jepa_temperature);
+    out << ",\n    \"lambda_eff_mean\": ";
+    write_json_number(&out, report.jepa_lambda_eff_mean);
     out << ",\n    \"p_norm_mean\": ";
     write_json_number(&out, report.jepa_p_norm_mean);
     out << ",\n    \"p_norm_final\": ";
@@ -1479,6 +1487,24 @@ int main(int argc, char** argv) {
   env_int("LLM_JEPA_MASK_LEN", &train_config.jepa_mask_len);
   env_int("LLM_JEPA_MASK_ID", &train_config.jepa_mask_id);
   env_int("LLM_JEPA_PRETRAIN_STEPS", &train_config.jepa_pretrain_steps);
+  // 122_jepa_v3: расписание lambda и masked-view aux (env-gated, default off).
+  env_int("LLM_JEPA_LAMBDA_RAMP", &train_config.jepa_lambda_ramp);
+  env_int("LLM_JEPA_STOP", &train_config.jepa_stop);
+  env_int("LLM_JEPA_VIEW", &train_config.jepa_view);
+  env_float("LLM_JEPA_TEMPERATURE", &train_config.jepa_temperature);
+  const char* jepa_view_target_env = std::getenv("LLM_JEPA_VIEW_TARGET");
+  if (jepa_view_target_env != nullptr && *jepa_view_target_env != '\0') {
+    const std::string jepa_view_target_value(jepa_view_target_env);
+    if (jepa_view_target_value == "ema" || jepa_view_target_value == "0") {
+      train_config.jepa_view_target = 0;
+    } else if (jepa_view_target_value == "self" ||
+               jepa_view_target_value == "1") {
+      train_config.jepa_view_target = 1;
+    } else {
+      LLM_CHECK_MSG(false, "некорректное значение LLM_JEPA_VIEW_TARGET: "
+                               << jepa_view_target_value);
+    }
+  }
   // Длины токенов в байтах — для bits-per-byte.
   train_config.token_bytes.resize(static_cast<std::size_t>(config.vocab_size));
   for (int32_t id = 0; id < config.vocab_size; ++id) {

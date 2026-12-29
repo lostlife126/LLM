@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <string>
 #include <vector>
 
 #include "autograd/nn.h"
@@ -69,6 +70,15 @@ llm::train::TrainConfig jepa_base_config() {
   config.eval_batches = 2;
   config.verbose = false;
   return config;
+}
+
+void jepa_remove_checkpoint(const char* base) {
+  const std::string stem(base);
+  std::remove(stem.c_str());
+  std::remove((stem + ".metrics.json").c_str());
+  std::remove((stem + ".history.csv").c_str());
+  std::remove((stem + ".validation.csv").c_str());
+  std::remove((stem + ".layers.csv").c_str());
 }
 
 }  // namespace
@@ -370,4 +380,192 @@ LLM_TEST(Jepa, MeanSpanSeparateLrAndVicregTargetStdFinite) {
   LLM_CHECK(r.jepa_p_norm_mean > 0.0f);
   LLM_CHECK(r.jepa_z_norm_mean > 0.0f);
   LLM_CHECK(r.jepa_pred_grad_norm_mean > 0.0f);
+}
+
+LLM_TEST(Jepa, ViewMaskedZeroLambdaBitForBit) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 3, 1);
+  const llm::train::TrainConfig base = jepa_base_config();
+
+  llm::train::TrainConfig off = base;
+  off.checkpoint_path = "test_jepa_voff.llmw";
+  llm::train::TrainConfig view0 = base;
+  view0.jepa = true;
+  view0.jepa_view = 1;
+  view0.jepa_view_target = 1;
+  view0.jepa_lambda = 0.0f;
+  view0.checkpoint_path = "test_jepa_vzero.llmw";
+
+  Model model_off(config, 91);
+  Model model_view0(config, 91);
+  const llm::train::TrainReport report_off =
+      llm::train::train(&model_off, dataset, off);
+  const llm::train::TrainReport report_view0 =
+      llm::train::train(&model_view0, dataset, view0);
+
+  LLM_CHECK(!report_off.jepa_enabled);
+  LLM_CHECK(!report_view0.jepa_enabled);
+  LLM_CHECK_EQ(report_view0.jepa_steps, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(report_off.train_loss.size(), report_view0.train_loss.size());
+  for (std::size_t i = 0; i < report_off.train_loss.size(); ++i) {
+    LLM_CHECK_EQ(report_off.train_loss[i], report_view0.train_loss[i]);
+    LLM_CHECK_EQ(report_off.grad_norm[i], report_view0.grad_norm[i]);
+  }
+  LLM_CHECK_EQ(report_off.final_validation_loss,
+               report_view0.final_validation_loss);
+  jepa_remove_checkpoint("test_jepa_voff.llmw");
+  jepa_remove_checkpoint("test_jepa_vzero.llmw");
+}
+
+LLM_TEST(Jepa, LambdaRampAndStopWindow) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 4, 2);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 8;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 0.5f;
+  cfg.jepa_lambda_ramp = 4;
+  cfg.jepa_stop = 6;
+  cfg.jepa_target = 1;
+  cfg.jepa_k = 2;
+  cfg.jepa_dim = 8;
+  cfg.jepa_lr_mult = 5.0f;
+  cfg.jepa_loss_kind = 1;
+  cfg.jepa_vicreg = 0.0f;
+  cfg.checkpoint_path = "test_jepa_ramp_a.llmw";
+
+  llm::train::TrainConfig cfg_b = cfg;
+  cfg_b.checkpoint_path = "test_jepa_ramp_b.llmw";
+  Model a(config, 88);
+  Model b(config, 88);
+  const llm::train::TrainReport ra = llm::train::train(&a, dataset, cfg);
+  const llm::train::TrainReport rb = llm::train::train(&b, dataset, cfg_b);
+
+  LLM_CHECK(ra.jepa_enabled);
+  LLM_CHECK_EQ(ra.jepa_steps, static_cast<int64_t>(6));
+  LLM_CHECK_EQ(ra.jepa_lambda_ramp, static_cast<int64_t>(4));
+  LLM_CHECK_EQ(ra.jepa_stop, static_cast<int64_t>(6));
+  // lambda_eff = 0.5 * [1/4, 2/4, 3/4, 4/4, 4/4, 4/4]; среднее = 0.375.
+  LLM_CHECK(std::fabs(ra.jepa_lambda_eff_mean - 0.375f) < 1e-5f);
+  LLM_CHECK(std::isfinite(ra.jepa_loss_mean));
+  LLM_CHECK(ra.jepa_loss.size() == static_cast<std::size_t>(6));
+  LLM_CHECK_EQ(ra.train_loss.size(), rb.train_loss.size());
+  for (std::size_t i = 0; i < ra.train_loss.size(); ++i) {
+    LLM_CHECK_EQ(ra.train_loss[i], rb.train_loss[i]);
+    LLM_CHECK_EQ(ra.grad_norm[i], rb.grad_norm[i]);
+  }
+  jepa_remove_checkpoint("test_jepa_ramp_a.llmw");
+  jepa_remove_checkpoint("test_jepa_ramp_b.llmw");
+}
+
+LLM_TEST(Jepa, MaskedViewSelfFiniteDeterministicAndCheckpoint) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 4, 3);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 6;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 0.1f;
+  cfg.jepa_lambda_ramp = 0;
+  cfg.jepa_stop = 0;
+  cfg.jepa_view = 1;
+  cfg.jepa_view_target = 1;  // self: 2 forward, без EMA-учителя
+  cfg.jepa_dim = 8;
+  cfg.jepa_lr_mult = 5.0f;
+  cfg.jepa_loss_kind = 1;
+  cfg.jepa_vicreg = 0.0f;
+  cfg.jepa_mask_blocks = 1;
+  cfg.jepa_mask_len = 2;
+  cfg.jepa_mask_id = 0;
+  cfg.checkpoint_path = "test_jepa_view_self_a.llmw";
+
+  llm::train::TrainConfig cfg_b = cfg;
+  cfg_b.checkpoint_path = "test_jepa_view_self_b.llmw";
+  Model a(config, 67);
+  Model b(config, 67);
+  const llm::train::TrainReport ra = llm::train::train(&a, dataset, cfg);
+  const llm::train::TrainReport rb = llm::train::train(&b, dataset, cfg_b);
+  LLM_CHECK(ra.jepa_enabled);
+  LLM_CHECK_EQ(ra.jepa_view, static_cast<int64_t>(1));
+  LLM_CHECK_EQ(ra.jepa_view_target, static_cast<int64_t>(1));
+  LLM_CHECK_EQ(ra.jepa_steps, static_cast<int64_t>(6));
+  LLM_CHECK(std::isfinite(ra.jepa_loss_mean));
+  LLM_CHECK(ra.jepa_p_norm_mean > 0.0f);
+  LLM_CHECK(ra.jepa_z_norm_mean > 0.0f);
+  LLM_CHECK(ra.jepa_pred_grad_norm_mean > 0.0f);
+  LLM_CHECK_EQ(ra.train_loss.size(), rb.train_loss.size());
+  for (std::size_t i = 0; i < ra.train_loss.size(); ++i) {
+    LLM_CHECK_EQ(ra.train_loss[i], rb.train_loss[i]);
+    LLM_CHECK_EQ(ra.grad_norm[i], rb.grad_norm[i]);
+  }
+  // Чекпоинт хранит только модель; после загрузки forward совпадает.
+  Model loaded(config, 999);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(cfg.checkpoint_path, &loaded),
+               static_cast<int64_t>(cfg.steps));
+  const std::vector<int32_t> ids =
+      jepa_random_ids(2 * 8, config.vocab_size, 41);
+  const Var x = a.forward(ids, 2, 8);
+  const Var y = loaded.forward(ids, 2, 8);
+  for (int64_t i = 0; i < x.numel(); ++i) {
+    LLM_CHECK_EQ(x.value().data()[i], y.value().data()[i]);
+  }
+  jepa_remove_checkpoint("test_jepa_view_self_a.llmw");
+  jepa_remove_checkpoint("test_jepa_view_self_b.llmw");
+}
+
+LLM_TEST(Jepa, MaskedViewEmaFinite) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 4, 1);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 5;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 0.1f;
+  cfg.jepa_view = 1;
+  cfg.jepa_view_target = 0;  // ema
+  cfg.jepa_dim = 8;
+  cfg.jepa_lr_mult = 5.0f;
+  cfg.jepa_loss_kind = 1;
+  cfg.jepa_vicreg = 0.0f;
+  cfg.jepa_mask_blocks = 1;
+  cfg.jepa_mask_len = 2;
+  cfg.jepa_mask_id = 0;
+  cfg.checkpoint_path = "test_jepa_view_ema.llmw";
+  Model model(config, 73);
+  const llm::train::TrainReport r = llm::train::train(&model, dataset, cfg);
+  LLM_CHECK(r.jepa_enabled);
+  LLM_CHECK_EQ(r.jepa_view, static_cast<int64_t>(1));
+  LLM_CHECK_EQ(r.jepa_view_target, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(r.jepa_steps, static_cast<int64_t>(5));
+  LLM_CHECK(std::isfinite(r.jepa_loss_mean));
+  LLM_CHECK(r.jepa_p_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_z_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_pred_grad_norm_mean > 0.0f);
+  jepa_remove_checkpoint("test_jepa_view_ema.llmw");
+}
+
+LLM_TEST(Jepa, InfoNceLossFinite) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 4, 2);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 4;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 0.1f;
+  cfg.jepa_target = 1;
+  cfg.jepa_k = 2;
+  cfg.jepa_dim = 8;
+  cfg.jepa_lr_mult = 5.0f;
+  cfg.jepa_loss_kind = 2;
+  cfg.jepa_temperature = 0.1f;
+  cfg.jepa_vicreg = 0.0f;
+  cfg.checkpoint_path = "test_jepa_infonce.llmw";
+  Model model(config, 51);
+  const llm::train::TrainReport r = llm::train::train(&model, dataset, cfg);
+  LLM_CHECK(r.jepa_enabled);
+  LLM_CHECK_EQ(r.jepa_loss_kind, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(r.jepa_steps, static_cast<int64_t>(4));
+  LLM_CHECK(std::isfinite(r.jepa_loss_mean));
+  LLM_CHECK(r.jepa_loss_mean >= 0.0f);
+  LLM_CHECK(r.jepa_p_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_z_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_pred_grad_norm_mean > 0.0f);
+  jepa_remove_checkpoint("test_jepa_infonce.llmw");
 }
