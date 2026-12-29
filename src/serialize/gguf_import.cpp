@@ -798,7 +798,6 @@ GgufImportReport import_gguf_weights(const GgufFile& file, nn::Model* model) {
                     gemma_legacy || qwen2 || qwen3 || qwen35,
                 "импорт весов GGUF реализован для Gemma 1-4, Qwen2, Qwen3 "
                 "и Qwen3.5");
-  const int64_t head_dim = shape.head_dim();
   // У Gemma 1-3 нормы в GGUF сдвинуты на +1; у Gemma 4, Qwen2 и Qwen3 — обычные.
   const bool subtract_norm_shift = gemma_legacy;
 

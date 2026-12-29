@@ -848,8 +848,6 @@ LLM_TEST(GgufRunner, MatchesFloatModelWithSlidingWindow) {
 LLM_TEST(GgufRunner, RunsQwen35HybridModel) {
   // Крошечный синтетический qwen35: слой 0 — Gated DeltaNet, слой 1 —
   // full attention с выходным гейтом и частичным RoPE (2 из 4 каналов).
-  const uint64_t d_model = 8;
-  const uint64_t vocab = 4;
   Builder b;
   b.add_str("general.architecture", "qwen35");
   b.add_u32("qwen35.context_length", 8);

@@ -839,37 +839,6 @@ void read_embedding_row(const RawTensor& tensor, int32_t token,
                            << " не поддержан");
 }
 
-// RoPE для раскладки половинок (NEOX в ggml, Gemma): пара координат внутри
-// головы — (pair, pair + head_dim/2); та же частота, что у соседних пар нашей
-// nn::Model, поэтому после перестановки каналов результат совпадает.
-void apply_rope_halves(float* values, int64_t heads, int64_t head_dim,
-                       int64_t position, float theta) {
-  const int64_t half = head_dim / 2;
-  std::vector<float> cosines(static_cast<std::size_t>(half));
-  std::vector<float> sines(static_cast<std::size_t>(half));
-  for (int64_t pair = 0; pair < half; ++pair) {
-    const double exponent =
-        -2.0 * static_cast<double>(pair) / static_cast<double>(head_dim);
-    const double frequency = std::pow(static_cast<double>(theta), exponent);
-    const double angle = static_cast<double>(position) * frequency;
-    cosines[static_cast<std::size_t>(pair)] =
-        static_cast<float>(std::cos(angle));
-    sines[static_cast<std::size_t>(pair)] =
-        static_cast<float>(std::sin(angle));
-  }
-  for (int64_t head = 0; head < heads; ++head) {
-    float* v = values + head * head_dim;
-    for (int64_t pair = 0; pair < half; ++pair) {
-      const float x0 = v[pair];
-      const float x1 = v[pair + half];
-      const float c = cosines[static_cast<std::size_t>(pair)];
-      const float s = sines[static_cast<std::size_t>(pair)];
-      v[pair] = x0 * c - x1 * s;
-      v[pair + half] = x0 * s + x1 * c;
-    }
-  }
-}
-
 // RoPE Gemma 4: у глобальных слоёв частичный поворот — факторы из
 // rope_freqs.weight (1 — обычная частота, огромный фактор — пара не
 // поворачивается, т.е. cos=1, sin=0). У SWA-слоёв factors == nullptr.

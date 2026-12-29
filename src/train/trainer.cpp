@@ -135,14 +135,6 @@ float quantile_sorted(const std::vector<float>& sorted, double q) {
       static_cast<double>(sorted[high]) * fraction);
 }
 
-float percentile(std::vector<float> values, double q) {
-  if (values.empty()) {
-    return 0.0f;
-  }
-  std::sort(values.begin(), values.end());
-  return quantile_sorted(values, q);
-}
-
 // Собирает нормы градиентов по группам и слоям, копирует сырой градиент в
 // плоский буфер (для косинуса с предыдущим шагом) и считает сам косинус.
 void analyze_gradients(const std::vector<nn::NamedParameter>& parameters,

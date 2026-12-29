@@ -177,7 +177,6 @@ int run(const std::vector<std::string>& args) {
   int64_t steps = 0;
   bool steps_set = false;
   int64_t rank = 8;
-  bool rank_set = false;
   float alpha = 16.0f;
   bool alpha_set = false;
   std::string targets;
@@ -201,7 +200,6 @@ int run(const std::vector<std::string>& args) {
       steps_set = true;
     } else if (arg == "--rank" && i + 1 < args.size()) {
       rank = std::atoll(args[++i].c_str());
-      rank_set = true;
     } else if (arg == "--alpha" && i + 1 < args.size()) {
       alpha = static_cast<float>(std::atof(args[++i].c_str()));
       alpha_set = true;

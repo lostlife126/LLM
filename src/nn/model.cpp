@@ -1192,7 +1192,7 @@ LinearAttention::LinearAttention(const ModelConfig& config, int64_t layer,
 }
 
 Var LinearAttention::forward(const Var& input, KvCache* cache,
-                             int64_t layer, ForwardStats* stats) const {
+                             int64_t /*layer*/, ForwardStats* stats) const {
   LLM_CHECK_MSG(input.shape().rank() == 3,
                 "linear attention ждёт (батч, позиция, канал), получено "
                     << input.shape());
@@ -2552,7 +2552,6 @@ Var Model::branch_forward(const Var& hidden) const {
 Var Model::register_forward(const Var& hidden, KvCache* cache) const {
   const int64_t batch = hidden.shape().dim(0);
   const int64_t seq = hidden.shape().dim(1);
-  const int64_t d_model = config_.d_model;
   const int64_t slots_count = config_.register_count;
   const int64_t rank = config_.register_rank;
   std::vector<Var> slots;

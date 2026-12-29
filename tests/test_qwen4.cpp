@@ -105,6 +105,15 @@ uint64_t fnv1a64(const std::string& text) {
 }
 
 // Детерминированное заполнение параметров (то же в Python-эталоне).
+void fill_lcg(std::vector<llm::nn::NamedParameter>* params);
+
+// Параметры модели берутся в именованный вектор: адрес временного значения
+// брать нельзя (MSVC это допускает, остальные компиляторы — нет).
+void fill_lcg(llm::nn::Model* model) {
+  std::vector<llm::nn::NamedParameter> params = model->parameters();
+  fill_lcg(&params);
+}
+
 void fill_lcg(std::vector<llm::nn::NamedParameter>* params) {
   for (std::size_t p = 0; p < params->size(); ++p) {
     Tensor& value = (*params)[p].value->value();
@@ -474,7 +483,7 @@ LLM_TEST(Qwen4, InitWeightsMatchHF) {
 LLM_TEST(Qwen4, GoldensMatchPythonReference) {
   const ModelConfig config = golden_config();
   Model model(config, 123);
-  fill_lcg(&model.parameters());  // параметры изменяются на месте
+  fill_lcg(&model);  // параметры изменяются на месте
 
   const std::vector<int32_t> ids = {1, 3, 7, 2};
   const Var logits = model.forward(ids, 1, 4);
@@ -493,7 +502,7 @@ LLM_TEST(Qwen4, GoldensMatchPythonReference) {
     LLM_CHECK_EQ(again.data()[i], dense.data()[i]);
   }
   Model twin(config, 999);
-  fill_lcg(&twin.parameters());
+  fill_lcg(&twin);
   const Tensor twin_logits = twin.forward(ids, 1, 4).value().contiguous();
   for (int64_t i = 0; i < dense.numel(); ++i) {
     LLM_CHECK_EQ(twin_logits.data()[i], dense.data()[i]);
@@ -822,7 +831,7 @@ LLM_TEST(Qwen4, HcInitWeightsAndInjection) {
 LLM_TEST(Qwen4, HcGoldensMatchPythonReference) {
   const ModelConfig config = hc_golden_config();
   Model model(config, 123);
-  fill_lcg(&model.parameters());
+  fill_lcg(&model);
 
   const std::vector<int32_t> ids = {1, 3, 7, 2};
   const Var logits = model.forward(ids, 1, 4);
@@ -840,7 +849,7 @@ LLM_TEST(Qwen4, HcGoldensMatchPythonReference) {
     LLM_CHECK_EQ(again.data()[i], dense.data()[i]);
   }
   Model twin(config, 999);
-  fill_lcg(&twin.parameters());
+  fill_lcg(&twin);
   const Tensor twin_logits = twin.forward(ids, 1, 4).value().contiguous();
   for (int64_t i = 0; i < dense.numel(); ++i) {
     LLM_CHECK_EQ(twin_logits.data()[i], dense.data()[i]);
@@ -867,7 +876,7 @@ LLM_TEST(Qwen4, HcGoldensMatchPythonReference) {
 LLM_TEST(Qwen4, HcBackwardFiniteAndNumeric) {
   const ModelConfig config = hc_golden_config();
   Model model(config, 17);
-  fill_lcg(&model.parameters());
+  fill_lcg(&model);
   const std::vector<int32_t> ids = {1, 3, 7, 2};
   Var loss = model.loss(ids, 1, 4);
   loss.backward();
@@ -973,7 +982,7 @@ LLM_TEST(Qwen4, HcCheckpointRoundTripV24) {
   const std::vector<int32_t> ids = {1, 3, 7, 2};
   {
     Model saved(config, 77);
-    fill_lcg(&saved.parameters());
+    fill_lcg(&saved);
     llm::serialize::save_checkpoint(path, &saved, 33);
     const Tensor a = saved.forward(ids, 1, 4).value().contiguous();
     const ModelConfig loaded_config = llm::serialize::read_config(path);
@@ -1184,7 +1193,7 @@ LLM_TEST(Qwen4, PleInitWeightsShapes) {
 LLM_TEST(Qwen4, PleGoldensMatchPythonReference) {
   const ModelConfig config = ple_golden_config();
   Model model(config, 123);
-  fill_lcg(&model.parameters());
+  fill_lcg(&model);
   const std::vector<int32_t> ids = {1, 3, 5, 7, 2, 3, 5, 9};
   const Var logits = model.forward(ids, 1, 8);
   const Tensor dense = logits.value().contiguous();
@@ -1204,7 +1213,7 @@ LLM_TEST(Qwen4, PleGoldensMatchPythonReference) {
   no_reset_config.ple_eos_token_id = -1;
   no_reset_config.validate();
   Model no_reset(no_reset_config, 123);
-  fill_lcg(&no_reset.parameters());
+  fill_lcg(&no_reset);
   const Tensor other = no_reset.forward(ids, 1, 8).value().contiguous();
   double max_diff = 0.0;
   for (int64_t i = 0; i < dense.numel(); ++i) {
@@ -1227,7 +1236,7 @@ LLM_TEST(Qwen4, PleGoldensMatchPythonReference) {
 LLM_TEST(Qwen4, PleBackwardFiniteAndNumeric) {
   const ModelConfig config = ple_golden_config();
   Model model(config, 123);
-  fill_lcg(&model.parameters());
+  fill_lcg(&model);
   const std::vector<int32_t> ids = {1, 3, 5, 7, 2, 3, 5, 9};
   Var loss = model.loss(ids, 1, 8);
   loss.backward();
@@ -1360,7 +1369,7 @@ LLM_TEST(Qwen4, PleBackwardFiniteAndNumeric) {
 LLM_TEST(Qwen4, PleKvCacheMatchesFullForward) {
   const ModelConfig config = ple_golden_config();
   Model model(config, 123);
-  fill_lcg(&model.parameters());
+  fill_lcg(&model);
   const std::vector<int32_t> ids = {1, 3, 5, 7, 2, 3, 5, 9};
   llm::autograd::NoGradGuard no_grad;
   const Tensor full = model.forward(ids, 1, 8).value().contiguous();
@@ -1405,7 +1414,7 @@ LLM_TEST(Qwen4, PleCheckpointRoundTripV24) {
   const std::vector<int32_t> ids = {1, 3, 5, 7, 2, 3, 5, 9};
   {
     Model saved(config, 77);
-    fill_lcg(&saved.parameters());
+    fill_lcg(&saved);
     llm::serialize::save_checkpoint(path, &saved, 33);
     const Tensor a = saved.forward(ids, 1, 8).value().contiguous();
     const ModelConfig loaded_config = llm::serialize::read_config(path);
@@ -1686,7 +1695,7 @@ LLM_TEST(Qwen4, PresetCheckpointRoundTripV24) {
   const std::vector<int32_t> ids = {3, 17, 257, 9};
   {
     Model saved(config, 77);
-    fill_lcg(&saved.parameters());
+    fill_lcg(&saved);
     llm::serialize::save_checkpoint(path, &saved, 12);
     const Tensor a = saved.forward(ids, 1, 4).value().contiguous();
     const ModelConfig loaded_config = llm::serialize::read_config(path);

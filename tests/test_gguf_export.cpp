@@ -112,17 +112,6 @@ void fill_deterministic(Model* model) {
   }
 }
 
-Tensor get_tensor(Model* model, const std::string& name) {
-  std::vector<llm::nn::NamedParameter> parameters = model->parameters();
-  for (std::size_t i = 0; i < parameters.size(); ++i) {
-    if (parameters[i].name == name) {
-      return parameters[i].value->value().contiguous();
-    }
-  }
-  LLM_CHECK_MSG(false, "в модели нет параметра " << name);
-  return Tensor();
-}
-
 void expect_models_near(Model* expected, Model* actual, double tolerance) {
   std::vector<llm::nn::NamedParameter> a = expected->parameters();
   std::vector<llm::nn::NamedParameter> b = actual->parameters();
@@ -450,7 +439,8 @@ LLM_TEST(GgufExport, ExportsQwen2SlidingWindow) {
     LLM_CHECK_EQ(info.architecture, std::string("qwen2"));
     const llm::serialize::GgufFile file =
         llm::serialize::GgufFile::load(path);
-    LLM_CHECK_EQ(file.get_uint("qwen2.attention.sliding_window", 0), 6);
+    LLM_CHECK_EQ(file.get_uint("qwen2.attention.sliding_window", 0),
+                 static_cast<uint64_t>(6));
     const llm::serialize::GgufConfig parsed =
         llm::serialize::read_gguf_config(file, config.max_seq_len);
     LLM_CHECK_MSG(parsed.model == config,

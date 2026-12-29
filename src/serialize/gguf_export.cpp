@@ -534,9 +534,11 @@ GgufExportInfo export_gguf_model(nn::Model* model, const Bpe& tokenizer,
   }
   if (gemma4 && !config.rope_freqs.empty()) {
     std::vector<float> freqs = config.rope_freqs;
-    writer.add_tensor("rope_freqs.weight",
-                      {static_cast<uint64_t>(freqs.size())},
-                      std::move(freqs), GgufQuant::kF32);
+    // Размер берётся ДО перемещения: порядок вычисления аргументов вызова не
+    // определён, и с GCC перемещение шло первым (размер выходил нулевым).
+    const uint64_t freqs_count = static_cast<uint64_t>(freqs.size());
+    writer.add_tensor("rope_freqs.weight", {freqs_count}, std::move(freqs),
+                      GgufQuant::kF32);
   }
 
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {

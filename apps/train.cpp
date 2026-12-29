@@ -516,7 +516,7 @@ void write_validation_csv(const llm::train::TrainReport& report,
   }
 }
 
-const float layer_value(const std::vector<float>& values, int64_t layer) {
+float layer_value(const std::vector<float>& values, int64_t layer) {
   return layer >= 0 && static_cast<std::size_t>(layer) < values.size()
              ? values[static_cast<std::size_t>(layer)]
              : std::numeric_limits<float>::quiet_NaN();
