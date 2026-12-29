@@ -1071,6 +1071,148 @@ LLM_TEST(Model, DeepSeekMlaValidationRejectsBadConfigs) {
   }
 }
 
+// Роутер с единичной матрицей весов: при d_model == n_routed_experts логиты
+// равны самому входу, и ожидания считаются руками без знания раскладки весов.
+llm::nn::MoEFeedForward make_identity_router_moe(const ModelConfig& config) {
+  llm::Rng rng(5);
+  llm::nn::MoEFeedForward moe(config, 0, &rng);
+  std::vector<llm::nn::NamedParameter> params;
+  moe.collect("moe", &params);
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name == "moe.router.weight") {
+      llm::Tensor& weight = params[i].value->value();
+      const int64_t n = config.d_model;
+      LLM_CHECK_EQ(weight.numel(), n * n);
+      float* data = weight.data();
+      for (int64_t r = 0; r < n; ++r) {
+        for (int64_t c = 0; c < n; ++c) {
+          data[r * n + c] = r == c ? 1.0f : 0.0f;
+        }
+      }
+    }
+  }
+  return moe;
+}
+
+ModelConfig tiny_moe_config(int64_t top_k) {
+  ModelConfig config = test_config();
+  config.d_model = 4;
+  config.n_heads = 2;
+  config.n_kv_heads = 1;
+  config.ffn_hidden = 8;
+  config.n_routed_experts = 4;
+  config.top_k_experts = top_k;
+  config.moe_ffn_hidden = 8;
+  return config;
+}
+
+// softmax-роутер без norm_topk_prob: вес выбранного эксперта — сырая
+// вероятность softmax (как в HF DeepSeek-V2 / Qwen-MoE), а не единица после
+// деления на сумму top-k. Sigmoid-роутер при том же флаге по-прежнему делит.
+LLM_TEST(Model, MoeSoftmaxGatesStayRawWithoutNormTopk) {
+  const std::vector<float> values = {0.5f, 2.0f, -1.0f, 0.0f,
+                                     1.0f, -0.5f, 0.25f, 3.0f};
+  const llm::Tensor input_tensor =
+      llm::Tensor::from_values(llm::Shape({1, 2, 4}), values);
+  ModelConfig normalized = tiny_moe_config(1);
+  normalized.moe_norm_topk_prob = true;
+  ModelConfig raw = tiny_moe_config(1);
+  raw.moe_norm_topk_prob = false;
+  const llm::Tensor with_norm =
+      make_identity_router_moe(normalized)
+          .forward(Var::constant(input_tensor))
+          .value()
+          .contiguous();
+  const llm::Tensor without_norm =
+      make_identity_router_moe(raw)
+          .forward(Var::constant(input_tensor))
+          .value()
+          .contiguous();
+  for (int64_t t = 0; t < 2; ++t) {
+    double sum = 0.0;
+    float maximum = values[static_cast<std::size_t>(t * 4)];
+    for (int64_t e = 0; e < 4; ++e) {
+      maximum = std::max(maximum, values[static_cast<std::size_t>(t * 4 + e)]);
+    }
+    for (int64_t e = 0; e < 4; ++e) {
+      sum += std::exp(
+          static_cast<double>(values[static_cast<std::size_t>(t * 4 + e)]) -
+          maximum);
+    }
+    const float top_probability = static_cast<float>(1.0 / sum);
+    for (int64_t d = 0; d < 4; ++d) {
+      const float expected = top_probability * with_norm.data()[t * 4 + d];
+      LLM_CHECK_MSG(std::fabs(without_norm.data()[t * 4 + d] - expected) <
+                        1e-5f,
+                    "токен " << t << " канал " << d << ": "
+                             << without_norm.data()[t * 4 + d] << " vs "
+                             << expected);
+    }
+  }
+  // Охрана: sigmoid-роутер при norm=false нормирует (иначе веса не
+  // ограничены), то есть совпадает с norm=true.
+  ModelConfig sigmoid_raw = tiny_moe_config(1);
+  sigmoid_raw.moe_sigmoid_score = true;
+  ModelConfig sigmoid_norm = sigmoid_raw;
+  sigmoid_norm.moe_norm_topk_prob = true;
+  const llm::Tensor a = make_identity_router_moe(sigmoid_raw)
+                            .forward(Var::constant(input_tensor))
+                            .value()
+                            .contiguous();
+  const llm::Tensor b = make_identity_router_moe(sigmoid_norm)
+                            .forward(Var::constant(input_tensor))
+                            .value()
+                            .contiguous();
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_CHECK_MSG(std::fabs(a.data()[i] - b.data()[i]) < 1e-4f,
+                  "sigmoid i=" << i << ": " << a.data()[i] << " vs "
+                               << b.data()[i]);
+  }
+}
+
+// Aux-loss по слоям — формула DeepSeek-V2: coef * E/K * Σ_e (hits_e/T) * P_e.
+LLM_TEST(Model, MoePerLayerAuxLossFollowsDeepSeekV2) {
+  const std::vector<float> values = {0.5f, 2.0f, -1.0f, 0.0f,
+                                     1.0f, -0.5f, 0.25f, 3.0f};
+  ModelConfig config = tiny_moe_config(2);
+  config.moe_aux_loss_coef = 0.1f;
+  const llm::nn::MoEFeedForward moe = make_identity_router_moe(config);
+  std::vector<Var> aux;
+  moe.forward(Var::constant(llm::Tensor::from_values(llm::Shape({1, 2, 4}),
+                                                      values)),
+              nullptr, &aux);
+  LLM_CHECK_EQ(static_cast<int64_t>(aux.size()), static_cast<int64_t>(1));
+  std::vector<double> mean_probs(4, 0.0);
+  std::vector<double> hits(4, 0.0);
+  for (int64_t t = 0; t < 2; ++t) {
+    double sum = 0.0;
+    std::vector<double> p(4);
+    for (int64_t e = 0; e < 4; ++e) {
+      p[static_cast<std::size_t>(e)] =
+          std::exp(static_cast<double>(values[static_cast<std::size_t>(t * 4 + e)]));
+      sum += p[static_cast<std::size_t>(e)];
+    }
+    std::vector<int> order = {0, 1, 2, 3};
+    std::sort(order.begin(), order.end(), [&](int x, int y) {
+      return p[static_cast<std::size_t>(x)] > p[static_cast<std::size_t>(y)];
+    });
+    for (int64_t e = 0; e < 4; ++e) {
+      mean_probs[static_cast<std::size_t>(e)] +=
+          p[static_cast<std::size_t>(e)] / sum / 2.0;
+    }
+    hits[static_cast<std::size_t>(order[0])] += 1.0;
+    hits[static_cast<std::size_t>(order[1])] += 1.0;
+  }
+  double expected = 0.0;
+  for (std::size_t e = 0; e < 4; ++e) {
+    expected += hits[e] / 2.0 * mean_probs[e];
+  }
+  expected *= 0.1 * 4.0 / 2.0;
+  const float actual = *aux[0].value().data();
+  LLM_CHECK_MSG(std::fabs(static_cast<double>(actual) - expected) < 1e-5,
+                "aux " << actual << " vs " << expected);
+}
+
 LLM_TEST(Model, DeepSeekMoePresetsWork) {
   const ModelConfig v2 = ModelConfig::deepseek_v2();
   const ModelConfig v3 = ModelConfig::deepseek_v3();

@@ -1539,12 +1539,21 @@ Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
   const Var mask = Var::constant(Tensor::from_values(
       Shape({batch, seq, n_experts}), mask_values));
   const Var masked = autograd::mul(scores, mask);
-  const Var denom =
-      config_.moe_norm_topk_prob
-          ? autograd::sum(masked, {2}, true)
-          : autograd::add_scalar(autograd::sum(masked, {2}, true), 1e-6f);
-  Var gates = autograd::div(
-      masked, autograd::expand(denom, Shape({batch, seq, n_experts})));
+  // Softmax-роутер без norm_topk_prob (DeepSeek-V2, Qwen2/3-MoE в HF): веса
+  // выбранных экспертов остаются сырыми вероятностями softmax, без деления на
+  // их сумму. Sigmoid-скоринг (V3) без нормировки не имеет смысла — сумма
+  // сырых sigmoid не ограничена — поэтому там делим всегда.
+  const bool raw_softmax_gates =
+      !config_.moe_norm_topk_prob && !config_.moe_sigmoid_score;
+  Var gates = masked;
+  if (!raw_softmax_gates) {
+    const Var denom =
+        config_.moe_norm_topk_prob
+            ? autograd::sum(masked, {2}, true)
+            : autograd::add_scalar(autograd::sum(masked, {2}, true), 1e-6f);
+    gates = autograd::div(
+        masked, autograd::expand(denom, Shape({batch, seq, n_experts})));
+  }
   if (config_.moe_routed_scale != 1.0f) {
     gates = autograd::mul_scalar(gates, config_.moe_routed_scale);
   }
@@ -1593,9 +1602,13 @@ Var MoEFeedForward::forward(const Var& input, ForwardStats* stats,
                                   static_cast<double>(tokens));
       }
       const Var weighted_probs = autograd::mul(mean_probs, Var::constant(f));
+      // DeepSeek-V2: L = coef * Σ_e f_e * P_e, где f_e = E/(K*T) * hits_e;
+      // у нас f = hits/T, поэтому множитель E/K. mean даёт Σ/E, ещё один E
+      // возвращает сумму.
       const Var aux = autograd::mul_scalar(
           autograd::mean(weighted_probs, {0}, false),
-          config_.moe_aux_loss_coef * static_cast<float>(n_experts));
+          config_.moe_aux_loss_coef * static_cast<float>(n_experts) *
+              static_cast<float>(n_experts) / static_cast<float>(top_k));
       aux_losses->push_back(aux);
     }
   }

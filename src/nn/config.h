@@ -238,7 +238,9 @@ struct ModelConfig {
   //   shared(x) * sigmoid(shared_gate(x)), а не shared(x) с весом 1.
   bool moe_shared_sigmoid_gate = false;
   // Нормировать top-k веса к сумме 1 без epsilon (Qwen4: norm_topk_prob=true).
-  // При false сохраняется историческое поведение (сумма с epsilon 1e-6).
+  // При false у softmax-роутера (V2, Qwen2/3-MoE) веса остаются сырыми
+  // вероятностями без нормировки; у sigmoid-роутера (V3) нормировка
+  // выполняется всегда (сумма с epsilon 1e-6), иначе веса не ограничены.
   bool moe_norm_topk_prob = false;
   // Ширина shared-эксперта; 0 — историческое moe_ffn_hidden * n_shared_experts.
   int64_t shared_expert_hidden = 0;
