@@ -1,0 +1,80 @@
+[run_all] args={'out': 'results\\tessera_progress\\123_jepa_world_model', 'steps': 5000, 'train_episodes': 4000, 'eval_episodes': 500, 'plan_episodes': 120, 'd': 128, 'hidden': 128, 'batch_size': 512, 'seeds': [0, 1], 'threads': 4, 'plan_R': 128, 'plan_H': 6, 'plan_iters': 2, 'plan_elite': 16, 'plan_cost_agg': 'mean_final', 'data_seed': 1234, 'plan_seed': 4242, 'quick': False}
+[run_all] torch=2.13.0+cpu numpy=1.26.4 threads=4
+[data] clean: train obs=(4000, 25, 192) eval obs=(500, 25, 192) obs_dim=192
+[data] distractor: train obs=(4000, 25, 320) eval obs=(500, 25, 320) obs_dim=320
+[data] planning episodes=120 mean_shortest=6.67 mean_limit=13.33 (gen 4.5s)
+[baseline] clean: random success=0.022 steps=13.30 final_dist=5.80; oracle steps=6.67
+[baseline] distractor: random success=0.022 steps=13.30 final_dist=5.80; oracle steps=6.67
+[run] env=clean cfg=jepa seed=0 probe_agentR2=0.031 1step_cos=1.000 roll_k8_cos=0.996 erank=100.80 plan_latent=0.233 plan_probe=0.050 train=74.7s total=107.2s
+[run] env=clean cfg=jepa seed=1 probe_agentR2=0.031 1step_cos=1.000 roll_k8_cos=0.995 erank=101.85 plan_latent=0.250 plan_probe=0.042 train=82.0s total=112.4s
+[run] env=clean cfg=recon seed=0 probe_agentR2=0.958 1step_cos=0.999 roll_k8_cos=0.943 erank=60.71 plan_latent=0.192 plan_probe=0.567 train=78.1s total=99.6s
+[run] env=clean cfg=recon seed=1 probe_agentR2=0.955 1step_cos=0.999 roll_k8_cos=0.926 erank=66.94 plan_latent=0.183 plan_probe=0.583 train=69.6s total=94.0s
+[run] env=clean cfg=jepa_novicreg seed=0 probe_agentR2=0.480 1step_cos=1.000 roll_k8_cos=1.000 erank=48.27 plan_latent=0.517 plan_probe=0.408 train=57.0s total=81.2s
+[run] env=clean cfg=jepa_novicreg seed=1 probe_agentR2=0.369 1step_cos=1.000 roll_k8_cos=1.000 erank=48.76 plan_latent=0.458 plan_probe=0.450 train=56.3s total=83.8s
+[run] env=clean cfg=jepa_k2 seed=0 probe_agentR2=0.024 1step_cos=1.000 roll_k8_cos=0.998 erank=101.92 plan_latent=0.267 plan_probe=0.083 train=108.9s total=142.5s
+[run] env=clean cfg=jepa_k2 seed=1 probe_agentR2=0.026 1step_cos=1.000 roll_k8_cos=0.998 erank=102.12 plan_latent=0.333 plan_probe=0.025 train=104.4s total=127.4s
+[run] env=distractor cfg=jepa seed=0 probe_agentR2=0.182 1step_cos=0.999 roll_k8_cos=0.993 erank=81.84 plan_latent=0.142 plan_probe=0.058 train=66.9s total=90.0s
+[run] env=distractor cfg=jepa seed=1 probe_agentR2=0.200 1step_cos=0.999 roll_k8_cos=0.992 erank=81.96 plan_latent=0.300 plan_probe=0.008 train=67.0s total=105.2s
+[run] env=distractor cfg=recon seed=0 probe_agentR2=0.185 1step_cos=0.982 roll_k8_cos=0.982 erank=63.80 plan_latent=0.108 plan_probe=0.033 train=81.0s total=109.3s
+[run] env=distractor cfg=recon seed=1 probe_agentR2=0.228 1step_cos=0.983 roll_k8_cos=0.983 erank=62.04 plan_latent=0.083 plan_probe=0.042 train=108.0s total=140.0s
+
+123_jepa_world_model — summary (mean±std over seeds)
+====================================================================================================
+
+### ENV CLEAN (distractor=False)
+
+model                   agent R2         goal R2         dist R2        cell acc       1step cos      1step nMSE
+----------------------------------------------------------------------------------------------------------------
+jepa                 0.031±0.000     0.790±0.049     0.051±0.007     0.017±0.002     1.000±0.000     0.000±0.000
+recon                0.956±0.002     0.927±0.025     0.141±0.006     0.556±0.018     0.999±0.000     0.001±0.000
+jepa_novicreg        0.425±0.078     0.712±0.054     0.043±0.002     0.050±0.019     1.000±0.000     0.000±0.000
+jepa_k2              0.025±0.001     0.803±0.009     0.028±0.008     0.017±0.003     1.000±0.000     0.000±0.000
+
+model               roll cos k1             k2             k4             k8       posL2 k4       posL2 k8          erank       pair cos
+----------------------------------------------------------------------------------------------------------------------------------------
+jepa                1.000±0.000    0.999±0.000    0.999±0.000    0.996±0.000    3.113±0.004    3.243±0.027    101.32±0.74    0.122±0.016
+recon               0.999±0.000    0.997±0.000    0.991±0.001    0.935±0.012    1.056±0.020    2.269±0.071     63.82±4.41    0.692±0.074
+jepa_novicreg       1.000±0.000    1.000±0.000    1.000±0.000    1.000±0.000    2.295±0.115    2.469±0.012     48.52±0.34    0.522±0.009
+jepa_k2             1.000±0.000    1.000±0.000    0.999±0.000    0.998±0.000    3.116±0.006    3.205±0.017    102.02±0.14    0.317±0.030
+
+model / planner                      success      steps(all)       steps(ok)      final dist       ms/ep
+--------------------------------------------------------------------------------------------------------
+oracle_bfs                            100.0%            6.67            6.67            0.00         0.0
+random_policy                           2.2%           13.30            8.63            5.80        0.15
+jepa / latent-cost                 24.2±1.2%      12.11±0.15            7.15       3.41±0.20   100.7±3.4
+jepa / probe-cost                   4.6±0.6%      13.14±0.01            6.83       5.67±0.21   135.0±7.2
+recon / latent-cost                18.8±0.6%      12.77±0.18            9.40       4.18±0.18  100.3±14.8
+recon / probe-cost                 57.5±1.2%      10.59±0.02            7.80       1.68±0.17    82.1±2.3
+jepa_novicreg / latent-cost        48.8±4.1%      10.73±0.23            7.15       2.56±0.17    87.4±8.8
+jepa_novicreg / probe-cost         42.9±2.9%      11.19±0.00            7.65       2.34±0.16   99.0±15.7
+jepa_k2 / latent-cost              30.0±4.7%      11.83±0.09            7.39       3.21±0.29   87.1±16.9
+jepa_k2 / probe-cost                5.4±4.1%      13.10±0.16            7.60       5.44±0.01  123.2±36.2
+
+Training time (s): jepa=78.4±5.2, recon=73.9±6.0, jepa_novicreg=56.6±0.5, jepa_k2=106.7±3.1
+
+
+### ENV DISTRACTOR (distractor=True)
+
+model                   agent R2         goal R2         dist R2        cell acc       1step cos      1step nMSE
+----------------------------------------------------------------------------------------------------------------
+jepa                 0.191±0.013     0.970±0.003     0.063±0.008     0.025±0.001     0.999±0.000     0.001±0.000
+recon                0.207±0.030     0.243±0.031     0.032±0.009     0.021±0.001     0.983±0.001     0.018±0.001
+
+model               roll cos k1             k2             k4             k8       posL2 k4       posL2 k8          erank       pair cos
+----------------------------------------------------------------------------------------------------------------------------------------
+jepa                0.999±0.000    0.999±0.000    0.998±0.000    0.992±0.000    3.446±0.289    4.864±0.657     81.90±0.08    0.112±0.012
+recon               0.983±0.001    0.983±0.001    0.983±0.001    0.983±0.001    4.211±0.491    6.950±0.879     62.92±1.24    0.927±0.005
+
+model / planner                      success      steps(all)       steps(ok)      final dist       ms/ep
+--------------------------------------------------------------------------------------------------------
+oracle_bfs                            100.0%            6.67            6.67            0.00         0.0
+random_policy                           2.2%           13.30            8.63            5.80        0.27
+jepa / latent-cost                22.1±11.2%      12.24±0.58            8.46       3.42±0.87  126.2±64.1
+jepa / probe-cost                   3.3±3.5%      13.12±0.24            7.14       5.99±0.70  106.4±10.3
+recon / latent-cost                 9.6±1.8%      13.00±0.02            8.99       5.13±0.44    87.2±1.7
+recon / probe-cost                  3.8±0.6%      13.18±0.00            6.75       5.97±0.37  143.5±17.9
+
+Training time (s): jepa=67.0±0.0, recon=94.5±19.1
+
+
+[done] total wall time 1292.5s
