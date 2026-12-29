@@ -638,3 +638,95 @@ LLM_TEST(GgufExport, ExportsQwen35RoundTrip) {
     }
   }
 }
+
+LLM_TEST(GgufExport, ExportsQwen35WithMoreValueHeadsThanKeyHeads) {
+  const llm::Bpe tokenizer = make_bpe();
+  const llm::serialize::GgufQuant quants[2] = {
+      llm::serialize::GgufQuant::kF32, llm::serialize::GgufQuant::kQ8_0};
+  for (int untied = 0; untied < 2; ++untied) {
+    ModelConfig config = ModelConfig::qwen35();
+    config.vocab_size = tokenizer.vocab_size();
+    config.max_seq_len = 16;
+    config.tie_embeddings = (untied == 0);
+    // Голов значений вдвое больше голов ключей, как у крупных Qwen3.5: в GGUF
+    // они лежат в плиточном порядке (llama.cpp), у нас — сгруппированном.
+    config.linear_num_key_heads = 2;
+    config.linear_num_value_heads = 4;
+    config.validate();
+    const int quant_count = untied == 0 ? 2 : 1;
+    for (int quant_index = 0; quant_index < quant_count; ++quant_index) {
+      const llm::serialize::GgufQuant quant = quants[quant_index];
+      Model original(config, 7);
+      fill_deterministic(&original);
+      const std::string path =
+          std::string("test_gguf_export_qwen35v_") +
+          (untied == 0 ? "tied_" : "untied_") +
+          llm::serialize::gguf_quant_name(quant) + ".gguf";
+      const TempFile cleanup(path);
+      const llm::serialize::GgufExportInfo info =
+          llm::serialize::export_gguf_model(&original, tokenizer, path, quant,
+                                            "qwen35-roundtrip");
+      LLM_CHECK_EQ(info.architecture, std::string("qwen35"));
+      const llm::serialize::GgufFile file =
+          llm::serialize::GgufFile::load(path);
+      LLM_CHECK(file.has_tensor("blk.0.linear_attention.qkv.weight") == false);
+      LLM_CHECK(file.has_tensor("blk.0.attn_qkv.weight"));
+      LLM_CHECK(file.has_tensor("blk.0.ssm_conv1d.weight"));
+      LLM_CHECK(file.has_tensor("blk.0.ssm_a"));
+      LLM_CHECK(file.has_tensor("blk.3.attn_q.weight"));
+      LLM_CHECK(file.has_tensor("blk.3.attn_q_norm.weight"));
+      LLM_CHECK(file.has_tensor("blk.0.post_attention_norm.weight"));
+      LLM_CHECK(!file.has_tensor("blk.0.ffn_norm.weight"));
+      LLM_CHECK_EQ(file.has_tensor("output.weight"), untied != 0);
+      const llm::serialize::GgufConfig parsed =
+          llm::serialize::read_gguf_config(file, config.max_seq_len);
+      LLM_CHECK_EQ(parsed.architecture, std::string("qwen35"));
+      LLM_CHECK_MSG(parsed.model == config,
+                    "конфигурация qwen35 разошлась:\n"
+                        << parsed.model.to_string() << "\nпротив "
+                        << config.to_string());
+      LLM_CHECK_EQ(parsed.qwen35_full_attention_interval,
+                   static_cast<int64_t>(4));
+      LLM_CHECK_EQ(parsed.qwen35_ssm_conv_kernel,
+                   static_cast<int64_t>(4));
+      LLM_CHECK_EQ(parsed.qwen35_ssm_state_size,
+                   static_cast<int64_t>(16));
+      LLM_CHECK_EQ(parsed.qwen35_rope_dim, static_cast<int64_t>(8));
+      LLM_CHECK_EQ(parsed.qwen35_recurrent_layers.size(),
+                   static_cast<std::size_t>(4));
+      LLM_CHECK_EQ(parsed.qwen35_recurrent_layers[0], static_cast<uint8_t>(1));
+      LLM_CHECK_EQ(parsed.qwen35_recurrent_layers[3], static_cast<uint8_t>(0));
+
+      Model reference(parsed.model, 99);
+      const llm::serialize::GgufImportReport report =
+          llm::serialize::import_gguf_weights(file, &reference);
+      LLM_CHECK(report.unused.empty());
+      LLM_CHECK_EQ(report.values_copied, reference.parameter_count());
+      if (quant == llm::serialize::GgufQuant::kF32) {
+        expect_models_near(&original, &reference, 1e-5);
+      }
+      llm::infer::GgufGemmaRunner runner =
+          llm::infer::GgufGemmaRunner::load(file, config.max_seq_len);
+      runner.reset();
+      const std::vector<int32_t> ids = {1, 50, 120, 3};
+      const double tolerance =
+          quant == llm::serialize::GgufQuant::kF32 ? 1e-2 : 0.15;
+      std::vector<int32_t> prefix;
+      for (int pos = 0; pos < static_cast<int>(ids.size()); ++pos) {
+        prefix.push_back(ids[static_cast<std::size_t>(pos)]);
+        const std::vector<float> actual = runner.forward_token(
+            ids[static_cast<std::size_t>(pos)], pos);
+        const Tensor logits =
+            reference.forward(prefix, 1, pos + 1).value().contiguous();
+        const double diff =
+            max_logits_diff(actual, logits, pos, config.vocab_size);
+        LLM_CHECK_MSG(diff <= tolerance,
+                      "qwen35 untied=" << untied << " "
+                                       << llm::serialize::gguf_quant_name(quant)
+                                       << " позиция " << pos << ": логиты "
+                                       << diff << " (допуск " << tolerance
+                                       << ")");
+      }
+    }
+  }
+}

@@ -327,6 +327,18 @@
       включая `reset()`.
 - [x] Untied `output.weight` у `qwen35` проверен в
       `GgufExport.ExportsQwen35RoundTrip`.
+- [x] Порядок голов значений линейных слоёв при числе голов значений больше
+      числа голов ключей (крупные Qwen3.5): llama.cpp при конвертации
+      переставляет их из сгруппированного (transformers) в плиточный порядок
+      (`_LinearAttentionVReorderBase`), раннер читает плиточный (`h % n_k`), а
+      `import_gguf_weights` / `export_gguf_model` копировали как есть, и
+      `nn::Model` расходилась с раннером (0.004–0.013 на логитах вместо 6e-8).
+      Теперь `qwen35_permute_value_heads` переставляет V-строки `attn_qkv`,
+      `attn_gate`, `ssm_alpha`/`ssm_beta`, `ssm_a`, `ssm_dt.bias`, V-каналы
+      `ssm_conv1d` и столбцы `ssm_out`; тесты `Hf.Qwen35ValueHeadsMove...` и
+      `GgufExport.ExportsQwen35WithMoreValueHeadsThanKeyHeads` (2 головы
+      ключей, 4 значений). Не проверено на настоящем GGUF с голов значений
+      больше, чем ключей.
 - [ ] Отдельный тест BF16-варианта `ssm_conv1d` (код раннера поддержан, F16
       проверен синтетикой) и повторный реальный прогон `Qwen3.5-0.8B-Q8_0`
       после последних правок раннера (`recurrent_layers`, F16-conv).

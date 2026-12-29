@@ -893,15 +893,56 @@ GgufImportReport import_gguf_weights(const GgufFile& file, nn::Model* model) {
                 target + "mlp_norm.weight");
       if (shape.layer_is_linear_attention(layer)) {
         const std::string lin = target + "linear_attention.";
-        copy_linear(source + "attn_qkv.weight", lin + "qkv.weight");
-        copy_linear(source + "attn_gate.weight", lin + "z.weight");
-        copy_linear(source + "ssm_alpha.weight", lin + "alpha.weight");
-        copy_linear(source + "ssm_beta.weight", lin + "beta.weight");
-        copy_linear(source + "ssm_out.weight", lin + "out.weight");
-        copy_embedding(source + "ssm_conv1d.weight", lin + "conv1d.weight");
-        copy_embedding(source + "ssm_dt.bias", lin + "dt_bias");
+        // В GGUF головы значений лежат в плиточном порядке (llama.cpp
+        // переставляет их при конвертации), у нас — сгруппированном, как у
+        // transformers; см. qwen35_permute_value_heads. При равном числе голов
+        // ключей и значений перестановки нет.
+        const int64_t key_heads = shape.linear_num_key_heads;
+        const int64_t value_heads = shape.linear_num_value_heads;
+        const bool regroup = key_heads != value_heads;
+        const int64_t per_key = regroup ? value_heads / key_heads : 1;
+        const int64_t value_head_dim = shape.linear_value_head_dim;
+        const auto untile = [&](const Tensor& value, int64_t axis,
+                                int64_t offset, int64_t head_size) {
+          return regroup ? qwen35_permute_value_heads(
+                               value, axis, offset, key_heads, per_key,
+                               head_size, false)
+                         : value;
+        };
+        const auto copy_untiled_linear = [&](const std::string& source_name,
+                                             const std::string& target_name,
+                                             int64_t axis, int64_t offset,
+                                             int64_t head_size) {
+          const Tensor value = file.read_tensor(source_name);
+          copy_into(transpose_matrix(untile(value, axis, offset, head_size)),
+                    find_parameter(&parameters, target_name), source_name,
+                    &report.values_copied);
+          mark_used(source_name);
+        };
+        const auto copy_untiled = [&](const std::string& source_name,
+                                      const std::string& target_name,
+                                      int64_t offset, int64_t head_size) {
+          const Tensor value = file.read_tensor(source_name);
+          copy_into(untile(value, 0, offset, head_size),
+                    find_parameter(&parameters, target_name), source_name,
+                    &report.values_copied);
+          mark_used(source_name);
+        };
+        copy_untiled_linear(source + "attn_qkv.weight", lin + "qkv.weight", 0,
+                            2 * shape.linear_key_dim(), value_head_dim);
+        copy_untiled_linear(source + "attn_gate.weight", lin + "z.weight", 0,
+                            0, value_head_dim);
+        copy_untiled_linear(source + "ssm_alpha.weight", lin + "alpha.weight",
+                            0, 0, 1);
+        copy_untiled_linear(source + "ssm_beta.weight", lin + "beta.weight", 0,
+                            0, 1);
+        copy_untiled_linear(source + "ssm_out.weight", lin + "out.weight", 1,
+                            0, value_head_dim);
+        copy_untiled(source + "ssm_conv1d.weight", lin + "conv1d.weight",
+                     2 * shape.linear_key_dim(), value_head_dim);
+        copy_untiled(source + "ssm_dt.bias", lin + "dt_bias", 0, 1);
         const std::string a_name = source + "ssm_a";
-        copy_into(a_log_from_ssm_a(file.read_tensor(a_name)),
+        copy_into(a_log_from_ssm_a(untile(file.read_tensor(a_name), 0, 0, 1)),
                   find_parameter(&parameters, lin + "a_log"), a_name,
                   &report.values_copied);
         mark_used(a_name);

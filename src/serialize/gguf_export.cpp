@@ -555,17 +555,57 @@ GgufExportInfo export_gguf_model(nn::Model* model, const Bpe& tokenizer,
                target + "post_attention_norm.weight", d_model);
       if (config.layer_is_linear_attention(layer)) {
         const std::string lin = source + "linear_attention.";
-        add_linear(lin + "qkv.weight", target + "attn_qkv.weight");
-        add_linear(lin + "z.weight", target + "attn_gate.weight");
-        add_linear(lin + "alpha.weight", target + "ssm_alpha.weight");
-        add_linear(lin + "beta.weight", target + "ssm_beta.weight");
-        add_linear(lin + "out.weight", target + "ssm_out.weight");
+        // Головы значений в GGUF — в плиточном порядке (так их ждёт llama.cpp
+        // и наш раннер), у нас — сгруппированном; см.
+        // qwen35_permute_value_heads. При равном числе голов ключей и
+        // значений перестановки нет.
+        const int64_t key_heads = config.linear_num_key_heads;
+        const int64_t value_heads = config.linear_num_value_heads;
+        const bool regroup = key_heads != value_heads;
+        const int64_t per_key = regroup ? value_heads / key_heads : 1;
+        const int64_t value_head_dim = config.linear_value_head_dim;
+        const auto tile = [&](const Tensor& value, int64_t axis,
+                              int64_t offset, int64_t head_size) {
+          return regroup ? qwen35_permute_value_heads(
+                               value, axis, offset, key_heads, per_key,
+                               head_size, true)
+                         : value;
+        };
+        const auto add_tiled_linear = [&](const std::string& parameter,
+                                          const std::string& tensor_name,
+                                          int64_t axis, int64_t offset,
+                                          int64_t head_size) {
+          const Tensor weight = parameter_tensor(&parameters, parameter);
+          LLM_CHECK_EQ(weight.rank(), 2);
+          const int64_t in = weight.dim(0);
+          const int64_t out = weight.dim(1);
+          const Tensor transposed =
+              tile(transpose_matrix(weight), axis, offset, head_size);
+          writer.add_tensor(
+              tensor_name,
+              {static_cast<uint64_t>(in), static_cast<uint64_t>(out)},
+              flat_values(transposed), quant);
+        };
+        add_tiled_linear(lin + "qkv.weight", target + "attn_qkv.weight", 0,
+                         2 * config.linear_key_dim(), value_head_dim);
+        add_tiled_linear(lin + "z.weight", target + "attn_gate.weight", 0, 0,
+                         value_head_dim);
+        add_tiled_linear(lin + "alpha.weight", target + "ssm_alpha.weight", 0,
+                         0, 1);
+        add_tiled_linear(lin + "beta.weight", target + "ssm_beta.weight", 0, 0,
+                         1);
+        add_tiled_linear(lin + "out.weight", target + "ssm_out.weight", 1, 0,
+                         value_head_dim);
         {
           std::vector<float> conv = parameter_values(
               &parameters, lin + "conv1d.weight");
           LLM_CHECK_EQ(
               static_cast<int64_t>(conv.size()),
               config.linear_conv_dim() * config.linear_conv_kernel);
+          conv = flat_values(tile(
+              tensor_from_values(conv, {config.linear_conv_dim(),
+                                        config.linear_conv_kernel}),
+              0, 2 * config.linear_key_dim(), value_head_dim));
           writer.add_tensor(
               target + "ssm_conv1d.weight",
               {static_cast<uint64_t>(config.linear_conv_kernel),
@@ -575,6 +615,7 @@ GgufExportInfo export_gguf_model(nn::Model* model, const Bpe& tokenizer,
         {
           std::vector<float> dt =
               parameter_values(&parameters, lin + "dt_bias");
+          dt = flat_values(tile(tensor_from_values(dt, {value_heads}), 0, 0, 1));
           writer.add_tensor(
               target + "ssm_dt.bias",
               {static_cast<uint64_t>(config.linear_num_value_heads)},
@@ -588,6 +629,7 @@ GgufExportInfo export_gguf_model(nn::Model* model, const Bpe& tokenizer,
           for (std::size_t i = 0; i < a.size(); ++i) {
             a[i] = -std::exp(a[i]);
           }
+          a = flat_values(tile(tensor_from_values(a, {value_heads}), 0, 0, 1));
           writer.add_tensor(
               target + "ssm_a",
               {static_cast<uint64_t>(config.linear_num_value_heads)},

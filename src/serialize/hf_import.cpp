@@ -292,6 +292,56 @@ Tensor qwen35_pairs_to_halves_vector(const Tensor& input, int64_t head_dim,
   return out;
 }
 
+Tensor qwen35_permute_value_heads(const Tensor& input, int64_t axis,
+                                  int64_t offset, int64_t key_heads,
+                                  int64_t values_per_key, int64_t head_size,
+                                  bool to_tiled) {
+  LLM_CHECK_MSG(input.rank() == 1 || input.rank() == 2,
+                "перестановка голов значений: ранг " << input.rank());
+  LLM_CHECK_MSG(axis >= 0 && axis < input.rank(),
+                "перестановка голов значений: ось " << axis);
+  LLM_CHECK_MSG(key_heads > 0 && values_per_key > 0 && head_size > 0 &&
+                    offset >= 0,
+                "перестановка голов значений: некорректные размеры");
+  const int64_t heads = key_heads * values_per_key;
+  LLM_CHECK_MSG(offset + heads * head_size <= input.dim(axis),
+                "перестановка голов значений: " << heads << " голов по "
+                                                << head_size << " с "
+                                                << offset
+                                                << " не умещаются в ось "
+                                                << input.dim(axis));
+  const Tensor dense = input.contiguous();
+  Tensor out = Tensor::uninitialized(dense.shape());
+  std::copy(dense.data(), dense.data() + dense.numel(), out.data());
+  // Вектор — матрица из одного столбца.
+  const int64_t rows = input.dim(0);
+  const int64_t columns = input.rank() == 2 ? input.dim(1) : 1;
+  for (int64_t key = 0; key < key_heads; ++key) {
+    for (int64_t rank = 0; rank < values_per_key; ++rank) {
+      const int64_t grouped = key * values_per_key + rank;
+      const int64_t tiled = rank * key_heads + key;
+      const int64_t from = to_tiled ? grouped : tiled;
+      const int64_t to = to_tiled ? tiled : grouped;
+      for (int64_t item = 0; item < head_size; ++item) {
+        const int64_t source = offset + from * head_size + item;
+        const int64_t target = offset + to * head_size + item;
+        if (axis == 0) {
+          for (int64_t column = 0; column < columns; ++column) {
+            out.data()[target * columns + column] =
+                dense.data()[source * columns + column];
+          }
+        } else {
+          for (int64_t row = 0; row < rows; ++row) {
+            out.data()[row * columns + target] =
+                dense.data()[row * columns + source];
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 Tensor shifted_tensor(const Tensor& input, float delta) {
   const Tensor dense = input.contiguous();
   Tensor out = Tensor::uninitialized(input.shape());

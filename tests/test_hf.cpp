@@ -211,6 +211,79 @@ LLM_TEST(Hf, ChannelPermutationMovesExactlyTheRightRows) {
   }
 }
 
+LLM_TEST(Hf, Qwen35ValueHeadsMoveBetweenGroupedAndTiledOrder) {
+  // Две головы ключей и по три головы значений на каждую: в transformers
+  // головы значений лежат сгруппированно [k0v0 k0v1 k0v2 k1v0 k1v1 k1v2] (номера
+  // 0..5), в GGUF после конвертера llama.cpp — плиточно
+  // [k0v0 k1v0 k0v1 k1v1 k0v2 k1v2], то есть 0 3 1 4 2 5.
+  const int64_t key_heads = 2;
+  const int64_t per_key = 3;
+  const int64_t tiled_order[6] = {0, 3, 1, 4, 2, 5};
+
+  // Вектор, по одному числу на голову.
+  std::vector<float> values;
+  for (int64_t head = 0; head < 6; ++head) {
+    values.push_back(static_cast<float>(head));
+  }
+  const llm::Tensor vector =
+      llm::Tensor::from_values(llm::Shape({6}), values);
+  const llm::Tensor tiled = llm::serialize::qwen35_permute_value_heads(
+      vector, 0, 0, key_heads, per_key, 1, true);
+  for (int64_t head = 0; head < 6; ++head) {
+    LLM_EXPECT_NEAR(tiled(head), static_cast<double>(tiled_order[head]), 0.0);
+  }
+  const llm::Tensor grouped = llm::serialize::qwen35_permute_value_heads(
+      tiled, 0, 0, key_heads, per_key, 1, false);
+  for (int64_t head = 0; head < 6; ++head) {
+    LLM_EXPECT_NEAR(grouped(head), static_cast<double>(head), 0.0);
+  }
+
+  // Матрица, строки по две на голову, с общим началом из двух строк (q/k у
+  // attn_qkv): значения 10 * строка + столбец; переставляются только строки с
+  // номера 2, а первые две остаются на месте.
+  std::vector<float> matrix;
+  for (int64_t row = 0; row < 2 + 12; ++row) {
+    for (int64_t column = 0; column < 2; ++column) {
+      matrix.push_back(static_cast<float>(10 * row + column));
+    }
+  }
+  const llm::Tensor rows =
+      llm::Tensor::from_values(llm::Shape({14, 2}), matrix);
+  const llm::Tensor moved = llm::serialize::qwen35_permute_value_heads(
+      rows, 0, 2, key_heads, per_key, 2, true);
+  for (int64_t row = 0; row < 2; ++row) {
+    LLM_EXPECT_NEAR(moved(row, 0), 10.0 * row, 0.0);
+  }
+  for (int64_t head = 0; head < 6; ++head) {
+    for (int64_t item = 0; item < 2; ++item) {
+      // В плиточной голове head лежит сгруппированная tiled_order[head].
+      const int64_t source_row = 2 + tiled_order[head] * 2 + item;
+      LLM_EXPECT_NEAR(moved(2 + head * 2 + item, 1), 10.0 * source_row + 1,
+                      0.0);
+    }
+  }
+
+  // Столбцы (входная ось ssm_out): та же перестановка по второй оси.
+  const llm::Tensor columns_in =
+      llm::Tensor::from_values(llm::Shape({2, 6}),
+                               std::vector<float>{0, 1, 2, 3, 4, 5, 10, 11,
+                                                  12, 13, 14, 15});
+  const llm::Tensor columns_out = llm::serialize::qwen35_permute_value_heads(
+      columns_in, 1, 0, key_heads, per_key, 1, true);
+  for (int64_t head = 0; head < 6; ++head) {
+    LLM_EXPECT_NEAR(columns_out(0, head),
+                    static_cast<double>(tiled_order[head]), 0.0);
+    LLM_EXPECT_NEAR(columns_out(1, head),
+                    10.0 + static_cast<double>(tiled_order[head]), 0.0);
+  }
+
+  // Отказы: не умещается в ось, ранг три.
+  LLM_EXPECT_THROWS(llm::serialize::qwen35_permute_value_heads(
+      vector, 0, 1, key_heads, per_key, 1, true));
+  LLM_EXPECT_THROWS(llm::serialize::qwen35_permute_value_heads(
+      llm::Tensor::zeros(llm::Shape({2, 2, 2})), 0, 0, 1, 1, 1, true));
+}
+
 LLM_TEST(Hf, ReadsRealisticConfig) {
   const HfConfig config =
       llm::serialize::parse_hf_config(kSmolConfig, "SmolLM2-135M", 512);

@@ -70,6 +70,25 @@ Tensor qwen35_pairs_to_halves(const Tensor& input, int64_t heads,
                               bool with_gate);
 Tensor qwen35_halves_to_pairs_vector(const Tensor& input, int64_t head_dim,
                                      int64_t rope_dim);
+
+// Qwen3.5, линейные слои: порядок голов значений. В transformers голов
+// значений больше, чем голов ключей, и они лежат сгруппированно по ключу:
+// [k0v0, k0v1, ..., k1v0, k1v1, ...]. Конвертер llama.cpp
+// (_LinearAttentionVReorderBase, conversion/qwen.py) переставляет их в
+// «плиточный» порядок [k0v0, k1v0, ..., k0v1, k1v1, ...], чтобы ggml_repeat
+// заменил чередующееся повторение; GGUF хранит именно его. У нас внутри —
+// сгруппированный порядок, как у transformers.
+//
+// Переставляются блоки по head_size строк (axis 0) или столбцов (axis 1)
+// начиная с offset; всего key_heads * values_per_key блоков. to_tiled = true
+// — из сгруппированного в плиточный (запись GGUF), false — обратно (чтение).
+// Применяется к: V-строкам attn_qkv, строкам attn_gate (head_size = размер
+// головы значений), ssm_alpha, ssm_beta, ssm_a, ssm_dt.bias (head_size = 1),
+// V-каналам ssm_conv1d и столбцам ssm_out.
+Tensor qwen35_permute_value_heads(const Tensor& input, int64_t axis,
+                                  int64_t offset, int64_t key_heads,
+                                  int64_t values_per_key, int64_t head_size,
+                                  bool to_tiled);
 Tensor qwen35_pairs_to_halves_vector(const Tensor& input, int64_t head_dim,
                                      int64_t rope_dim);
 
