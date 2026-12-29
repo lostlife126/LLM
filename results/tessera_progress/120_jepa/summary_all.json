@@ -1,0 +1,422 @@
+{
+  "120_jepa_g4_l01": {
+    "preset": "gemma4",
+    "rows": [
+      {
+        "seed": 1234,
+        "val_loss": 4.03674,
+        "train_loss": 4.02071,
+        "acc": 0.234251,
+        "top5": 0.417039,
+        "bpb": 2.46434,
+        "seconds": 1059.65,
+        "steps": 2000,
+        "jepa": {
+          "enabled": true,
+          "lambda": 0.1,
+          "k": 1,
+          "dim": 64,
+          "vicreg": 1,
+          "ema_beta": 0.995,
+          "start": 0,
+          "steps": 2000,
+          "predictor_parameters": 8320,
+          "loss_mean": 1.42148,
+          "loss_final": 1.29387,
+          "invariance_mean": 0.996095,
+          "invariance_final": 0.996773,
+          "variance_mean": 0.289043,
+          "variance_final": 0.155112,
+          "covariance_mean": 0.13634,
+          "covariance_final": 0.141989
+        }
+      },
+      {
+        "seed": 1235,
+        "val_loss": 4.01766,
+        "train_loss": 3.83455,
+        "acc": 0.231647,
+        "top5": 0.420387,
+        "bpb": 2.45269,
+        "seconds": 859.788,
+        "steps": 2000,
+        "jepa": {
+          "enabled": true,
+          "lambda": 0.1,
+          "k": 1,
+          "dim": 64,
+          "vicreg": 1,
+          "ema_beta": 0.995,
+          "start": 0,
+          "steps": 2000,
+          "predictor_parameters": 8320,
+          "loss_mean": 1.4285,
+          "loss_final": 1.29033,
+          "invariance_mean": 0.995888,
+          "invariance_final": 0.996908,
+          "variance_mean": 0.296615,
+          "variance_final": 0.167632,
+          "covariance_mean": 0.135999,
+          "covariance_final": 0.125787
+        }
+      }
+    ],
+    "aggregate": {
+      "val_loss": {
+        "mean": 4.027200000000001,
+        "std": 0.009539999999999882,
+        "n": 2
+      },
+      "train_loss": {
+        "mean": 3.92763,
+        "std": 0.09308000000000005,
+        "n": 2
+      },
+      "acc": {
+        "mean": 0.232949,
+        "std": 0.0013019999999999976,
+        "n": 2
+      },
+      "top5": {
+        "mean": 0.418713,
+        "std": 0.0016740000000000088,
+        "n": 2
+      },
+      "bpb": {
+        "mean": 2.4585150000000002,
+        "std": 0.005824999999999969,
+        "n": 2
+      },
+      "seconds": {
+        "mean": 959.719,
+        "std": 99.93100000000004,
+        "n": 2
+      }
+    },
+    "reference_5seeds": {
+      "rows": [
+        {
+          "seed": 1234,
+          "val_loss": 4.02768,
+          "train_loss": 3.88875,
+          "acc": 0.236979,
+          "top5": 0.419271,
+          "bpb": 2.45881,
+          "seconds": 303.048,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1235,
+          "val_loss": 4.0317,
+          "train_loss": 3.73004,
+          "acc": 0.233011,
+          "top5": 0.416295,
+          "bpb": 2.46126,
+          "seconds": 298.771,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1236,
+          "val_loss": 4.00884,
+          "train_loss": 3.65959,
+          "acc": 0.233259,
+          "top5": 0.422743,
+          "bpb": 2.44731,
+          "seconds": 297.636,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1237,
+          "val_loss": 4.07123,
+          "train_loss": 3.91942,
+          "acc": 0.22433,
+          "top5": 0.407366,
+          "bpb": 2.4854,
+          "seconds": 342.522,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1238,
+          "val_loss": 4.02517,
+          "train_loss": 3.85501,
+          "acc": 0.231895,
+          "top5": 0.420635,
+          "bpb": 2.45728,
+          "seconds": 295.96,
+          "steps": 2000,
+          "jepa": null
+        }
+      ],
+      "aggregate": {
+        "val_loss": {
+          "mean": 4.0329239999999995,
+          "std": 0.020671288880957473,
+          "n": 5
+        },
+        "train_loss": {
+          "mean": 3.810562,
+          "std": 0.09921228702131607,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.2318948,
+          "std": 0.004151679968398332,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.417262,
+          "std": 0.00537253154481199,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.462012,
+          "std": 0.01262028113791445,
+          "n": 5
+        },
+        "seconds": {
+          "mean": 307.5874,
+          "std": 17.623780134806488,
+          "n": 5
+        }
+      }
+    },
+    "reference_2seeds_mean": 4.02969,
+    "delta_vs_ref_perseed": {
+      "1234": 0.009059999999999846,
+      "1235": -0.014039999999999608
+    },
+    "delta_vs_ref5_mean": -0.005723999999998952,
+    "delta_vs_ref2_mean": -0.002489999999999881,
+    "jepa_mean": {
+      "loss_mean": 1.4249900000000002,
+      "loss_final": 1.2921,
+      "invariance_mean": 0.9959914999999999,
+      "invariance_final": 0.9968405,
+      "variance_mean": 0.292829,
+      "variance_final": 0.16137200000000002,
+      "covariance_mean": 0.1361695,
+      "covariance_final": 0.133888,
+      "predictor_parameters": 8320.0,
+      "steps": 2000.0,
+      "lambda": 0.1,
+      "k": 1.0,
+      "dim": 64.0,
+      "vicreg": 1.0,
+      "ema_beta": 0.995
+    }
+  },
+  "120_jepa_q4_l01": {
+    "preset": "qwen4",
+    "rows": [
+      {
+        "seed": 1234,
+        "val_loss": 3.63786,
+        "train_loss": 3.30228,
+        "acc": 0.282118,
+        "top5": 0.47123,
+        "bpb": 2.22083,
+        "seconds": 2575.85,
+        "steps": 2000,
+        "jepa": {
+          "enabled": true,
+          "lambda": 0.1,
+          "k": 1,
+          "dim": 64,
+          "vicreg": 1,
+          "ema_beta": 0.995,
+          "start": 0,
+          "steps": 2000,
+          "predictor_parameters": 16576,
+          "loss_mean": 1.5789,
+          "loss_final": 1.53542,
+          "invariance_mean": 0.998708,
+          "invariance_final": 0.998641,
+          "variance_mean": 0.444581,
+          "variance_final": 0.389139,
+          "covariance_mean": 0.135614,
+          "covariance_final": 0.147639
+        }
+      },
+      {
+        "seed": 1235,
+        "val_loss": 3.60953,
+        "train_loss": 3.12234,
+        "acc": 0.284226,
+        "top5": 0.470238,
+        "bpb": 2.20354,
+        "seconds": 1818.74,
+        "steps": 2000,
+        "jepa": {
+          "enabled": true,
+          "lambda": 0.1,
+          "k": 1,
+          "dim": 64,
+          "vicreg": 1,
+          "ema_beta": 0.995,
+          "start": 0,
+          "steps": 2000,
+          "predictor_parameters": 16576,
+          "loss_mean": 1.58028,
+          "loss_final": 1.5314,
+          "invariance_mean": 0.998576,
+          "invariance_final": 0.998655,
+          "variance_mean": 0.446854,
+          "variance_final": 0.387177,
+          "covariance_mean": 0.134849,
+          "covariance_final": 0.145563
+        }
+      }
+    ],
+    "aggregate": {
+      "val_loss": {
+        "mean": 3.6236949999999997,
+        "std": 0.014164999999999983,
+        "n": 2
+      },
+      "train_loss": {
+        "mean": 3.21231,
+        "std": 0.0899700000000001,
+        "n": 2
+      },
+      "acc": {
+        "mean": 0.283172,
+        "std": 0.0010539999999999994,
+        "n": 2
+      },
+      "top5": {
+        "mean": 0.470734,
+        "std": 0.0004959999999999964,
+        "n": 2
+      },
+      "bpb": {
+        "mean": 2.212185,
+        "std": 0.008645000000000014,
+        "n": 2
+      },
+      "seconds": {
+        "mean": 2197.295,
+        "std": 378.55499999999995,
+        "n": 2
+      }
+    },
+    "reference_5seeds": {
+      "rows": [
+        {
+          "seed": 1234,
+          "val_loss": 3.63291,
+          "train_loss": 3.14545,
+          "acc": 0.284102,
+          "top5": 0.471726,
+          "bpb": 2.21782,
+          "seconds": 942.876,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1235,
+          "val_loss": 3.60615,
+          "train_loss": 2.98306,
+          "acc": 0.285218,
+          "top5": 0.474206,
+          "bpb": 2.20148,
+          "seconds": 952.216,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1236,
+          "val_loss": 3.6131,
+          "train_loss": 2.89688,
+          "acc": 0.280258,
+          "top5": 0.476563,
+          "bpb": 2.20572,
+          "seconds": 938.887,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1237,
+          "val_loss": 3.6273,
+          "train_loss": 3.14819,
+          "acc": 0.279762,
+          "top5": 0.472842,
+          "bpb": 2.21439,
+          "seconds": 985.1,
+          "steps": 2000,
+          "jepa": null
+        },
+        {
+          "seed": 1238,
+          "val_loss": 3.61257,
+          "train_loss": 3.07022,
+          "acc": 0.286086,
+          "top5": 0.475074,
+          "bpb": 2.2054,
+          "seconds": 965.731,
+          "steps": 2000,
+          "jepa": null
+        }
+      ],
+      "aggregate": {
+        "val_loss": {
+          "mean": 3.6184060000000002,
+          "std": 0.01001889534829061,
+          "n": 5
+        },
+        "train_loss": {
+          "mean": 3.04876,
+          "std": 0.09703590778675697,
+          "n": 5
+        },
+        "acc": {
+          "mean": 0.28308520000000004,
+          "std": 0.002593231065678494,
+          "n": 5
+        },
+        "top5": {
+          "mean": 0.47408219999999995,
+          "std": 0.0016877877117694752,
+          "n": 5
+        },
+        "bpb": {
+          "mean": 2.2089619999999996,
+          "std": 0.006117288288122435,
+          "n": 5
+        },
+        "seconds": {
+          "mean": 956.9620000000001,
+          "std": 16.83025812042111,
+          "n": 5
+        }
+      }
+    },
+    "reference_2seeds_mean": 3.61953,
+    "delta_vs_ref_perseed": {
+      "1234": 0.00495000000000001,
+      "1235": 0.0033799999999999386
+    },
+    "delta_vs_ref5_mean": 0.005288999999999433,
+    "delta_vs_ref2_mean": 0.00416499999999953,
+    "jepa_mean": {
+      "loss_mean": 1.57959,
+      "loss_final": 1.53341,
+      "invariance_mean": 0.998642,
+      "invariance_final": 0.998648,
+      "variance_mean": 0.4457175,
+      "variance_final": 0.388158,
+      "covariance_mean": 0.1352315,
+      "covariance_final": 0.14660099999999998,
+      "predictor_parameters": 16576.0,
+      "steps": 2000.0,
+      "lambda": 0.1,
+      "k": 1.0,
+      "dim": 64.0,
+      "vicreg": 1.0,
+      "ema_beta": 0.995
+    }
+  }
+}
