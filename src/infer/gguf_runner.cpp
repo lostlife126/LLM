@@ -1395,8 +1395,12 @@ struct GgufGemmaRunner::Impl {
           config.layer_is_sliding(layer_index)) {
         rope_theta = config.rope_local_theta;
       }
+      // Масштабирование частот не действует на слои с локальным основанием
+      // RoPE (скользящие слои Gemma 3), см. ModelConfig::layer_has_local_rope.
       const std::vector<float>* rope_factors =
-          rope_divisors.empty() ? nullptr : &rope_divisors;
+          (rope_divisors.empty() || config.layer_has_local_rope(layer_index))
+              ? nullptr
+              : &rope_divisors;
       if (rope_pairs) {
         apply_rope_pairs_ext(q.data(), config.n_heads, head_dim, position,
                              rope_theta, rope_factors);

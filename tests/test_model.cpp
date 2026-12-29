@@ -393,6 +393,80 @@ LLM_TEST(Model, GradientsMatchNumericDifference) {
   LLM_CHECK_EQ(checked, 60);
 }
 
+// Масштабирование частот RoPE (у Gemma 3 4B и крупнее — linear, фактор 8) в
+// transformers задано по виду слоя: оно у глобальных слоёв, а у скользящих с
+// локальным основанием RoPE обычный. Единственный слой пресета gemma3 — окно
+// (локальный): масштабирование не должно менять ни одного бита, а без
+// локального основания (слой в том же месте, но частота общая) — обязано.
+LLM_TEST(Model, RopeScalingSkipsLocalSlidingLayers) {
+  const auto logits_of = [](const ModelConfig& config) {
+    Model model(config, 11);
+    const std::vector<int32_t> ids = {5, 9, 3, 7, 1, 8, 2, 6};
+    const Var out = model.forward(ids, 1, 8);
+    std::vector<float> values(static_cast<std::size_t>(out.numel()));
+    for (int64_t i = 0; i < out.numel(); ++i) {
+      values[static_cast<std::size_t>(i)] = out.value().data()[i];
+    }
+    return values;
+  };
+  ModelConfig plain = ModelConfig::gemma3();
+  plain.n_layers = 1;  // слой 0 при периоде 6 — скользящий
+  plain.validate();
+  LLM_CHECK(plain.layer_is_sliding(0));
+  LLM_CHECK(plain.layer_has_local_rope(0));
+  ModelConfig scaled = plain;
+  scaled.rope_scaling = ModelConfig::RopeScalingKind::kLinear;
+  scaled.rope_scaling_factor = 8.0f;
+  scaled.validate();
+  const std::vector<float> base = logits_of(plain);
+  const std::vector<float> local = logits_of(scaled);
+  LLM_CHECK_EQ(base.size(), local.size());
+  for (std::size_t i = 0; i < base.size(); ++i) {
+    LLM_CHECK_MSG(base[i] == local[i],
+                  "масштабирование RoPE изменило локальный слой, позиция " << i);
+  }
+
+  // Страж от пустоты: тот же слой без локального основания масштабируется.
+  ModelConfig shared_theta = plain;
+  shared_theta.rope_local_theta = 0.0f;
+  shared_theta.validate();
+  LLM_CHECK(!shared_theta.layer_has_local_rope(0));
+  ModelConfig shared_scaled = shared_theta;
+  shared_scaled.rope_scaling = ModelConfig::RopeScalingKind::kLinear;
+  shared_scaled.rope_scaling_factor = 8.0f;
+  shared_scaled.validate();
+  const std::vector<float> a = logits_of(shared_theta);
+  const std::vector<float> b = logits_of(shared_scaled);
+  double largest = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    largest = std::max(largest, static_cast<double>(std::fabs(a[i] - b[i])));
+  }
+  LLM_CHECK_MSG(largest > 1e-4,
+                "масштабирование RoPE не видно на глобальном слое: "
+                    << largest);
+
+  // Глобальный слой пресета (номер 5 при периоде 6) масштабируется.
+  ModelConfig global_only = ModelConfig::gemma3();
+  global_only.sliding_window = 0;  // все слои глобальные
+  global_only.sliding_window_pattern = 0;
+  global_only.n_layers = 1;
+  global_only.validate();
+  ModelConfig global_scaled = global_only;
+  global_scaled.rope_scaling = ModelConfig::RopeScalingKind::kLinear;
+  global_scaled.rope_scaling_factor = 8.0f;
+  global_scaled.validate();
+  const std::vector<float> g0 = logits_of(global_only);
+  const std::vector<float> g1 = logits_of(global_scaled);
+  double global_gap = 0.0;
+  for (std::size_t i = 0; i < g0.size(); ++i) {
+    global_gap =
+        std::max(global_gap, static_cast<double>(std::fabs(g0[i] - g1[i])));
+  }
+  LLM_CHECK_MSG(global_gap > 1e-4,
+                "масштабирование не действует на глобальный слой: "
+                    << global_gap);
+}
+
 LLM_TEST(Model, GemmaPresetsAreConsistentAndRun) {
   const ModelConfig presets[] = {ModelConfig::gemma1(), ModelConfig::gemma2(),
                                  ModelConfig::gemma3(), ModelConfig::gemma4()};

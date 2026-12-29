@@ -534,6 +534,12 @@ struct ModelConfig {
     return partial_rope_dim;
   }
 
+  // Слой с отдельным локальным основанием RoPE (скользящие слои Gemma 3 и 4):
+  // масштабирование частот (rope_scaling) у него не действует.
+  bool layer_has_local_rope(int64_t layer) const {
+    return rope_local_theta > 0.0f && layer_is_sliding(layer);
+  }
+
   // Применять ли к слою множители частичного RoPE (только глобальные слои).
   bool layer_uses_rope_freqs(int64_t layer) const {
     return !rope_freqs.empty() && !layer_is_sliding(layer);

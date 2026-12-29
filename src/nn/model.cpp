@@ -765,7 +765,10 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   const std::vector<float>* rope_factors = nullptr;
   if (config_.layer_uses_rope_freqs(layer_)) {
     rope_factors = &config_.rope_freqs;
-  } else if (!rope_divisors_.empty()) {
+  } else if (!rope_divisors_.empty() && !config_.layer_has_local_rope(layer_)) {
+    // Масштабирование частот (linear, YaRN, llama3) у Gemma 3 касается только
+    // глобальных слоёв: у слоёв с локальным основанием RoPE обычный (в
+    // transformers rope_parameters задаются по виду слоя).
     rope_factors = &rope_divisors_;
   } else if (!partial_rope_factors_.empty()) {
     rope_factors = &partial_rope_factors_;
