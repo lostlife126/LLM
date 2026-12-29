@@ -2289,4 +2289,45 @@ Release/Debug: Jepa 10/10, Model 50/50, Train 50/50, Qwen4 22/22; smoke OK.
   masked-view без пользы, InfoNCE вреден; продолжение имеет смысл только как отдельная
   мир-модель вне LM-протокола (или принципиально иная постановка).**
 
+#### 123_jepa_world_model — JEPA как латентная мир-модель на GridWorld (30.12.2026)
+
+Ветка `mech/123-jepa-world-model` от `main` (коммиты `ee6a3e4` — код, `06c6e2e` — артефакты),
+отчёт `results/tessera_progress/123_jepa_world_model/experiment.md`; standalone
+Python/PyTorch стенд `experiments/jepa_world_model/` (C++ проект не трогался), 21.5 мин CPU.
+
+- **Среда:** GridWorld 8×8, 4 связных лабиринта, 4 действия, детерминированная динамика;
+  obs `(3,8,8)` = agent/goal/walls (192), `distractor=True` добавляет 2 канала шума
+  (320). Train 4000 эп. / eval 500 эп. (T=24), 120 held-out эпизодов планирования.
+- **Модели:** JEPA-WM — MLP-энкодер 192/320→128→128→128, EMA-target β=0.995,
+  residual предиктор `z + g(z, onehot(a))`, лосс `normMSE(p, sg z̄) + 1.0·VICReg_var +
+  0.04·VICReg_cov`; Recon-WM — AE-реконструкция `MSE(dec(z),o) + 0.1·normMSE(p, sg z_next)`;
+  абляции `jepa_novicreg`, `jepa_k2`; 2 сида (0/1).
+- **Метрики:** ridge-пробы (agent/goal row-col, dist, cell acc), 1-step cos/nMSE, open-loop
+  rollout k=1/2/4/8, эффективный ранг/std/pair-cos, CEM-MPC (R=128, H=6, 2 итерации)
+  с latent-cost и probe-cost, random policy, oracle BFS.
+- **Clean env (2 сида, mean±std):**
+  * **jepa:** agent pos R² **0.031 ± 0.000**, cell acc 1.7% (шанс 1.7%), goal R² 0.790;
+    1-step cos 0.9997, rollout k8 cos 0.9957; erank 101, pair-cos 0.122; planning
+    latent 24.2 ± 1.2%, probe 4.6 ± 0.6% — **коллапс к статическому shortcut'у**
+    (предиктор ≈ тождество, латент игнорирует движущегося агента);
+  * **recon:** agent R² **0.956 ± 0.002**, goal R² 0.927, cell acc 55.6%; rollout k8 0.935,
+    pos L2 k8 2.27; **planning probe-cost 57.5 ± 1.2%** (10.59 шага, final dist 1.68),
+    latent-cost 18.8%; random 2.2%, oracle BFS 100% (6.67 шага);
+  * **jepa_novicreg:** agent R² 0.425, goal 0.712, planning latent 48.8% / probe 42.9%
+    (частичный коллапс, std 0.25); **jepa_k2:** agent R² 0.025, planning 30.0% / 5.4%.
+- **Distractor env:** recon деградирует (agent R² 0.956→0.207, goal 0.927→0.243,
+  rollout k8 0.935→0.983 по cos но pair-cos 0.927, planning probe 57.5%→3.8%);
+  jepa стабилен (agent R² 0.191, goal 0.970, rollout k8 0.9925, planning latent 22.1%),
+  но преимущества в планировании нет — он и так игнорировал агента; `jepa_novicreg`
+  в distractor не проверялся.
+- **Вывод:** чистый JEPA с маргинальным VICReg имеет вырожденный оптимум «игнорировать
+  управляемую динамику» — диагностики выглядят здоровыми (std≈1.03, erank 101/128),
+  а информации об агенте нет; rollout-cos как метрика обманывает. Recon-WM + probe-cost —
+  единственная модель с содержательным планированием (57.5% vs random 2.2%).
+- **Рекомендация:** развивать JEPA-мир-модель только с механизмом против коллапса к
+  статике: VICReg по внутриконтекстной вариации (conditioned on layout/goal),
+  action-contrastive/delta-лосс, inverse-dynamics голова, лёгкий auxiliary декодер
+  позиции/маскирование статических каналов; затем прогнать рабочий JEPA-вариант в
+  distractor-среде против recon.
+
 
