@@ -101,6 +101,15 @@ struct TrainConfig {
   float jepa_vicreg = 1.0f;      // вес VICReg (var+cov), 0 — выключить
   float jepa_ema_beta = 0.995f;  // EMA-учитель (θ̄ учитель, θ студент)
   int64_t jepa_start = 0;        // шаг старта JEPA (0-based)
+  // 121_jepa_v2: расширения (env-gated, default = поведение 120_jepa).
+  int64_t jepa_target = 0;       // 0=next (t+K), 1=mean_span, 2=masked_bidir
+  float jepa_lr_mult = 1.0f;     // множитель lr предиктора (отдельный AdamW)
+  int64_t jepa_loss_kind = 0;    // 0=1-cos, 1=нормированный MSE
+  int64_t jepa_vicreg_mode = 0;  // 0=pred (120), 1=target_std (var target по z)
+  int64_t jepa_mask_blocks = 3;  // masked: число блоков на пример
+  int64_t jepa_mask_len = 6;     // masked: длина блока
+  int64_t jepa_mask_id = 0;      // masked: id токена-маски
+  int64_t jepa_pretrain_steps = 0;  // masked: шагов JEPA-претрейна (затем CE)
 
   uint64_t seed = 1234;
   bool verbose = true;
@@ -286,6 +295,17 @@ struct TrainReport {
   float jepa_var_final = 0.0f;
   float jepa_cov_mean = 0.0f;
   float jepa_cov_final = 0.0f;
+  int64_t jepa_target = 0;
+  float jepa_lr_mult = 1.0f;
+  int64_t jepa_loss_kind = 0;
+  int64_t jepa_vicreg_mode = 0;
+  int64_t jepa_pretrain_steps = 0;
+  float jepa_p_norm_mean = 0.0f;
+  float jepa_p_norm_final = 0.0f;
+  float jepa_z_norm_mean = 0.0f;
+  float jepa_z_norm_final = 0.0f;
+  float jepa_pred_grad_norm_mean = 0.0f;
+  float jepa_pred_grad_norm_final = 0.0f;
   std::vector<float> jepa_loss;
   std::vector<float> jepa_inv_loss;
   std::vector<float> jepa_var_loss;

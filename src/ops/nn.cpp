@@ -350,7 +350,7 @@ Tensor softmax(const Tensor& input) {
 }
 
 Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
-                      int64_t window, float softcap) {
+                      int64_t window, float softcap, bool bidirectional) {
   LLM_CHECK_MSG(scores.rank() >= 2, "маске нужны оси запросов и ключей");
   const int64_t keys = scores.dim(-1);
   const int64_t queries = scores.dim(-2);
@@ -372,7 +372,12 @@ Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
       const int64_t row = matrix * queries + query;
       int64_t begin = 0;
       int64_t end = 0;
-      visible_range(query, query_offset, keys, window, &begin, &end);
+      if (bidirectional) {
+        begin = 0;
+        end = keys;
+      } else {
+        visible_range(query, query_offset, keys, window, &begin, &end);
+      }
       const float* x_row = x + row * keys;
       float* y_row = y + row * keys;
 
@@ -421,7 +426,7 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                const Tensor& scores, float scale,
                                int64_t query_offset, int64_t window,
-                               float softcap) {
+                               float softcap, bool bidirectional) {
   const int64_t keys = output.dim(-1);
   const int64_t queries = output.dim(-2);
   const int64_t matrices = output.numel() / (queries * keys);
@@ -450,7 +455,12 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
       const int64_t row = matrix * queries + query;
       int64_t begin = 0;
       int64_t end = 0;
-      visible_range(query, query_offset, keys, window, &begin, &end);
+      if (bidirectional) {
+        begin = 0;
+        end = keys;
+      } else {
+        visible_range(query, query_offset, keys, window, &begin, &end);
+      }
       const float* g_row = g + row * keys;
       const float* y_row = y + row * keys;
       float* dx_row = dx + row * keys;

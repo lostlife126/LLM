@@ -146,10 +146,10 @@ Var gelu(const Var& input) {
 }
 
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window, float softcap) {
+                   int64_t window, float softcap, bool bidirectional) {
   const Tensor saved_input = scores.value();
-  Tensor value =
-      ops::masked_softmax(saved_input, scale, query_offset, window, softcap);
+  Tensor value = ops::masked_softmax(saved_input, scale, query_offset, window,
+                                     softcap, bidirectional);
   if (!tracking(scores)) {
     return Var::constant(std::move(value));
   }
@@ -161,18 +161,18 @@ Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
     // ограничение действительно включено.
     return Var::from_op(std::move(value), "masked_softmax", {node},
                         [node, saved_output, saved_input, scale, query_offset,
-                         window, softcap](const Tensor& grad) {
+                         window, softcap, bidirectional](const Tensor& grad) {
                           node->accumulate(ops::masked_softmax_backward(
                               grad, saved_output, saved_input, scale,
-                              query_offset, window, softcap));
+                              query_offset, window, softcap, bidirectional));
                         });
   }
   return Var::from_op(std::move(value), "masked_softmax", {node},
-                      [node, saved_output, scale, query_offset, window](
-                          const Tensor& grad) {
+                      [node, saved_output, scale, query_offset, window,
+                       bidirectional](const Tensor& grad) {
                         node->accumulate(ops::masked_softmax_backward(
                             grad, saved_output, Tensor(), scale, query_offset,
-                            window, 0.0f));
+                            window, 0.0f, bidirectional));
                       });
 }
 

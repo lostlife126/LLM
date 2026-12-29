@@ -1254,6 +1254,24 @@ void write_metrics_json(const std::string& path, const std::string& preset,
     write_json_number(&out, report.jepa_cov_mean);
     out << ",\n    \"covariance_final\": ";
     write_json_number(&out, report.jepa_cov_final);
+    out << ",\n    \"target\": " << report.jepa_target;
+    out << ",\n    \"lr_mult\": ";
+    write_json_number(&out, report.jepa_lr_mult);
+    out << ",\n    \"loss_kind\": " << report.jepa_loss_kind;
+    out << ",\n    \"vicreg_mode\": " << report.jepa_vicreg_mode;
+    out << ",\n    \"pretrain_steps\": " << report.jepa_pretrain_steps;
+    out << ",\n    \"p_norm_mean\": ";
+    write_json_number(&out, report.jepa_p_norm_mean);
+    out << ",\n    \"p_norm_final\": ";
+    write_json_number(&out, report.jepa_p_norm_final);
+    out << ",\n    \"z_norm_mean\": ";
+    write_json_number(&out, report.jepa_z_norm_mean);
+    out << ",\n    \"z_norm_final\": ";
+    write_json_number(&out, report.jepa_z_norm_final);
+    out << ",\n    \"predictor_grad_norm_mean\": ";
+    write_json_number(&out, report.jepa_pred_grad_norm_mean);
+    out << ",\n    \"predictor_grad_norm_final\": ";
+    write_json_number(&out, report.jepa_pred_grad_norm_final);
     out << "\n  },\n";
   }
   out << "  \"validation_history\": [\n";
@@ -1453,6 +1471,14 @@ int main(int argc, char** argv) {
   env_float("LLM_JEPA_VICREG", &train_config.jepa_vicreg);
   env_float("LLM_JEPA_EMA_BETA", &train_config.jepa_ema_beta);
   env_int("LLM_JEPA_START", &train_config.jepa_start);
+  env_int("LLM_JEPA_TARGET", &train_config.jepa_target);
+  env_float("LLM_JEPA_LR_MULT", &train_config.jepa_lr_mult);
+  env_int("LLM_JEPA_LOSS", &train_config.jepa_loss_kind);
+  env_int("LLM_JEPA_VICREG_MODE", &train_config.jepa_vicreg_mode);
+  env_int("LLM_JEPA_MASK_BLOCKS", &train_config.jepa_mask_blocks);
+  env_int("LLM_JEPA_MASK_LEN", &train_config.jepa_mask_len);
+  env_int("LLM_JEPA_MASK_ID", &train_config.jepa_mask_id);
+  env_int("LLM_JEPA_PRETRAIN_STEPS", &train_config.jepa_pretrain_steps);
   // Длины токенов в байтах — для bits-per-byte.
   train_config.token_bytes.resize(static_cast<std::size_t>(config.vocab_size));
   for (int32_t id = 0; id < config.vocab_size; ++id) {

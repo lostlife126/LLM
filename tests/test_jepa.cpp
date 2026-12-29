@@ -281,3 +281,93 @@ LLM_TEST(Jepa, JepaTeacherStopGradAndGradientFlow) {
     LLM_CHECK_EQ(teacher_hidden.value().data()[i], teacher_before.data()[i]);
   }
 }
+
+LLM_TEST(Jepa, BidirectionalForwardDiffersAndMaskedPretrainFinite) {
+  const ModelConfig config = jepa_test_config();
+  const std::vector<int32_t> ids =
+      jepa_random_ids(2 * 8, config.vocab_size, 31);
+  Model model(config, 123);
+  const Var causal = model.forward(ids, 2, 8, 0, nullptr, nullptr, nullptr,
+                                   nullptr, false);
+  const Var bidir = model.forward(ids, 2, 8, 0, nullptr, nullptr, nullptr,
+                                  nullptr, true);
+  LLM_CHECK_EQ(causal.numel(), bidir.numel());
+  bool differs = false;
+  for (int64_t i = 0; i < causal.numel(); ++i) {
+    if (causal.value().data()[i] != bidir.value().data()[i]) {
+      differs = true;
+      break;
+    }
+  }
+  LLM_CHECK(differs);
+
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 5, 3);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 6;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 1.0f;
+  cfg.jepa_target = 2;
+  cfg.jepa_pretrain_steps = 3;
+  cfg.jepa_mask_blocks = 1;
+  cfg.jepa_mask_len = 2;
+  cfg.jepa_mask_id = 0;
+  cfg.jepa_k = 1;
+  cfg.jepa_dim = 8;
+  cfg.jepa_vicreg = 1.0f;
+  cfg.checkpoint_path = "test_jepa_masked_a.llmw";
+
+  Model a(config, 55);
+  Model b(config, 55);
+  llm::train::TrainConfig cfg_b = cfg;
+  cfg_b.checkpoint_path = "test_jepa_masked_b.llmw";
+  const llm::train::TrainReport ra = llm::train::train(&a, dataset, cfg);
+  const llm::train::TrainReport rb = llm::train::train(&b, dataset, cfg_b);
+  LLM_CHECK(ra.jepa_enabled);
+  LLM_CHECK_EQ(ra.jepa_steps, static_cast<int64_t>(3));
+  LLM_CHECK_EQ(ra.jepa_target, static_cast<int64_t>(2));
+  LLM_CHECK_EQ(ra.jepa_pretrain_steps, static_cast<int64_t>(3));
+  LLM_CHECK(std::isfinite(ra.jepa_loss_mean));
+  LLM_CHECK(ra.jepa_p_norm_mean > 0.0f);
+  LLM_CHECK(ra.jepa_z_norm_mean > 0.0f);
+  LLM_CHECK(ra.jepa_pred_grad_norm_mean > 0.0f);
+  LLM_CHECK_EQ(ra.train_loss.size(), rb.train_loss.size());
+  for (std::size_t i = 0; i < ra.train_loss.size(); ++i) {
+    LLM_CHECK_EQ(ra.train_loss[i], rb.train_loss[i]);
+  }
+  // Чекпоинт после pretrain+finetune грузится и даёт те же causal-логиты.
+  llm::serialize::load_checkpoint(cfg.checkpoint_path, &b);
+  const Var out_a = a.forward(ids, 2, 8);
+  const Var out_b = b.forward(ids, 2, 8);
+  for (int64_t i = 0; i < out_a.numel(); ++i) {
+    LLM_CHECK_EQ(out_a.value().data()[i], out_b.value().data()[i]);
+  }
+}
+
+LLM_TEST(Jepa, MeanSpanSeparateLrAndVicregTargetStdFinite) {
+  const ModelConfig config = jepa_test_config();
+  const llm::data::TokenDataset dataset = jepa_dataset(config, 4, 2);
+  llm::train::TrainConfig cfg = jepa_base_config();
+  cfg.steps = 6;
+  cfg.jepa = true;
+  cfg.jepa_lambda = 1.0f;
+  cfg.jepa_target = 1;
+  cfg.jepa_k = 2;
+  cfg.jepa_dim = 8;
+  cfg.jepa_lr_mult = 5.0f;
+  cfg.jepa_loss_kind = 1;
+  cfg.jepa_vicreg = 1.0f;
+  cfg.jepa_vicreg_mode = 1;
+  cfg.checkpoint_path = "test_jepa_span.llmw";
+  Model model(config, 77);
+  const llm::train::TrainReport r = llm::train::train(&model, dataset, cfg);
+  LLM_CHECK(r.jepa_enabled);
+  LLM_CHECK_EQ(r.jepa_steps, static_cast<int64_t>(6));
+  LLM_CHECK_EQ(r.jepa_target, static_cast<int64_t>(1));
+  LLM_CHECK(std::isfinite(r.jepa_loss_mean));
+  LLM_CHECK(std::isfinite(r.jepa_inv_mean));
+  LLM_CHECK(std::isfinite(r.jepa_var_mean));
+  LLM_CHECK(std::isfinite(r.jepa_cov_mean));
+  LLM_CHECK(r.jepa_p_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_z_norm_mean > 0.0f);
+  LLM_CHECK(r.jepa_pred_grad_norm_mean > 0.0f);
+}

@@ -735,12 +735,14 @@ Var repeat_kv(const Var& input, int64_t batch, int64_t kv_heads,
 Var Attention::forward(const Var& input, int64_t position_offset,
                        KvCache* cache, int64_t layer,
                        ForwardStats* stats,
-                       std::vector<SharedKvState>* kv_states) const {
+                       std::vector<SharedKvState>* kv_states,
+                       bool bidirectional) const {
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
       "внимание ждёт (батч, позиция, канал), получено " << input.shape());
   if (config_.uses_mla()) {
-    return forward_mla(input, position_offset, cache, layer, stats, kv_states);
+    return forward_mla(input, position_offset, cache, layer, stats, kv_states,
+                       bidirectional);
   }
   const int64_t batch = input.shape().dim(0);
   const int64_t seq = input.shape().dim(1);
@@ -922,7 +924,7 @@ Var Attention::forward(const Var& input, int64_t position_offset,
 
   // Скользящее окно — только у локальных слоёв Gemma 2/3/Tessera long.
   const int64_t window =
-      config_.layer_is_sliding(layer) ? config_.sliding_window : 0;
+      (!bidirectional && config_.layer_is_sliding(layer)) ? config_.sliding_window : 0;
   const int64_t attention_offset = position_offset - key_base;
   LLM_CHECK_MSG(attention_offset >= 0,
                 "отрицательный сдвиг маски: position_offset=" << position_offset
@@ -942,7 +944,7 @@ Var Attention::forward(const Var& input, int64_t position_offset,
   // подробности и замеры — в results/tessera_progress/README.md.
   const Var weights = autograd::masked_softmax(
       autograd::matmul(queries, autograd::transpose(keys, -2, -1)), scale,
-      attention_offset, window, config_.attn_logit_softcapping);
+      attention_offset, window, config_.attn_logit_softcapping, bidirectional);
   if (stats != nullptr) {
     const ops::AttentionDiagnostics diag = ops::attention_diagnostics(
         weights.value(), attention_offset, window, heads);
@@ -970,7 +972,8 @@ Var Attention::forward(const Var& input, int64_t position_offset,
 Var Attention::forward_mla(const Var& input, int64_t position_offset,
                            KvCache* cache, int64_t layer,
                            ForwardStats* stats,
-                           std::vector<SharedKvState>* kv_states) const {
+                           std::vector<SharedKvState>* kv_states,
+                           bool bidirectional) const {
   (void)kv_states;
   LLM_CHECK_MSG(
       input.shape().rank() == 3,
@@ -1051,13 +1054,14 @@ Var Attention::forward_mla(const Var& input, int64_t position_offset,
     scale *= config_.rope_attention_factor * config_.rope_attention_factor;
   }
   const int64_t window =
-      config_.layer_is_sliding(layer_) ? config_.sliding_window : 0;
+      (!bidirectional && config_.layer_is_sliding(layer_)) ? config_.sliding_window : 0;
   const int64_t attention_offset = position_offset - key_base;
   LLM_CHECK_MSG(attention_offset >= 0,
                 "MLA: отрицательный сдвиг маски: position_offset="
                     << position_offset << ", key_base=" << key_base);
   const Var weights = autograd::masked_softmax(
-      scores, scale, attention_offset, window, config_.attn_logit_softcapping);
+      scores, scale, attention_offset, window, config_.attn_logit_softcapping,
+      bidirectional);
   if (stats != nullptr) {
     const ops::AttentionDiagnostics diag = ops::attention_diagnostics(
         weights.value(), attention_offset, window, heads);
@@ -1750,7 +1754,8 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
                    const Var* ple_input,
                    std::vector<Var>* moe_aux_losses,
                    std::vector<MoEAuxLayerStats>* moe_aux_stats,
-                   const std::vector<int32_t>* token_ids) const {
+                   const std::vector<int32_t>* token_ids,
+                   bool bidirectional) const {
   Var output;
   const bool is_linear_attention = config_.layer_is_linear_attention(layer);
   if (stats != nullptr) {
@@ -1783,7 +1788,7 @@ Var Block::forward(const Var& input, int64_t position_offset, KvCache* cache,
       return linear_attention_.forward(value, cache, layer, stats);
     }
     return attention_.forward(value, position_offset, cache, layer, stats,
-                              kv_states);
+                              kv_states, bidirectional);
   };
   const auto run_mlp = [&](const Var& value) -> Var {
     if (config_.uses_moe()) {
@@ -2690,7 +2695,7 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache,
                    ForwardStats* stats,
                    std::vector<Var>* moe_aux_losses,
-                   Var* hidden_out) const {
+                   Var* hidden_out, bool bidirectional) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -2797,7 +2802,8 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
         config_.ple_dim > 0 ? &ple_inputs[layer] : nullptr;
     hidden = blocks_[layer].forward(hidden, position_offset, cache,
                                     layer_id, stats, &kv_states, ple_input,
-                                    moe_aux_losses, &moe_aux_stats, &ids);
+                                    moe_aux_losses, &moe_aux_stats, &ids,
+                                    bidirectional);
     if (config_.cross_memory_rank > 0 &&
         layer_id == config_.cross_memory_source_layer) {
       const Var bank = cross_memory_write_.forward(hidden);
@@ -2970,13 +2976,13 @@ Var Model::forward_last(const std::vector<int32_t>& ids, int64_t batch,
 }
 
 Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
-                ForwardStats* stats, Var* hidden_out) const {
+                ForwardStats* stats, Var* hidden_out, bool bidirectional) const {
   LLM_CHECK_MSG(seq >= 2,
                 "для предсказания следующего токена нужно хотя бы два");
 
   std::vector<Var> moe_aux_losses;
   const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
-                             &moe_aux_losses, hidden_out);
+                             &moe_aux_losses, hidden_out, bidirectional);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
   const Var flat = autograd::reshape(

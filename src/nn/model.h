@@ -244,7 +244,8 @@ class Attention {
   autograd::Var forward(const autograd::Var& input, int64_t position_offset,
                         KvCache* cache = nullptr, int64_t layer = 0,
                         ForwardStats* stats = nullptr,
-                        std::vector<SharedKvState>* kv_states = nullptr) const;
+                        std::vector<SharedKvState>* kv_states = nullptr,
+                        bool bidirectional = false) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
  private:
@@ -254,7 +255,8 @@ class Attention {
   autograd::Var forward_mla(const autograd::Var& input, int64_t position_offset,
                             KvCache* cache, int64_t layer,
                             ForwardStats* stats,
-                            std::vector<SharedKvState>* kv_states) const;
+                            std::vector<SharedKvState>* kv_states,
+                            bool bidirectional = false) const;
 
   ModelConfig config_;
   int64_t layer_ = 0;
@@ -430,7 +432,8 @@ class Block {
                         const autograd::Var* ple_input = nullptr,
                         std::vector<autograd::Var>* moe_aux_losses = nullptr,
                         std::vector<MoEAuxLayerStats>* moe_aux_stats = nullptr,
-                         const std::vector<int32_t>* token_ids = nullptr) const;
+                         const std::vector<int32_t>* token_ids = nullptr,
+                         bool bidirectional = false) const;
   void collect(const std::string& prefix, std::vector<NamedParameter>* out);
 
   void enable_lora(const LoraConfig& config, Rng* rng);
@@ -479,7 +482,8 @@ class Model {
                         KvCache* cache = nullptr,
                         ForwardStats* stats = nullptr,
                         std::vector<autograd::Var>* moe_aux_losses = nullptr,
-                        autograd::Var* hidden_out = nullptr) const;
+                        autograd::Var* hidden_out = nullptr,
+                        bool bidirectional = false) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).
@@ -491,7 +495,8 @@ class Model {
   // следующую, последняя отбрасывается — ей нечего предсказывать.
   autograd::Var loss(const std::vector<int32_t>& ids, int64_t batch,
                      int64_t seq, ForwardStats* stats = nullptr,
-                     autograd::Var* hidden_out = nullptr) const;
+                     autograd::Var* hidden_out = nullptr,
+                     bool bidirectional = false) const;
 
   // Все параметры: и обучаемые, и замороженные. Чекпоинту нужны все.
   std::vector<NamedParameter> parameters();

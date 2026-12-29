@@ -151,7 +151,8 @@ Tensor causal_mask(const Tensor& scores, int64_t query_offset);
 // window последних позиций. softcap > 0 применяет tanh-ограничение к оценкам
 // до маски и softmax: softcap * tanh(scores * scale / softcap).
 Tensor masked_softmax(const Tensor& scores, float scale, int64_t query_offset,
-                      int64_t window = 0, float softcap = 0.0f);
+                      int64_t window = 0, float softcap = 0.0f,
+                      bool bidirectional = false);
 
 // Обратный проход слитой цепочки. Маска в нём не участвует: на закрытых
 // позициях выход нулевой, а производная softmax пропорциональна выходу,
@@ -163,7 +164,7 @@ Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
 Tensor masked_softmax_backward(const Tensor& grad_output, const Tensor& output,
                                const Tensor& scores, float scale,
                                int64_t query_offset, int64_t window,
-                               float softcap);
+                               float softcap, bool bidirectional = false);
 Tensor causal_mask_backward(const Tensor& grad_output, int64_t query_offset);
 
 // Мягкое ограничение через tanh: cap * tanh(x / cap). Нужно для выходных

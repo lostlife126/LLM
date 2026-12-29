@@ -65,7 +65,8 @@ Var causal_mask(const Var& scores, int64_t query_offset);
 // Слитая цепочка внимания: softmax(маска(softcap(scores * scale))). Совпадает
 // с раздельной побитово при window == 0 и softcap == 0 — см. ops/nn.h.
 Var masked_softmax(const Var& scores, float scale, int64_t query_offset,
-                   int64_t window = 0, float softcap = 0.0f);
+                   int64_t window = 0, float softcap = 0.0f,
+                   bool bidirectional = false);
 
 // Мягкое ограничение выходных логитов: cap * tanh(x / cap).
 Var tanh_softcap(const Var& input, float cap);
