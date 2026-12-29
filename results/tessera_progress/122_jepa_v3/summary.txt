@@ -1,0 +1,21 @@
+122_jepa3_g4_span8_l005              n=2 val=4.03681 +- 0.00581  dRef2=+0.00711  dRef5=+0.00389  dRefPerSeed=+0.00712
+    seed 1234: val=4.04091 dRef=+0.01323 sec=571.452 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=0.406574 inv=0.406574 pn=20.2576 zn=5.56228 pgrad=0.00376435
+    seed 1235: val=4.03270 dRef=+0.00100 sec=670.777 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=0.415116 inv=0.415116 pn=18.3382 zn=5.53905 pgrad=0.00360062
+122_jepa3_g4_span8_l002              n=2 val=4.03859 +- 0.00893  dRef2=+0.00890  dRef5=+0.00568  dRefPerSeed=+0.00890
+    seed 1234: val=4.03228 dRef=+0.00460 sec=626.369 jepa_steps=2000 lambda=0.02 lambda_eff=0.02 loss=0.409493 inv=0.409493 pn=21.056 zn=5.55934 pgrad=0.00148068
+    seed 1235: val=4.04491 dRef=+0.01321 sec=747.173 jepa_steps=2000 lambda=0.02 lambda_eff=0.02 loss=0.416658 inv=0.416658 pn=20.5234 zn=5.54112 pgrad=0.00135797
+122_jepa3_g4_span8_l005_ramp         n=5 val=4.03082 +- 0.01555  dRef2=+0.00113  dRef5=-0.00210  dRefPerSeed=-0.00448  fullval=4.08536 dRef5_fv=+0.00209
+    seed 1234: val=4.02266 dRef=-0.00502 sec=854.629 jepa_steps=2000 lambda=0.05 lambda_eff=0.0437625 loss=0.407953 inv=0.407953 pn=20.6612 zn=5.55893 pgrad=0.0025126
+    seed 1235: val=4.02776 dRef=-0.00394 sec=830.942 jepa_steps=2000 lambda=0.05 lambda_eff=0.0437625 loss=0.416113 inv=0.416113 pn=19.314 zn=5.54005 pgrad=0.00247701
+    seed 1236: val=4.02740 dRef=n/a sec=593.779 jepa_steps=2000 lambda=0.05 lambda_eff=0.0437625 loss=0.409822 inv=0.409822 pn=21.8465 zn=5.52588 pgrad=0.00234959
+    seed 1237: val=4.05779 dRef=n/a sec=559.483 jepa_steps=2000 lambda=0.05 lambda_eff=0.0437625 loss=0.401711 inv=0.401711 pn=17.7449 zn=5.56695 pgrad=0.0025874
+    seed 1238: val=4.01847 dRef=n/a sec=503.323 jepa_steps=2000 lambda=0.05 lambda_eff=0.0437625 loss=0.405205 inv=0.405205 pn=20.8948 zn=5.55926 pgrad=0.00239997
+122_jepa3_g4_view_self_l01           n=2 val=4.04029 +- 0.00192  dRef2=+0.01060  dRef5=+0.00737  dRefPerSeed=+0.01060
+    seed 1234: val=4.04165 dRef=+0.01397 sec=845.986 jepa_steps=2000 lambda=0.1 lambda_eff=0.1 loss=1.06163 inv=1.06163 pn=14.036 zn=9.65421 pgrad=0.0131134
+    seed 1235: val=4.03893 dRef=+0.00723 sec=568.522 jepa_steps=2000 lambda=0.1 lambda_eff=0.1 loss=1.05683 inv=1.05683 pn=12.0817 zn=9.64897 pgrad=0.012032
+122_jepa3_g4_view_self_l005          n=2 val=4.03080 +- 0.00309  dRef2=+0.00111  dRef5=-0.00211  dRefPerSeed=+0.00111
+    seed 1234: val=4.03299 dRef=+0.00531 sec=710.855 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=1.06605 inv=1.06605 pn=13.8684 zn=9.65739 pgrad=0.00661771
+    seed 1235: val=4.02862 dRef=-0.00308 sec=610.492 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=1.06757 inv=1.06757 pn=12.9183 zn=9.65293 pgrad=0.00619984
+122_jepa3_g4_infonce_next_l005       n=2 val=4.14959 +- 0.00811  dRef2=+0.11989  dRef5=+0.11667  dRefPerSeed=+0.11989
+    seed 1234: val=4.14385 dRef=+0.11617 sec=822.993 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=5.2205 inv=5.2205 pn=2.62318 zn=9.40263 pgrad=0.0507224
+    seed 1235: val=4.15532 dRef=+0.12362 sec=525.403 jepa_steps=2000 lambda=0.05 lambda_eff=0.05 loss=5.19589 inv=5.19589 pn=2.43256 zn=9.39303 pgrad=0.0525814
