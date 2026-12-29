@@ -478,7 +478,8 @@ class Model {
                         int64_t seq, int64_t position_offset = 0,
                         KvCache* cache = nullptr,
                         ForwardStats* stats = nullptr,
-                        std::vector<autograd::Var>* moe_aux_losses = nullptr) const;
+                        std::vector<autograd::Var>* moe_aux_losses = nullptr,
+                        autograd::Var* hidden_out = nullptr) const;
 
   // Логиты только последней позиции — то, что нужно генерации. Форма
   // (batch, vocab).
@@ -489,7 +490,8 @@ class Model {
   // Потери на предсказании следующего токена: каждая позиция предсказывает
   // следующую, последняя отбрасывается — ей нечего предсказывать.
   autograd::Var loss(const std::vector<int32_t>& ids, int64_t batch,
-                     int64_t seq, ForwardStats* stats = nullptr) const;
+                     int64_t seq, ForwardStats* stats = nullptr,
+                     autograd::Var* hidden_out = nullptr) const;
 
   // Все параметры: и обучаемые, и замороженные. Чекпоинту нужны все.
   std::vector<NamedParameter> parameters();

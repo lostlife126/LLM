@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "autograd/nn.h"
+#include "autograd/ops.h"
 #include "core/check.h"
 #include "core/util.h"
 #include "nn/dropout.h"
@@ -275,6 +277,19 @@ void ema_copy_weights(const std::vector<nn::NamedParameter>& params,
     LLM_CHECK_EQ(target.numel(), value.numel());
     std::memcpy(target.data(), value.data(),
                 static_cast<std::size_t>(value.numel()) * sizeof(float));
+  }
+}
+
+// Снять текущие веса параметров в буфер (для временной подмены на учителя).
+void copy_params_to_tensors(const std::vector<nn::NamedParameter>& params,
+                            std::vector<Tensor>* out) {
+  LLM_CHECK_EQ(out->size(), params.size());
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    const Tensor current = params[i].value->value().contiguous();
+    Tensor& target = (*out)[i];
+    LLM_CHECK_EQ(target.numel(), current.numel());
+    std::memcpy(target.data(), current.data(),
+                static_cast<std::size_t>(current.numel()) * sizeof(float));
   }
 }
 
@@ -1009,12 +1024,69 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   const int64_t seq =
       config.seq_len > 0 ? config.seq_len : model->config().max_seq_len;
   LLM_CHECK_LE(seq, model->config().max_seq_len);
+  // 120_jepa: активен только при явном флаге и lambda>0. lambda=0/off даёт
+  // бит-в-бит поведение как без механизма (ни предиктора, ни учителя).
+  const bool jepa_active = config.jepa && config.jepa_lambda > 0.0f;
+  if (config.jepa) {
+    LLM_CHECK_MSG(std::isfinite(config.jepa_lambda) &&
+                      config.jepa_lambda >= 0.0f,
+                  "JEPA: lambda должна быть конечной и >= 0, задано "
+                      << config.jepa_lambda);
+  }
+  if (jepa_active) {
+    LLM_CHECK_MSG(config.jepa_k >= 1, "JEPA: K должен быть >= 1, задано "
+                                          << config.jepa_k);
+    LLM_CHECK_MSG(config.jepa_dim > 0, "JEPA: DIM должен быть > 0, задано "
+                                           << config.jepa_dim);
+    LLM_CHECK_MSG(config.jepa_start >= 0,
+                  "JEPA: start не может быть отрицательным");
+    LLM_CHECK_MSG(std::isfinite(config.jepa_vicreg) &&
+                      config.jepa_vicreg >= 0.0f,
+                  "JEPA: vicreg должна быть конечной и >= 0, задано "
+                      << config.jepa_vicreg);
+    LLM_CHECK_MSG(config.jepa_ema_beta >= 0.0f &&
+                      config.jepa_ema_beta < 1.0f,
+                  "JEPA: ema_beta должна быть в [0, 1), задано "
+                      << config.jepa_ema_beta);
+    LLM_CHECK_MSG(seq > config.jepa_k + 1,
+                  "JEPA: seq=" << seq << " слишком мал для K="
+                               << config.jepa_k);
+    LLM_CHECK_MSG(!config.ema,
+                  "JEPA использует собственного EMA-учителя; не включайте "
+                  "LLM_EMA=1 одновременно с LLM_JEPA=1");
+  }
 
   AdamWConfig optimizer_config;
   optimizer_config.weight_decay = config.weight_decay;
   // Обучаемые, а не все: при дообучении адаптерами базовые веса заморожены,
   // и заводить на них моменты Адама — чистая трата памяти.
-  AdamW optimizer(model->trainable_parameters(), optimizer_config);
+  std::vector<nn::NamedParameter> model_params = model->trainable_parameters();
+  std::vector<nn::NamedParameter> jepa_predictor_params;
+  nn::Linear jepa_fc1;
+  nn::Linear jepa_fc2;
+  int64_t jepa_predictor_parameter_count = 0;
+  if (jepa_active) {
+    Rng jepa_rng(config.seed ^ 0x9e3779b97f4a7c15ULL);
+    const int64_t d_model = model->config().d_model;
+    const float fc1_std =
+        1.0f / std::sqrt(static_cast<float>(d_model));
+    const float fc2_std =
+        1.0f / std::sqrt(static_cast<float>(config.jepa_dim));
+    jepa_fc1 = nn::Linear(d_model, config.jepa_dim, fc1_std, &jepa_rng, true);
+    jepa_fc2 = nn::Linear(config.jepa_dim, d_model, fc2_std, &jepa_rng, true);
+    jepa_fc1.collect("jepa.predictor.fc1", &jepa_predictor_params);
+    jepa_fc2.collect("jepa.predictor.fc2", &jepa_predictor_params);
+    for (std::size_t i = 0; i < jepa_predictor_params.size(); ++i) {
+      jepa_predictor_parameter_count += jepa_predictor_params[i].value->numel();
+    }
+  }
+  // JEPA-предиктор обучается тем же AdamW; храним его параметры отдельно и
+  // не включаем в Model::parameters(), чекпоинт и parameter_count.
+  std::vector<nn::NamedParameter> optimizer_params = model_params;
+  optimizer_params.insert(optimizer_params.end(),
+                          jepa_predictor_params.begin(),
+                          jepa_predictor_params.end());
+  AdamW optimizer(optimizer_params, optimizer_config);
 
   ScheduleConfig schedule;
   schedule.max_learning_rate = config.max_learning_rate;
@@ -1035,6 +1107,9 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
   // «примерно», а по построению, и хранить состояние генератора не нужно.
   int64_t start_step = 0;
   if (!config.resume_path.empty() && resume_exists(config.resume_path)) {
+    LLM_CHECK_MSG(!jepa_active,
+                  "JEPA несовместим с resume: снимок *.resume не хранит "
+                  "предиктор и EMA-веса учителя; запускайте без resume");
     LLM_CHECK_MSG(!config.ema,
                   "EMA (Поляк-Руперт) несовместим с resume: снимок *.resume "
                   "не хранит усреднённые веса θ̄; запускайте без resume "
@@ -1095,6 +1170,35 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     snapshot_weights(params, &ema_weights);
     ema_initialized = true;
   }
+  // JEPA: собственный EMA-учитель (только параметры модели, без предиктора),
+  // буфер восстановления весов студента и маска off-diagonal для VICReg-cov.
+  std::vector<Tensor> jepa_teacher_weights;
+  std::vector<Tensor> jepa_student_backup;
+  Tensor jepa_cov_mask;
+  if (jepa_active) {
+    snapshot_weights(model_params, &jepa_teacher_weights);
+    jepa_student_backup.reserve(model_params.size());
+    for (std::size_t i = 0; i < model_params.size(); ++i) {
+      jepa_student_backup.push_back(
+          Tensor::zeros(model_params[i].value->value().shape()));
+    }
+    const int64_t d_model = model->config().d_model;
+    if (config.jepa_vicreg > 0.0f) {
+      jepa_cov_mask = Tensor::full(Shape({d_model, d_model}), 1.0f);
+      float* mask_data = jepa_cov_mask.data();
+      for (int64_t i = 0; i < d_model; ++i) {
+        mask_data[i * d_model + i] = 0.0f;
+      }
+    }
+    report.jepa_enabled = true;
+    report.jepa_lambda = config.jepa_lambda;
+    report.jepa_k = config.jepa_k;
+    report.jepa_dim = config.jepa_dim;
+    report.jepa_vicreg = config.jepa_vicreg;
+    report.jepa_ema_beta = config.jepa_ema_beta;
+    report.jepa_start = config.jepa_start;
+    report.jepa_predictor_parameters = jepa_predictor_parameter_count;
+  }
   std::vector<double> group_grad_sums(static_cast<std::size_t>(group_count), 0.0);
   std::vector<double> group_grad_max_sq(static_cast<std::size_t>(group_count), 0.0);
   std::vector<double> last_group_grad_sq(static_cast<std::size_t>(group_count), 0.0);
@@ -1144,11 +1248,103 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     autograd::Var loss;
     double forward_seconds = 0.0;
     double backward_seconds = 0.0;
+    const bool jepa_step = jepa_active && step >= config.jepa_start;
+    float jepa_loss_step = 0.0f;
+    float jepa_inv_step = 0.0f;
+    float jepa_var_step = 0.0f;
+    float jepa_cov_step = 0.0f;
+    Tensor jepa_teacher_hidden;
+    if (jepa_step) {
+      // Учитель: временно подменяем веса модели на EMA-веса θ̄, считаем
+      // скрытые состояния без графа и без dropout (вне TrainingScope),
+      // затем восстанавливаем веса студента θ до прямого прохода студента.
+      copy_params_to_tensors(model_params, &jepa_student_backup);
+      ema_copy_weights(model_params, jepa_teacher_weights);
+      {
+        const autograd::NoGradGuard no_grad;
+        autograd::Var teacher_hidden;
+        model->forward(ids, config.batch_size, seq, 0, nullptr, nullptr,
+                       nullptr, &teacher_hidden);
+        jepa_teacher_hidden = teacher_hidden.value().clone().contiguous();
+      }
+      ema_copy_weights(model_params, jepa_student_backup);
+    }
     {
       const nn::TrainingScope training(config.seed * 1000003u +
                                        static_cast<uint64_t>(step));
       const Clock::time_point forward_start = Clock::now();
-      loss = model->loss(ids, config.batch_size, seq, stats_pointer);
+      autograd::Var student_hidden;
+      loss = model->loss(ids, config.batch_size, seq, stats_pointer,
+                         jepa_step ? &student_hidden : nullptr);
+      if (jepa_step) {
+        const int64_t k = config.jepa_k;
+        const int64_t d_model = model->config().d_model;
+        const int64_t count = seq - k;
+        const int64_t rows = config.batch_size * count;
+        // Предиктор g(h_t): MLP d -> hidden -> d с SiLU.
+        const autograd::Var h_slice =
+            autograd::slice(student_hidden, 1, 0, count);
+        const autograd::Var predicted_3d =
+            jepa_fc2.forward(autograd::silu(jepa_fc1.forward(h_slice)));
+        const autograd::Var p_flat =
+            autograd::reshape(predicted_3d, Shape({rows, d_model}));
+        // Цель учителя z = stop-grad h̄_{t+K}.
+        const autograd::Var z_3d = autograd::slice(
+            autograd::Var::constant(jepa_teacher_hidden), 1, k, count);
+        const autograd::Var z_flat =
+            autograd::reshape(z_3d, Shape({rows, d_model}));
+        // Инвариантность: 1 - cos(p, z), нормировка по строкам.
+        const autograd::Var p_sq =
+            autograd::sum(autograd::mul(p_flat, p_flat), {1}, true);
+        const autograd::Var p_hat = autograd::div(
+            p_flat, autograd::sqrt(autograd::add_scalar(p_sq, 1e-8f)));
+        const autograd::Var z_sq =
+            autograd::sum(autograd::mul(z_flat, z_flat), {1}, true);
+        const autograd::Var z_hat = autograd::div(
+            z_flat, autograd::sqrt(autograd::add_scalar(z_sq, 1e-8f)));
+        const autograd::Var cos_mean =
+            autograd::mean_all(autograd::mul(p_hat, z_hat));
+        const autograd::Var inv_loss =
+            autograd::add_scalar(autograd::neg(cos_mean), 1.0f);
+        // Анти-коллапс: VICReg (variance к 1 + off-diagonal covariance к 0)
+        // на предсказаниях p (градиент идёт в предиктор и студента).
+        autograd::Var var_loss;
+        autograd::Var cov_loss;
+        if (config.jepa_vicreg > 0.0f) {
+          const autograd::Var mean_row = autograd::mean(p_flat, {0}, true);
+          const autograd::Var centered = autograd::sub(p_flat, mean_row);
+          const autograd::Var var = autograd::mean(
+              autograd::mul(centered, centered), {0}, false);
+          const autograd::Var std = autograd::sqrt(
+              autograd::add_scalar(var, 1e-4f));
+          var_loss = autograd::mean_all(autograd::clamp_min(
+              autograd::add_scalar(autograd::neg(std), 1.0f), 0.0f));
+          const autograd::Var cov = autograd::mul_scalar(
+              autograd::matmul(autograd::transpose(centered, 0, 1),
+                               centered),
+              1.0f / static_cast<float>(rows - 1));
+          const autograd::Var off_diag =
+              autograd::mul(cov, autograd::Var::constant(jepa_cov_mask));
+          cov_loss = autograd::mul_scalar(
+              autograd::sum_all(autograd::mul(off_diag, off_diag)),
+              1.0f / static_cast<float>(d_model));
+        }
+        autograd::Var jepa_total = inv_loss;
+        if (config.jepa_vicreg > 0.0f) {
+          jepa_total = autograd::add(
+              jepa_total,
+              autograd::mul_scalar(autograd::add(var_loss, cov_loss),
+                                   config.jepa_vicreg));
+        }
+        loss = autograd::add(
+            loss, autograd::mul_scalar(jepa_total, config.jepa_lambda));
+        jepa_loss_step = *jepa_total.value().data();
+        jepa_inv_step = *inv_loss.value().data();
+        jepa_var_step =
+            config.jepa_vicreg > 0.0f ? *var_loss.value().data() : 0.0f;
+        jepa_cov_step =
+            config.jepa_vicreg > 0.0f ? *cov_loss.value().data() : 0.0f;
+      }
       forward_seconds = seconds_since(forward_start);
       loss_value = *loss.value().data();
       LLM_CHECK_MSG(std::isfinite(loss_value),
@@ -1211,6 +1407,11 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
       ema_update_weights(params, &ema_weights, beta_t);
       ++ema_updates;
     }
+    if (jepa_active) {
+      // Учитель — EMA весов студента, обновляется после шага оптимизатора.
+      ema_update_weights(model_params, &jepa_teacher_weights,
+                         config.jepa_ema_beta);
+    }
     const double optimizer_seconds = seconds_since(optimize_start);
     const double step_seconds = seconds_since(step_start);
 
@@ -1220,6 +1421,17 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     report.learning_rate.push_back(learning_rate);
     report.grad_was_clipped.push_back(was_clipped ? 1 : 0);
     report.grad_cosine.push_back(have_cosine ? cosine : 0.0f);
+    if (jepa_step) {
+      report.jepa_steps += 1;
+      report.jepa_loss.push_back(jepa_loss_step);
+      report.jepa_inv_loss.push_back(jepa_inv_step);
+      report.jepa_var_loss.push_back(jepa_var_step);
+      report.jepa_cov_loss.push_back(jepa_cov_step);
+      report.jepa_loss_final = jepa_loss_step;
+      report.jepa_inv_final = jepa_inv_step;
+      report.jepa_var_final = jepa_var_step;
+      report.jepa_cov_final = jepa_cov_step;
+    }
     report.step_seconds.push_back(static_cast<float>(step_seconds));
     report.forward_seconds.push_back(static_cast<float>(forward_seconds));
     report.backward_seconds.push_back(static_cast<float>(backward_seconds));
@@ -1417,6 +1629,23 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     }
   }
 
+  if (report.jepa_enabled && !report.jepa_loss.empty()) {
+    const double count = static_cast<double>(report.jepa_loss.size());
+    double loss_sum = 0.0;
+    double inv_sum = 0.0;
+    double var_sum = 0.0;
+    double cov_sum = 0.0;
+    for (std::size_t i = 0; i < report.jepa_loss.size(); ++i) {
+      loss_sum += report.jepa_loss[i];
+      inv_sum += report.jepa_inv_loss[i];
+      var_sum += report.jepa_var_loss[i];
+      cov_sum += report.jepa_cov_loss[i];
+    }
+    report.jepa_loss_mean = static_cast<float>(loss_sum / count);
+    report.jepa_inv_mean = static_cast<float>(inv_sum / count);
+    report.jepa_var_mean = static_cast<float>(var_sum / count);
+    report.jepa_cov_mean = static_cast<float>(cov_sum / count);
+  }
   report.seconds = seconds_since(start_time);
   const int64_t steps_run = static_cast<int64_t>(report.train_loss.size());
   if (!report.train_loss.empty()) {

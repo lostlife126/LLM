@@ -92,6 +92,16 @@ struct TrainConfig {
   // механизм не реализован; ненулевое значение отклоняется явной ошибкой.
   float self_distill_weight = 0.0f;
 
+  // 120_jepa: JEPA aux-loss (предсказание латента EMA-учителя). Выключено по
+  // умолчанию; при jepa=false или lambda<=0 поведение бит-в-бит как без JEPA.
+  bool jepa = false;
+  float jepa_lambda = 0.1f;
+  int64_t jepa_k = 1;            // сдвиг предсказываемой позиции (t+K)
+  int64_t jepa_dim = 64;         // скрытый размер MLP-предиктора
+  float jepa_vicreg = 1.0f;      // вес VICReg (var+cov), 0 — выключить
+  float jepa_ema_beta = 0.995f;  // EMA-учитель (θ̄ учитель, θ студент)
+  int64_t jepa_start = 0;        // шаг старта JEPA (0-based)
+
   uint64_t seed = 1234;
   bool verbose = true;
 
@@ -257,6 +267,29 @@ struct TrainReport {
   float ema_val_loss_theta = 0.0f;
   float ema_val_loss_ema = 0.0f;
   int64_t ema_parameter_count = 0;
+
+  // Диагностика JEPA aux-loss. При выключенном механизме нули/пусто.
+  bool jepa_enabled = false;
+  float jepa_lambda = 0.0f;
+  int64_t jepa_k = 0;
+  int64_t jepa_dim = 0;
+  float jepa_vicreg = 0.0f;
+  float jepa_ema_beta = 0.0f;
+  int64_t jepa_start = 0;
+  int64_t jepa_steps = 0;
+  int64_t jepa_predictor_parameters = 0;
+  float jepa_loss_mean = 0.0f;
+  float jepa_loss_final = 0.0f;
+  float jepa_inv_mean = 0.0f;
+  float jepa_inv_final = 0.0f;
+  float jepa_var_mean = 0.0f;
+  float jepa_var_final = 0.0f;
+  float jepa_cov_mean = 0.0f;
+  float jepa_cov_final = 0.0f;
+  std::vector<float> jepa_loss;
+  std::vector<float> jepa_inv_loss;
+  std::vector<float> jepa_var_loss;
+  std::vector<float> jepa_cov_loss;
 
   // Расширенная сводка для сравнения архитектур (Tessera metrics).
   nn::ForwardStats final_train_stats;

@@ -198,6 +198,7 @@ add_executable(llm_tests
   tests/test_threads.cpp
   tests/test_train.cpp
   tests/test_ema.cpp
+  tests/test_jepa.cpp
   tests/test_variants.cpp
   tests/test_util.cpp
 )
@@ -239,6 +240,7 @@ set(LLM_TEST_SUITES
   Tensor
   Threads
   Train
+  Jepa
   Variants
   Util
 )

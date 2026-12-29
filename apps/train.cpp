@@ -1223,6 +1223,39 @@ void write_metrics_json(const std::string& path, const std::string& preset,
                       report.ema_val_loss_theta - report.ema_val_loss_ema);
     out << "\n  },\n";
   }
+  if (report.jepa_enabled) {
+    out << "  \"jepa\": {\n";
+    out << "    \"enabled\": true,\n";
+    out << "    \"lambda\": ";
+    write_json_number(&out, report.jepa_lambda);
+    out << ",\n    \"k\": " << report.jepa_k << ",\n";
+    out << "    \"dim\": " << report.jepa_dim << ",\n";
+    out << "    \"vicreg\": ";
+    write_json_number(&out, report.jepa_vicreg);
+    out << ",\n    \"ema_beta\": ";
+    write_json_number(&out, report.jepa_ema_beta);
+    out << ",\n    \"start\": " << report.jepa_start << ",\n";
+    out << "    \"steps\": " << report.jepa_steps << ",\n";
+    out << "    \"predictor_parameters\": "
+        << report.jepa_predictor_parameters << ",\n";
+    out << "    \"loss_mean\": ";
+    write_json_number(&out, report.jepa_loss_mean);
+    out << ",\n    \"loss_final\": ";
+    write_json_number(&out, report.jepa_loss_final);
+    out << ",\n    \"invariance_mean\": ";
+    write_json_number(&out, report.jepa_inv_mean);
+    out << ",\n    \"invariance_final\": ";
+    write_json_number(&out, report.jepa_inv_final);
+    out << ",\n    \"variance_mean\": ";
+    write_json_number(&out, report.jepa_var_mean);
+    out << ",\n    \"variance_final\": ";
+    write_json_number(&out, report.jepa_var_final);
+    out << ",\n    \"covariance_mean\": ";
+    write_json_number(&out, report.jepa_cov_mean);
+    out << ",\n    \"covariance_final\": ";
+    write_json_number(&out, report.jepa_cov_final);
+    out << "\n  },\n";
+  }
   out << "  \"validation_history\": [\n";
   for (std::size_t i = 0; i < report.validation_history.size(); ++i) {
     const llm::train::ValidationSummary& v = report.validation_history[i];
@@ -1410,6 +1443,16 @@ int main(int argc, char** argv) {
   env_float("LLM_EMA_BETA", &train_config.ema_beta);
   env_int("LLM_EMA_START", &train_config.ema_start);
   env_float("LLM_SELF_DISTILL", &train_config.self_distill_weight);
+  // 120_jepa: env-gated JEPA aux-loss (по умолчанию выключен).
+  int64_t jepa_flag = 0;
+  env_int("LLM_JEPA", &jepa_flag);
+  train_config.jepa = jepa_flag != 0;
+  env_float("LLM_JEPA_LAMBDA", &train_config.jepa_lambda);
+  env_int("LLM_JEPA_K", &train_config.jepa_k);
+  env_int("LLM_JEPA_DIM", &train_config.jepa_dim);
+  env_float("LLM_JEPA_VICREG", &train_config.jepa_vicreg);
+  env_float("LLM_JEPA_EMA_BETA", &train_config.jepa_ema_beta);
+  env_int("LLM_JEPA_START", &train_config.jepa_start);
   // Длины токенов в байтах — для bits-per-byte.
   train_config.token_bytes.resize(static_cast<std::size_t>(config.vocab_size));
   for (int32_t id = 0; id < config.vocab_size; ++id) {

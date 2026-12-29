@@ -2689,7 +2689,8 @@ Var Model::register_forward(const Var& hidden, KvCache* cache) const {
 Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
                    int64_t position_offset, KvCache* cache,
                    ForwardStats* stats,
-                   std::vector<Var>* moe_aux_losses) const {
+                   std::vector<Var>* moe_aux_losses,
+                   Var* hidden_out) const {
   LLM_CHECK_MSG(static_cast<int64_t>(ids.size()) == batch * seq,
                 "передано " << ids.size() << " токенов при батче " << batch
                             << " и длине " << seq);
@@ -2889,6 +2890,10 @@ Var Model::forward(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
   } else {
     hidden = final_norm_.forward(hidden);
   }
+  // JEPA aux-loss: отдаём финальное скрытое состояние (вход lm_head) наружу.
+  if (hidden_out != nullptr) {
+    *hidden_out = hidden;
+  }
 
   Var logits;
   if (config_.tie_embeddings) {
@@ -2965,13 +2970,13 @@ Var Model::forward_last(const std::vector<int32_t>& ids, int64_t batch,
 }
 
 Var Model::loss(const std::vector<int32_t>& ids, int64_t batch, int64_t seq,
-                ForwardStats* stats) const {
+                ForwardStats* stats, Var* hidden_out) const {
   LLM_CHECK_MSG(seq >= 2,
                 "для предсказания следующего токена нужно хотя бы два");
 
   std::vector<Var> moe_aux_losses;
   const Var logits = forward(ids, batch, seq, 0, nullptr, stats,
-                             &moe_aux_losses);
+                             &moe_aux_losses, hidden_out);
   // Последняя позиция отбрасывается: следующего токена для неё в окне нет.
   const Var predictions = autograd::slice(logits, 1, 0, seq - 1);
   const Var flat = autograd::reshape(
