@@ -2238,4 +2238,29 @@ C — ~8–14 ч; D — ~13–20 ч; E — не сейчас.
 - **Вывод: JEPA-aux-loss в варианте A не улучшает оригинальные gemma4/qwen4; переносить на
   `gemma4-lab`/чемпиона без усиления VICReg/пересмотра цели не рекомендуется.**
 
+#### 121_jepa_v2 — диагностика и masked/bidirectional JEPA (29.12.2026)
+
+Ветка `mech/121-jepa-v2` от `120` (коммит `d025e87`), отчёт
+`results/tessera_progress/121_jepa_v2/experiment.md`; оригинальные пресеты и `kVersion=24`
+не изменялись. Реализованы опции `LLM_JEPA_TARGET=next|mean_span|masked_bidir`,
+`LLM_JEPA_LR_MULT` (отдельный AdamW и grad-clip предиктора), `LLM_JEPA_LOSS` (cos /
+нормированный MSE), `LLM_JEPA_VICREG_MODE` (var→1 / variance-target по std(z)),
+`LLM_JEPA_MASK_BLOCKS/LEN/ID`, `LLM_JEPA_PRETRAIN_STEPS`; добавлен `bidirectional`-режим
+внимания (default false, causal-инференс не ломается) и pretrain-хуки. Release:
+Jepa 5/5, Model 50/50, Train 50/50, Qwen4 22/22 (Debug Jepa/Model OK); smoke masked/span OK.
+
+- **Диагностика (часть A):** предиктор в 120 не учился из-за общего AdamW при lr=3e-4,
+  λ=0.1 и VICReg-конфликта. При отдельном `lr×5`, λ=1, VICReg=0, нормированном MSE
+  предиктор **выучивается**: cos≈0.691 (next) и ≈0.825 (mean_span K=8) — сигнал
+  learnable. Но как aux при λ=1 JEPA сильно ухудшает LM (gemma4, ref2 4.02969):
+  BYOL(next) **4.25916 ± 0.00150** (+0.22947); span8 **4.21549 ± 0.01540** (+0.18580).
+- **Masked/bidirectional JEPA (часть B):** 1000 шагов pretrain (3 блока по 6 токенов,
+  студент bidirectional с маской, EMA-учитель bidirectional на чистых ids, предиктор,
+  взвешенный `1−cos` + VICReg) + 1000 шагов causal CE fine-tune: **4.93968 ± 0.01403**
+  (+0.90999 к ref2); causal val в pretrain ≈6.94; за 1000 шагов CE не восстанавливается.
+- qwen4 не запускался (на gemma4 все варианты хуже); добор 5 сидов/fullval не делался.
+- **Вывод: JEPA-сигнал в латентах выучивается, но JEPA-aux и masked/bidirectional
+  pretraining ухудшают LM на нашем протоколе; трек JEPA-aux/JEPA-pretraining закрыт.
+  Перспектива JEPA остаётся только как мир-модель (game AI), а не как LM-механизм.**
+
 
