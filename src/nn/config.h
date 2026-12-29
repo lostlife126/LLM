@@ -169,8 +169,9 @@ struct ModelConfig {
   // Пустой массив означает периодическое правило layer_is_sliding().
   std::vector<uint8_t> layer_sliding;
   // Число последних слоёв, переиспользующих KV более ранних слоёв (Gemma 4:
-  // 20). Источник: from = n_layers - shared_kv_layers; локальный слой берёт
-  // from - 2, глобальный — from - 1 (в Gemma 4 E2B это слои 13 и 14).
+  // 20). Источник — последний из слоёв до from = n_layers - shared_kv_layers
+  // того же типа (локальный/глобальный), как kv_sharing_modes в HF Gemma4
+  // (в E2B это слои 13 и 14, где слой from-1 глобальный).
   int64_t shared_kv_layers = 0;
   // Размерность per-layer embeddings (PLE, Gemma 4: 256). Ноль выключает.
   int64_t ple_dim = 0;
@@ -506,8 +507,15 @@ struct ModelConfig {
     if (layer_has_kv(layer)) {
       return layer;
     }
+    // Раньше источником считался from-2 для локальных и from-1 для глобальных
+    // слоёв: это верно лишь когда последний KV-слой глобальный. Ищем по типу.
     const int64_t from = n_layers - shared_kv_layers;
-    return from - (layer_is_sliding(layer) ? 2 : 1);
+    for (int64_t candidate = from - 1; candidate >= 0; --candidate) {
+      if (layer_is_sliding(candidate) == layer_is_sliding(layer)) {
+        return candidate;
+      }
+    }
+    return -1;
   }
 
   // Частота RoPE для слоя: таблица по слоям, затем локальная частота для

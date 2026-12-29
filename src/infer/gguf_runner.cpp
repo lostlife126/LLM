@@ -1656,8 +1656,18 @@ void GgufGemmaRunner::Impl::init_gemma4(const GgufFile& gguf,
     layer.head_dim = layer.is_swa ? g4_head_dim_swa : g4_head_dim_global;
     layer.ffn_hidden = ffn_sizes[static_cast<std::size_t>(l)];
     layer.has_kv = l < kv_from_start;
-    layer.kv_source =
-        layer.has_kv ? l : (kv_from_start - (layer.is_swa ? 2 : 1));
+    // Источник — последний KV-слой того же типа (как в HF kv_sharing_modes).
+    layer.kv_source = l;
+    if (!layer.has_kv) {
+      layer.kv_source = -1;
+      for (int64_t candidate = kv_from_start - 1; candidate >= 0;
+           --candidate) {
+        if (is_swa[static_cast<std::size_t>(candidate)] == layer.is_swa) {
+          layer.kv_source = candidate;
+          break;
+        }
+      }
+    }
     if (!layer.has_kv) {
       LLM_CHECK_MSG(layer.kv_source >= 0 && layer.kv_source < l,
                     "gemma4: слой " << l << " ссылается на неверный KV-слой");

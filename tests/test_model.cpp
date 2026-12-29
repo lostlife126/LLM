@@ -1213,6 +1213,30 @@ LLM_TEST(Model, MoePerLayerAuxLossFollowsDeepSeekV2) {
                 "aux " << actual << " vs " << expected);
 }
 
+// Источник shared KV — последний KV-слой того же типа (HF kv_sharing_modes),
+// а не фиксированные from-2 / from-1: здесь последний KV-слой (5) локальный.
+LLM_TEST(Model, SharedKvSourceIsLastLayerOfSameType) {
+  ModelConfig config = ModelConfig::gemma4();
+  // Слои: 0-3 локальные, 4 глобальный, 5 локальный | 6-8 локальные, 9 глобальный.
+  config.shared_kv_layers = 4;
+  config.validate();
+  LLM_CHECK_EQ(config.layer_kv_source(2), static_cast<int64_t>(2));
+  LLM_CHECK_EQ(config.layer_kv_source(6), static_cast<int64_t>(5));
+  LLM_CHECK_EQ(config.layer_kv_source(7), static_cast<int64_t>(5));
+  LLM_CHECK_EQ(config.layer_kv_source(8), static_cast<int64_t>(5));
+  LLM_CHECK_EQ(config.layer_kv_source(9), static_cast<int64_t>(4));
+  // Стандартное расположение (последний KV-слой глобальный) не изменилось.
+  const ModelConfig standard = ModelConfig::gemma4();
+  LLM_CHECK_EQ(standard.layer_kv_source(5), static_cast<int64_t>(3));
+  LLM_CHECK_EQ(standard.layer_kv_source(9), static_cast<int64_t>(4));
+  llm::nn::Model model(config, 3);
+  const std::vector<int32_t> ids = random_ids(6, config.vocab_size, 17);
+  const llm::Tensor logits = model.forward(ids, 1, 6).value().contiguous();
+  for (int64_t i = 0; i < logits.numel(); ++i) {
+    LLM_CHECK(std::isfinite(static_cast<double>(logits.data()[i])));
+  }
+}
+
 LLM_TEST(Model, DeepSeekMoePresetsWork) {
   const ModelConfig v2 = ModelConfig::deepseek_v2();
   const ModelConfig v3 = ModelConfig::deepseek_v3();
