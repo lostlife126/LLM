@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include "autograd/nn.h"
 
 #include "autograd/ops.h"
@@ -8,6 +10,7 @@
 #include "ops/gdn.h"
 #include "ops/loss.h"
 #include "ops/nn.h"
+#include "ops/parallel.h"
 #include "ops/rope.h"
 
 namespace llm {
@@ -217,17 +220,73 @@ Var embedding(const Var& weight, const std::vector<int32_t>& ids) {
       });
 }
 
+namespace {
+
+float stable_sigmoid(float x) {
+  // Для x < 0 экспонента отрицательного аргумента не переполняется.
+  if (x >= 0.0f) {
+    return 1.0f / (1.0f + std::exp(-x));
+  }
+  const float e = std::exp(x);
+  return e / (1.0f + e);
+}
+
+// Поэлементное отображение с градиентом grad * derivative(x, y). Отдельная
+// операция, а не композиция exp/div/log: у композиции градиент при |x| > ~88
+// даёт 0 * inf = NaN, хотя сами значения сигмоиды и softplus конечны.
+template <typename Value, typename Derivative>
+Var elementwise_op(const Var& input, const char* name, Value value_fn,
+                   Derivative derivative_fn) {
+  const Tensor dense = input.value().contiguous();
+  Tensor out = Tensor::uninitialized(dense.shape());
+  const float* source = dense.data();
+  float* result = out.data();
+  parallel_range(dense.numel(), ops::kElementGrain,
+                      [&](int64_t begin, int64_t end) {
+                        for (int64_t i = begin; i < end; ++i) {
+                          result[i] = value_fn(source[i]);
+                        }
+                      });
+  if (!tracking(input)) {
+    return Var::constant(std::move(out));
+  }
+  const NodePtr node = input.node();
+  return Var::from_op(
+      std::move(out), name, {node},
+      [node, dense, derivative_fn](const Tensor& grad) {
+        const Tensor grad_dense = grad.contiguous();
+        Tensor result_grad = Tensor::uninitialized(dense.shape());
+        const float* g = grad_dense.data();
+        const float* x = dense.data();
+        float* r = result_grad.data();
+        parallel_range(dense.numel(), ops::kElementGrain,
+                            [&](int64_t begin, int64_t end) {
+                              for (int64_t i = begin; i < end; ++i) {
+                                r[i] = g[i] * derivative_fn(x[i]);
+                              }
+                            });
+        node->accumulate(result_grad);
+      });
+}
+
+}  // namespace
+
 Var sigmoid(const Var& input) {
-  // 1 / (1 + exp(-x)).
-  const Var ones =
-      Var::constant(Tensor::full(input.value().shape(), 1.0f));
-  return div(ones, add_scalar(exp(neg(input)), 1.0f));
+  return elementwise_op(
+      input, "sigmoid", [](float x) { return stable_sigmoid(x); },
+      [](float x) {
+        const float s = stable_sigmoid(x);
+        return s * (1.0f - s);
+      });
 }
 
 Var softplus(const Var& input) {
-  // log(1 + exp(x)); для значений Gated DeltaNet этого достаточно, а
-  // градиент автоматически равен sigmoid(x).
-  return log(add_scalar(exp(input), 1.0f));
+  // log(1 + exp(x)); выше порога 20 (как у torch.nn.functional.softplus) ответ
+  // равен x с точностью до float. Производная — сигмоида.
+  return elementwise_op(
+      input, "softplus",
+      [](float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); },
+      [](float x) { return stable_sigmoid(x); });
 }
 
 Var rope(const Var& input, int64_t position_offset, float theta,

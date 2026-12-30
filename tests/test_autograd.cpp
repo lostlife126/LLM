@@ -1,7 +1,9 @@
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
+#include "autograd/nn.h"
 #include "autograd/node.h"
 #include "autograd/ops.h"
 #include "testing.h"
@@ -225,4 +227,40 @@ LLM_TEST(Autograd, AccumulateAdoptsATemporaryOfItsOwn) {
   variable.node()->accumulate(std::move(contribution));
   LLM_CHECK_MSG(variable.grad().data() == address,
                 "временный буфер скопирован вместо того, чтобы быть забранным");
+}
+
+// Сигмоида и softplus на больших по модулю входах: значения конечны и
+// градиенты тоже (у композиции exp/div/log градиент давал 0 * inf = NaN при
+// |x| > ~88).
+LLM_TEST(Autograd, SigmoidAndSoftplusGradientsStayFiniteOnExtremeInputs) {
+  const std::vector<float> values = {-200.0f, -100.0f, -1.0f, 0.0f,
+                                     1.0f,    25.0f,   100.0f, 200.0f};
+  const llm::Shape shape({8});
+  for (int kind = 0; kind < 2; ++kind) {
+    llm::autograd::Var input = llm::autograd::Var::leaf(
+        llm::Tensor::from_values(shape, values), true);
+    llm::autograd::Var output = kind == 0 ? llm::autograd::sigmoid(input)
+                                          : llm::autograd::softplus(input);
+    llm::autograd::sum_all(output).backward();
+    const llm::Tensor grad = input.grad().contiguous();
+    const llm::Tensor value = output.value().contiguous();
+    for (int64_t i = 0; i < 8; ++i) {
+      LLM_CHECK_MSG(std::isfinite(value.data()[i]) &&
+                        std::isfinite(grad.data()[i]),
+                    "kind " << kind << " x=" << values[i] << ": значение "
+                            << value.data()[i] << ", градиент "
+                            << grad.data()[i]);
+    }
+    if (kind == 0) {
+      LLM_EXPECT_NEAR(value.data()[3], 0.5, 1e-6);
+      LLM_EXPECT_NEAR(grad.data()[3], 0.25, 1e-6);
+      LLM_EXPECT_NEAR(value.data()[0], 0.0, 1e-30);
+      LLM_EXPECT_NEAR(value.data()[7], 1.0, 1e-6);
+    } else {
+      LLM_EXPECT_NEAR(value.data()[3], 0.6931472, 1e-6);
+      LLM_EXPECT_NEAR(grad.data()[3], 0.5, 1e-6);
+      LLM_EXPECT_NEAR(value.data()[6], 100.0, 1e-4);
+      LLM_EXPECT_NEAR(grad.data()[6], 1.0, 1e-6);
+    }
+  }
 }
