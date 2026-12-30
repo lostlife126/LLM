@@ -2603,3 +2603,25 @@ LLM_TEST(Model, BarePresetIsAPlainTransformerAtGemma3Budget) {
   Model model(bare, 5);
   LLM_CHECK_EQ(model.parameter_count(), bare.parameter_count());
 }
+
+LLM_TEST(Model, GlobalLayerOverridesTouchOnlyGlobalLayers) {
+  // global_theta и global_rope_dim относятся к слоям без окна: в схеме
+  // «3 локальных + 1 глобальный» это только последний слой.
+  const ModelConfig config = ModelConfig::by_name(
+      "bare:n_layers=4,sliding_window=16,sliding_window_pattern=4,"
+      "head_dim_override=64,global_theta=1000000,global_rope_dim=8");
+  for (int64_t layer = 0; layer < 3; ++layer) {
+    LLM_CHECK(config.layer_is_sliding(layer));
+    LLM_EXPECT_NEAR(config.rope_theta_at(layer), 10000.0, 1e-3);
+    LLM_CHECK_EQ(config.partial_rope_dim_at(layer), static_cast<int64_t>(0));
+  }
+  LLM_CHECK(!config.layer_is_sliding(3));
+  LLM_EXPECT_NEAR(config.rope_theta_at(3), 1000000.0, 1.0);
+  LLM_CHECK_EQ(config.partial_rope_dim_at(3), static_cast<int64_t>(8));
+  // Без ключей ничего не меняется.
+  const ModelConfig plain = ModelConfig::by_name(
+      "bare:n_layers=4,sliding_window=16,sliding_window_pattern=4");
+  LLM_CHECK(plain.layer_rope_theta.empty());
+  LLM_CHECK(plain.layer_partial_rope_dim.empty());
+  LLM_EXPECT_THROWS(ModelConfig::by_name("bare:global_theta=0"));
+}

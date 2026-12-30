@@ -148,6 +148,9 @@ target_link_libraries(import_hf PRIVATE llm_core)
 add_executable(gguf_info apps/gguf_info.cpp)
 target_link_libraries(gguf_info PRIVATE llm_core)
 
+add_executable(param_count apps/param_count.cpp)
+target_link_libraries(param_count PRIVATE llm_core)
+
 add_executable(import_gguf apps/import_gguf.cpp)
 target_link_libraries(import_gguf PRIVATE llm_core)
 

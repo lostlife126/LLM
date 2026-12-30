@@ -1966,6 +1966,39 @@ float parse_override_float(const std::string& key, const std::string& text) {
 // — например, "tessera:v_norm=false". Полный набор переопределений
 // ограничен скалярными полями ModelConfig; массивы (shared-карты, окна по
 // слоям и т.п.) по-прежнему задаются только именованными пресетами.
+// global_theta и global_rope_dim относятся только к глобальным слоям (без
+// скользящего окна): у них своё основание RoPE и частичный RoPE, как у
+// глобального слоя Gemma 3 и Qwen3-Next. Локальные слои сохраняют прежнее
+// правило (rope_local_theta или rope_theta; полный RoPE).
+void apply_global_layer_overrides(ModelConfig* config, bool has_theta,
+                                  float theta, bool has_rope_dim,
+                                  int64_t rope_dim) {
+  if (!has_theta && !has_rope_dim) {
+    return;
+  }
+  if (has_theta) {
+    LLM_CHECK_MSG(theta > 0.0f, "global_theta должен быть положительным");
+    config->layer_rope_theta.assign(
+        static_cast<std::size_t>(config->n_layers), 0.0f);
+  }
+  if (has_rope_dim) {
+    config->layer_partial_rope_dim.assign(
+        static_cast<std::size_t>(config->n_layers), 0);
+  }
+  for (int64_t layer = 0; layer < config->n_layers; ++layer) {
+    if (config->layer_is_sliding(layer)) {
+      continue;
+    }
+    if (has_theta) {
+      config->layer_rope_theta[static_cast<std::size_t>(layer)] = theta;
+    }
+    if (has_rope_dim) {
+      config->layer_partial_rope_dim[static_cast<std::size_t>(layer)] =
+          rope_dim;
+    }
+  }
+}
+
 void apply_config_override(ModelConfig* config, const std::string& key,
                            const std::string& value) {
   if (key == "v_norm") {
@@ -2302,6 +2335,10 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
                                 "пресет:key=value[,key=value...]");
   }
 
+  float global_theta = 0.0f;
+  bool has_global_theta = false;
+  int64_t global_rope_dim = 0;
+  bool has_global_rope_dim = false;
   if (!override_text.empty()) {
     std::size_t start = 0;
     while (start <= override_text.size()) {
@@ -2317,7 +2354,17 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
                                                                    << "'");
         const std::string key = trim_copy(token.substr(0, equals));
         const std::string value = trim_copy(token.substr(equals + 1));
-        apply_config_override(&config, key, value);
+        // Эти ключи зависят от итогового числа слоёв и от того, какие слои
+        // глобальные, поэтому применяются после всех остальных.
+        if (key == "global_theta") {
+          global_theta = parse_override_float(key, value);
+          has_global_theta = true;
+        } else if (key == "global_rope_dim") {
+          global_rope_dim = static_cast<int64_t>(parse_override_float(key, value));
+          has_global_rope_dim = true;
+        } else {
+          apply_config_override(&config, key, value);
+        }
       }
       if (comma == std::string::npos) {
         break;
@@ -2325,6 +2372,8 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
       start = comma + 1;
     }
   }
+  apply_global_layer_overrides(&config, has_global_theta, global_theta,
+                               has_global_rope_dim, global_rope_dim);
   config.validate();
   return config;
 }
