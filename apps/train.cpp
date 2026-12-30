@@ -727,7 +727,9 @@ void write_metrics_json(const std::string& path, const std::string& preset,
   const float steps_to_5 = [&]() -> float {
     for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
       if (report.train_loss[i] <= 5.0f) {
-        return static_cast<float>(i + 1);
+        // Номер шага сквозной: после возобновления история начинается не с 1.
+        return static_cast<float>(report.resumed_from +
+                                  static_cast<int64_t>(i) + 1);
       }
     }
     return -1.0f;
@@ -735,7 +737,9 @@ void write_metrics_json(const std::string& path, const std::string& preset,
   const float steps_to_4 = [&]() -> float {
     for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
       if (report.train_loss[i] <= 4.0f) {
-        return static_cast<float>(i + 1);
+        // Номер шага сквозной: после возобновления история начинается не с 1.
+        return static_cast<float>(report.resumed_from +
+                                  static_cast<int64_t>(i) + 1);
       }
     }
     return -1.0f;
@@ -743,7 +747,9 @@ void write_metrics_json(const std::string& path, const std::string& preset,
   const float steps_to_3 = [&]() -> float {
     for (std::size_t i = 0; i < report.train_loss.size(); ++i) {
       if (report.train_loss[i] <= 3.0f) {
-        return static_cast<float>(i + 1);
+        // Номер шага сквозной: после возобновления история начинается не с 1.
+        return static_cast<float>(report.resumed_from +
+                                  static_cast<int64_t>(i) + 1);
       }
     }
     return -1.0f;
@@ -764,6 +770,9 @@ void write_metrics_json(const std::string& path, const std::string& preset,
 
   std::ofstream out(path.c_str());
   LLM_CHECK_MSG(out.good(), "не удалось открыть для записи метрик: " << path);
+  // По умолчанию поток печатает 6 значащих цифр: число токенов вроде 5243904
+  // выходило бы как 5.2439e+06, то есть с потерей точности.
+  out.precision(9);
   out << "{\n";
   out << "  \"preset\": \"" << json_escape(preset) << "\",\n";
   out << "  \"model\": \"" << json_escape(config.to_string()) << "\",\n";
@@ -1246,7 +1255,7 @@ void write_metrics_json(const std::string& path, const std::string& preset,
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_training(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr,
                  "использование: %s <корпус.txt> <словарь.bpe> [пресет "
@@ -1447,4 +1456,15 @@ int main(int argc, char** argv) {
   std::printf("история валидации: %s\n", validation_path.c_str());
   std::printf("сводка слоёв: %s\n", layers_path.c_str());
   return 0;
+}
+
+int main(int argc, char** argv) {
+  // Ошибки проверок печатаем сообщением и кодом 1, как остальные приложения:
+  // без перехвата на Windows это аварийное завершение с диалогом.
+  try {
+    return run_training(argc, argv);
+  } catch (const llm::CheckFailure& error) {
+    std::fprintf(stderr, "\n%s\n", error.what());
+    return 1;
+  }
 }
