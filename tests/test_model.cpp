@@ -2571,3 +2571,14 @@ LLM_TEST(Model, PartialRopeUsesLayerTheta) {
     LLM_EXPECT_NEAR(a.data()[i], b.data()[i], 1e-4);
   }
 }
+
+// Сравнение конфигураций обязано видеть каждое поле: проверки «конфиг прошёл
+// круг через файл без потерь» опираются на operator==, и забытое поле
+// (здесь — mlp_bias) делало бы потерю невидимой.
+LLM_TEST(Model, ConfigEqualityNoticesMlpBias) {
+  llm::nn::ModelConfig a = llm::nn::ModelConfig::tiny();
+  llm::nn::ModelConfig b = a;
+  LLM_CHECK(a == b);
+  b.mlp_bias = !a.mlp_bias;
+  LLM_CHECK(a != b);
+}

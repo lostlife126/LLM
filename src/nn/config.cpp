@@ -1794,6 +1794,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
          lhs.position == rhs.position && lhs.ffn == rhs.ffn &&
          lhs.post_norm == rhs.post_norm && lhs.qk_norm == rhs.qk_norm &&
          lhs.attention_bias == rhs.attention_bias &&
+         lhs.mlp_bias == rhs.mlp_bias &&
          lhs.z_loss_coef == rhs.z_loss_coef && lhs.dropout == rhs.dropout &&
          lhs.head_dim_override == rhs.head_dim_override &&
          lhs.scale_embeddings == rhs.scale_embeddings &&
