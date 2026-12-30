@@ -1655,3 +1655,16 @@ LLM_TEST(Train, CheckpointIsWrittenAtomically) {
 #endif
   std::remove(path.c_str());
 }
+
+// Нечисловой градиент при конечных потерях: обрезка с масштабом max_norm / NaN
+// обнулила бы или испортила все веса. Отказ должен прийти до шага оптимизатора.
+LLM_TEST(Train, ClipGradNormRejectsNonFiniteGradient) {
+  ScalarProblem problem(0.0f);
+  llm::train::AdamW optimizer(problem.handles, llm::train::AdamWConfig());
+  llm::autograd::sum_all(llm::autograd::mul_scalar(
+                             problem.parameter,
+                             std::numeric_limits<float>::quiet_NaN()))
+      .backward();
+  LLM_EXPECT_THROWS(optimizer.clip_grad_norm(1.0f));
+  LLM_EXPECT_THROWS(optimizer.clip_grad_norm(0.0f));
+}
