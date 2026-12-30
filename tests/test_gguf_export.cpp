@@ -730,3 +730,48 @@ LLM_TEST(GgufExport, ExportsQwen35WithMoreValueHeadsThanKeyHeads) {
     }
   }
 }
+
+// Shared KV Gemma 4 с локальным слоем в конце KV-части (слой 5): источник
+// каждого потребителя — последний KV-слой того же типа (HF kv_sharing_modes).
+// Раннер и nn::Model выбирают источник независимо, логиты обязаны совпасть.
+LLM_TEST(GgufExport, Gemma4SharedKvSourceMatchesBetweenModelAndRunner) {
+  const llm::Bpe tokenizer = make_bpe();
+  ModelConfig config = ModelConfig::gemma4();
+  config.vocab_size = tokenizer.vocab_size();
+  config.max_seq_len = 16;
+  config.shared_kv_layers = 4;
+  config.validate();
+  LLM_CHECK_EQ(config.layer_kv_source(9), static_cast<int64_t>(4));
+  LLM_CHECK_EQ(config.layer_kv_source(6), static_cast<int64_t>(5));
+  Model original(config, 7);
+  fill_deterministic(&original);
+  const std::string path = "test_gguf_export_gemma4_kv.gguf";
+  const TempFile cleanup(path);
+  llm::serialize::export_gguf_model(&original, tokenizer, path,
+                                    llm::serialize::GgufQuant::kF32,
+                                    "gemma4-kv");
+  const llm::serialize::GgufFile file = llm::serialize::GgufFile::load(path);
+  const llm::serialize::GgufConfig parsed =
+      llm::serialize::read_gguf_config(file, config.max_seq_len);
+  LLM_CHECK_EQ(parsed.model.shared_kv_layers, static_cast<int64_t>(4));
+  Model reference(parsed.model, 99);
+  const llm::serialize::GgufImportReport report =
+      llm::serialize::import_gguf_weights(file, &reference);
+  LLM_CHECK(report.unused.empty());
+  llm::infer::GgufGemmaRunner runner =
+      llm::infer::GgufGemmaRunner::load(file, config.max_seq_len);
+  runner.reset();
+  const std::vector<int32_t> ids = {1, 50, 120, 3, 77, 9};
+  std::vector<int32_t> prefix;
+  for (int pos = 0; pos < static_cast<int>(ids.size()); ++pos) {
+    prefix.push_back(ids[static_cast<std::size_t>(pos)]);
+    const std::vector<float> actual =
+        runner.forward_token(ids[static_cast<std::size_t>(pos)], pos);
+    const Tensor logits =
+        reference.forward(prefix, 1, pos + 1).value().contiguous();
+    const double diff =
+        max_logits_diff(actual, logits, pos, config.vocab_size);
+    LLM_CHECK_MSG(diff <= 1e-2, "gemma4 shared-KV позиция "
+                                    << pos << ": логиты " << diff);
+  }
+}

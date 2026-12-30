@@ -543,7 +543,7 @@ HfConfig parse_hf_config(const std::string& text, const std::string& origin,
             ? static_cast<float>(fields.field("rope_theta").number())
             : ((qwen2 || qwen3 || qwen35) ? 1000000.0f : 10000.0f);
     if (qwen35) {
-      bool tie = true;
+      bool tie = false;  // HF Qwen3_5(Text)Config: tie_word_embeddings=False
       if (fields.has("tie_word_embeddings")) {
         tie = truthy(fields.field("tie_word_embeddings"));
       } else if (root.has("tie_word_embeddings")) {

@@ -1117,3 +1117,36 @@ LLM_TEST(Hf, Qwen35RoundTripThroughForeignLayout) {
     LLM_EXPECT_NEAR(after.data()[i], before.data()[i], 1e-4);
   }
 }
+
+// Отсутствие tie_word_embeddings в конфиге Qwen3.5 означает False (значение по
+// умолчанию Qwen3_5(Text)Config), а не «связаны», как у Gemma.
+LLM_TEST(Hf, Qwen35MissingTieWordEmbeddingsMeansUntied) {
+  llm::nn::ModelConfig config = llm::nn::ModelConfig::qwen35();
+  config.vocab_size = 64;
+  config.max_seq_len = 16;
+  config.tie_embeddings = true;
+  config.validate();
+  std::string json = llm::serialize::hf_config_json(config);
+  const HfConfig tied =
+      llm::serialize::parse_hf_config(json, "qwen35", config.max_seq_len);
+  LLM_CHECK(tied.tie_embeddings);
+  std::string stripped;
+  std::size_t from = 0;
+  int removed = 0;
+  while (from < json.size()) {
+    std::size_t end = json.find('\n', from);
+    end = end == std::string::npos ? json.size() : end + 1;
+    const std::string line = json.substr(from, end - from);
+    if (line.find("tie_word_embeddings") != std::string::npos) {
+      ++removed;
+    } else {
+      stripped += line;
+    }
+    from = end;
+  }
+  LLM_CHECK(removed > 0);
+  const HfConfig missing = llm::serialize::parse_hf_config(
+      stripped, "qwen35", config.max_seq_len);
+  LLM_CHECK(!missing.tie_embeddings);
+  LLM_CHECK(!missing.model.tie_embeddings);
+}
