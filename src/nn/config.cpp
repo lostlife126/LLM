@@ -1175,6 +1175,19 @@ ModelConfig ModelConfig::nano() {
   return config;
 }
 
+ModelConfig ModelConfig::bare() {
+  ModelConfig config;
+  config.vocab_size = 1024;
+  config.d_model = 128;
+  config.n_layers = 6;
+  config.n_heads = 4;
+  config.n_kv_heads = 4;
+  config.max_seq_len = 64;
+  config.ffn_hidden = 438;
+  config.validate();
+  return config;
+}
+
 ModelConfig ModelConfig::tiny() {
   ModelConfig config;
   config.vocab_size = 4096;
@@ -2210,6 +2223,8 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
     config = ablation();
   } else if (base_name == "nano") {
     config = nano();
+  } else if (base_name == "bare") {
+    config = bare();
   } else if (base_name == "tiny") {
     config = tiny();
   } else if (base_name == "small") {
@@ -2274,7 +2289,7 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
   } else {
     LLM_CHECK_MSG(false, "неизвестный пресет '"
                              << base_name
-                             << "', доступны: ablation, nano, tiny, small, "
+                             << "', доступны: ablation, nano, bare, tiny, small, "
                                 "gemma1, gemma2, gemma3, gemma4, qwen3, qwen2, "
                                 "qwen35, qwen4, tessera, tessera_long, "
                                 "tessera_hybrid, tessera_shared, tessera_wide, "

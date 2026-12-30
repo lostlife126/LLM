@@ -2582,3 +2582,24 @@ LLM_TEST(Model, ConfigEqualityNoticesMlpBias) {
   b.mlp_bias = !a.mlp_bias;
   LLM_CHECK(a != b);
 }
+
+LLM_TEST(Model, BarePresetIsAPlainTransformerAtGemma3Budget) {
+  // Точка отсчёта Aurelia: ничего лишнего. Если сюда незаметно попадёт
+  // QK-норма, окно или другой механизм, вклад механизмов станет считаться от
+  // неверной базы.
+  const ModelConfig bare = ModelConfig::by_name("bare");
+  LLM_CHECK(bare == ModelConfig::bare());
+  LLM_CHECK_EQ(bare.n_kv_heads, bare.n_heads);
+  LLM_CHECK(!bare.qk_norm);
+  LLM_CHECK(!bare.sandwich_norm);
+  LLM_CHECK(!bare.post_norm);
+  LLM_CHECK(bare.tie_embeddings);
+  LLM_CHECK_EQ(bare.sliding_window, static_cast<int64_t>(0));
+  LLM_CHECK(!bare.uses_experimental_modules());
+  LLM_CHECK_EQ(bare.parameter_count(), static_cast<int64_t>(1535104));
+  // Бюджет gemma3 (1 535 872) отличается меньше чем на 0.1%.
+  const int64_t reference = ModelConfig::by_name("gemma3").parameter_count();
+  LLM_CHECK_LT(std::abs(bare.parameter_count() - reference) * 1000, reference);
+  Model model(bare, 5);
+  LLM_CHECK_EQ(model.parameter_count(), bare.parameter_count());
+}

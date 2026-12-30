@@ -333,6 +333,52 @@ LLM_TEST(Train, ValidationBatchesAreDeterministicAndDisjoint) {
   LLM_CHECK_LT(first.back(), second.front());
 }
 
+LLM_TEST(Train, DatasetCanReserveATestPartAtTheEnd) {
+  // Обучение | проверка | тест: решения принимаются по проверке, а тест
+  // открывается один раз в конце, поэтому части не должны пересекаться.
+  std::vector<int32_t> tokens;
+  for (int i = 0; i < 100; ++i) {
+    tokens.push_back(i);
+  }
+  const llm::data::TokenDataset dataset(tokens, 0.1, 0.1);
+  LLM_CHECK_EQ(dataset.train_size(), static_cast<std::int64_t>(80));
+  LLM_CHECK_EQ(dataset.validation_size(), static_cast<std::int64_t>(10));
+  LLM_CHECK_EQ(dataset.test_size(), static_cast<std::int64_t>(10));
+
+  llm::Rng rng(3);
+  for (int trial = 0; trial < 50; ++trial) {
+    const std::vector<int32_t> train = dataset.sample_batch(2, 5, &rng, false);
+    for (std::size_t i = 0; i < train.size(); ++i) {
+      LLM_CHECK_LT(train[i], 80);
+    }
+    const std::vector<int32_t> validation =
+        dataset.sample_batch(2, 5, &rng, true);
+    for (std::size_t i = 0; i < validation.size(); ++i) {
+      LLM_CHECK_GE(validation[i], 80);
+      LLM_CHECK_LT(validation[i], 90);
+    }
+  }
+  const std::vector<int32_t> check = dataset.validation_batch(1, 5, 0);
+  LLM_CHECK_GE(check.front(), 80);
+  LLM_CHECK_LT(check.back(), 90);
+
+  // Тест как «проверочная часть» другого набора: те же вызовы, другие токены.
+  const llm::data::TokenDataset test = dataset.with_test_as_validation();
+  LLM_CHECK_EQ(test.validation_size(), static_cast<std::int64_t>(10));
+  LLM_CHECK_EQ(test.train_size(), static_cast<std::int64_t>(90));
+  const std::vector<int32_t> window = test.validation_batch(1, 5, 0);
+  LLM_CHECK_GE(window.front(), 90);
+}
+
+LLM_TEST(Train, DatasetWithoutTestPartBehavesAsBefore) {
+  std::vector<int32_t> tokens(100, 7);
+  const llm::data::TokenDataset dataset(tokens, 0.2);
+  LLM_CHECK_EQ(dataset.test_size(), static_cast<std::int64_t>(0));
+  LLM_CHECK_EQ(dataset.validation_size(), static_cast<std::int64_t>(20));
+  LLM_EXPECT_THROWS(dataset.with_test_as_validation());
+  LLM_EXPECT_THROWS(llm::data::TokenDataset(tokens, 0.6, 0.5));
+}
+
 LLM_TEST(Train, DatasetRejectsWindowLongerThanCorpus) {
   std::vector<int32_t> tokens(10, 0);
   const llm::data::TokenDataset dataset(tokens, 0.0);

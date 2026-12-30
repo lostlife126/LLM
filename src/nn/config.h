@@ -621,6 +621,14 @@ struct ModelConfig {
   static ModelConfig ablation();
 
   static ModelConfig nano();
+
+  // «Голый» трансформер Aurelia — точка отсчёта, от которой считается вклад
+  // каждого механизма: pre-norm RMSNorm, RoPE, SwiGLU, полноценное MHA (голов
+  // ключей столько же, сколько голов запроса), связанные эмбеддинги, без
+  // QK-нормы, окон и прочих добавок. Размеры подобраны под бюджет gemma3
+  // (1 535 104 против 1 535 872 параметров).
+  static ModelConfig bare();
+
   static ModelConfig tiny();
   static ModelConfig small();
 

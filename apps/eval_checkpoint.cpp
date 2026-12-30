@@ -65,8 +65,28 @@ int main(int argc, char** argv) {
 
   const llm::Bpe tokenizer = llm::Bpe::load(vocab_path);
   const std::string text = bench::read_file(corpus_path);
+  const llm::data::TokenDataset full =
+      llm::data::TokenDataset::from_text(text, tokenizer, 0.1,
+                                         bench::env_test_fraction());
+  // LLM_EVAL_SPLIT=test оценивает отложенную тестовую часть. Её открывают
+  // один раз в конце, когда все решения уже приняты по проверочной.
+  const char* split_env = std::getenv("LLM_EVAL_SPLIT");
+  const std::string split =
+      split_env != nullptr && *split_env != '\0' ? split_env : "validation";
+  if (split != "validation" && split != "test") {
+    std::fprintf(stderr, "LLM_EVAL_SPLIT='%s': нужно validation или test\n",
+                 split.c_str());
+    return 1;
+  }
+  if (split == "test" && full.test_size() == 0) {
+    std::fprintf(stderr,
+                 "LLM_EVAL_SPLIT=test, но тестовой части нет: задайте "
+                 "LLM_TEST_FRACTION так же, как при обучении\n");
+    return 1;
+  }
   const llm::data::TokenDataset dataset =
-      llm::data::TokenDataset::from_text(text, tokenizer, 0.1);
+      split == "test" ? full.with_test_as_validation() : full;
+  std::printf("split: %s\n", split.c_str());
 
   const llm::nn::ModelConfig config =
       llm::serialize::read_config(checkpoint_path);
@@ -119,6 +139,7 @@ int main(int argc, char** argv) {
     out.precision(9);
     out << "{\n";
     out << "  \"checkpoint\": \"" << json_escape(checkpoint_path) << "\",\n";
+    out << "  \"split\": \"" << split << "\",\n";
     out << "  \"step\": " << step << ",\n";
     out << "  \"batches\": " << summary.batches << ",\n";
     out << "  \"tokens_evaluated\": " << summary.tokens << ",\n";

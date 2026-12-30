@@ -1292,7 +1292,12 @@ int run_training(int argc, char** argv) {
 
   const std::string text = bench::read_file(corpus_path);
   const llm::data::TokenDataset dataset =
-      llm::data::TokenDataset::from_text(text, tokenizer, 0.1);
+      llm::data::TokenDataset::from_text(text, tokenizer, 0.1,
+                                         bench::env_test_fraction());
+  if (dataset.test_size() > 0) {
+    std::printf("тестовая часть отложена: %lld токенов (в обучении не участвует)\n",
+                static_cast<long long>(dataset.test_size()));
+  }
   if (dataset.validation_batch_count(batch, config.max_seq_len) == 0) {
     std::printf(
         "ВНИМАНИЕ: проверочная часть корпуса (%lld токенов) меньше одного "
