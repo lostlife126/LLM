@@ -21,6 +21,16 @@ void check_arguments(const Tensor& logits,
       logits.dim(0) == static_cast<int64_t>(targets.size()),
       "логитов " << logits.dim(0) << " строк, а целей " << targets.size());
   LLM_CHECK_GT(logits.dim(0), static_cast<int64_t>(0));
+  // Цели проверяются здесь, до любого чтения строки. per_row_loss и
+  // prediction_stats обращаются к логиту цели по индексу, а в обучении они
+  // вызываются раньше самой cross_entropy: токен вне словаря (например,
+  // токенизатор от другой модели) читал бы память за границей строки.
+  const int64_t vocab = logits.dim(1);
+  for (std::size_t row = 0; row < targets.size(); ++row) {
+    LLM_CHECK_MSG(targets[row] >= 0 && targets[row] < vocab,
+                  "цель " << targets[row] << " (строка " << row
+                          << ") вне словаря размера " << vocab);
+  }
 }
 
 // Место под экспоненты одной строки.

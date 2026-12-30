@@ -695,3 +695,15 @@ LLM_TEST(Nn, MaskedSoftmaxWindowAndSoftcap) {
   LLM_EXPECT_NEAR(capped(0), 30.0, 1e-5);
   LLM_EXPECT_NEAR(capped(1), -30.0, 1e-5);
 }
+
+// per_row_loss и prediction_stats читают логит цели по индексу и в обучении
+// вызываются до cross_entropy: цель вне словаря должна давать ошибку, а не
+// чтение за границей строки.
+LLM_TEST(Nn, LossHelpersRejectTargetsOutsideVocabulary) {
+  const llm::Tensor logits = llm::Tensor::zeros(llm::Shape({2, 4}));
+  LLM_EXPECT_THROWS(llm::ops::per_row_loss(logits, {0, 4}));
+  LLM_EXPECT_THROWS(llm::ops::per_row_loss(logits, {-1, 0}));
+  LLM_EXPECT_THROWS(llm::ops::prediction_stats(logits, {0, 7}));
+  LLM_EXPECT_THROWS(llm::ops::cross_entropy(logits, {0, 4}));
+  LLM_CHECK(llm::ops::per_row_loss(logits, {0, 3}).size() == 2);
+}
