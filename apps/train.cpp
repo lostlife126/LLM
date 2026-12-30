@@ -1284,6 +1284,14 @@ int main(int argc, char** argv) {
   const std::string text = bench::read_file(corpus_path);
   const llm::data::TokenDataset dataset =
       llm::data::TokenDataset::from_text(text, tokenizer, 0.1);
+  if (dataset.validation_batch_count(batch, config.max_seq_len) == 0) {
+    std::printf(
+        "ВНИМАНИЕ: проверочная часть корпуса (%lld токенов) меньше одного "
+        "батча %lld x %lld; проверочные потери ниже будут показаны как "
+        "0.0000, это отсутствие данных, а не качество.\n",
+        static_cast<long long>(dataset.validation_size()),
+        static_cast<long long>(batch), static_cast<long long>(config.max_seq_len));
+  }
 
   llm::nn::Model model(config, seed);
 

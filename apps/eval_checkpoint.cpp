@@ -81,6 +81,15 @@ int main(int argc, char** argv) {
 
   const llm::train::ValidationSummary summary = llm::train::evaluate_detailed(
       &model, dataset, batch, seq, eval_batches, token_bytes);
+  if (summary.batches == 0) {
+    std::fprintf(stderr,
+                 "в проверочной части корпуса (%lld токенов) нет ни одного "
+                 "батча %lld x %lld: оценивать нечего (иначе вышли бы потери "
+                 "0 и ppl 1). Возьмите корпус побольше или меньшие batch/seq.\n",
+                 static_cast<long long>(dataset.validation_size()),
+                 static_cast<long long>(batch), static_cast<long long>(seq));
+    return 1;
+  }
   const float gain = summary.loss_by_quarter.size() == 4
                          ? summary.loss_by_quarter[0] - summary.loss_by_quarter[3]
                          : 0.0f;

@@ -262,6 +262,14 @@ int run(const std::vector<std::string>& args) {
   std::printf("новый корпус: %lld обучающих токенов, %lld проверочных\n\n",
               static_cast<long long>(target.train_size()),
               static_cast<long long>(target.validation_size()));
+  if (target.validation_batch_count(16, config.max_seq_len) == 0) {
+    std::printf(
+        "ВНИМАНИЕ: проверочная часть корпуса (%lld токенов) меньше одного "
+        "батча %lld x %lld; проверочные потери ниже будут показаны как "
+        "0.0000, это отсутствие данных, а не качество.\n",
+        static_cast<long long>(target.validation_size()),
+        static_cast<long long>(16), static_cast<long long>(config.max_seq_len));
+  }
 
   // Отправная точка: обученная модель на чужом для неё корпусе.
   {
