@@ -2546,3 +2546,28 @@ LLM_TEST(Model, TesseraValidationChecksNewFields) {
   config.shared_kv_rank = 4;
   config.validate();
 }
+
+// Частичный RoPE слоя с собственным основанием (layer_rope_theta): множители
+// частот считались от общего rope_theta, и у глобального слоя пресета
+// tessera_long (основание 1e6, повёрнута четверть головы) углы выходили
+// неверными. Модель с основанием слоя 1e6 должна совпасть с моделью, у
+// которой те же 1e6 заданы общим rope_theta.
+LLM_TEST(Model, PartialRopeUsesLayerTheta) {
+  ModelConfig per_layer = ModelConfig::tessera_long();
+  per_layer.layer_rope_theta.assign(
+      static_cast<std::size_t>(per_layer.n_layers), 1000000.0f);
+  per_layer.rope_theta = 10000.0f;
+  ModelConfig shared = per_layer;
+  shared.layer_rope_theta.clear();
+  shared.rope_theta = 1000000.0f;
+  Model first(per_layer, 5);
+  Model second(shared, 5);
+  const int64_t seq = 12;
+  const std::vector<int32_t> ids = random_ids(seq, per_layer.vocab_size, 3);
+  const llm::Tensor a = first.forward(ids, 1, seq).value().contiguous();
+  const llm::Tensor b = second.forward(ids, 1, seq).value().contiguous();
+  LLM_CHECK_EQ(a.numel(), b.numel());
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_EXPECT_NEAR(a.data()[i], b.data()[i], 1e-4);
+  }
+}

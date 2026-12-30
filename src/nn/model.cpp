@@ -659,7 +659,8 @@ Attention::Attention(const ModelConfig& config, int64_t layer, Rng* rng)
     const int64_t rotated_pairs = partial_dim / 2;
     partial_rope_factors_.assign(static_cast<std::size_t>(pairs), 1.0e30f);
     for (int64_t pair = 0; pair < rotated_pairs; ++pair) {
-      // rope.cpp считает частоту как theta^(-2p/head_dim) / factor.
+      // rope.cpp считает частоту как theta^(-2p/head_dim) / factor, где theta —
+      // основание именно этого слоя (rope_theta_at), а не общее.
       // Чтобы получить theta^(-2p/partial_dim), нужен
       // factor = theta^(2p * (1/partial_dim - 1/head_dim)).
       const double exponent =
@@ -667,7 +668,7 @@ Attention::Attention(const ModelConfig& config, int64_t layer, Rng* rng)
           (1.0 / static_cast<double>(partial_dim) -
            1.0 / static_cast<double>(head_dim));
       partial_rope_factors_[static_cast<std::size_t>(pair)] =
-          static_cast<float>(std::pow(static_cast<double>(config_.rope_theta),
+          static_cast<float>(std::pow(static_cast<double>(config_.rope_theta_at(layer)),
                                       exponent));
     }
   }
