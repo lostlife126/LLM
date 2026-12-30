@@ -94,7 +94,7 @@ GradCheckResult gradcheck(
     // Масштаб для относительного сравнения берётся по всему тензору, а не по
     // элементу: у отдельного элемента градиент может быть близок к нулю, и
     // деление на него превратило бы шум в «ошибку».
-    double scale = 1.0;
+    double scale = 1e-2;
     for (std::size_t j = 0; j < analytic.size(); ++j) {
       scale = std::max(scale, std::fabs(static_cast<double>(analytic[j])));
     }
