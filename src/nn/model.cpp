@@ -672,6 +672,11 @@ Attention::Attention(const ModelConfig& config, int64_t layer, Rng* rng)
                                       exponent));
     }
   }
+  if (config_.value_residual && layer > 0) {
+    // Старт 0.5 и 0.5: слой в начале обучения видит среднее своих значений и
+    // значений первого слоя (так в ResFormer); дальше смесь учится.
+    value_mix_ = Var::leaf(Tensor::full(Shape({2}), 0.5f), true, "value_mix");
+  }
   if (!has_kv_ && config_.shared_kv_rank > 0) {
     const int64_t rank = config_.shared_kv_rank;
     shared_key_a_ = Var::leaf(
@@ -798,6 +803,26 @@ Var Attention::forward(const Var& input, int64_t position_offset,
     if (config_.v_norm) {
       // Gemma 4 нормирует V по размерности головы без обучаемого веса.
       values = autograd::rms_norm(values, value_norm_, config_.norm_eps);
+    }
+    if (config_.value_residual) {
+      LLM_CHECK_MSG(kv_states != nullptr && !kv_states->empty(),
+                    "value_residual: нужен массив состояний слоёв, чтобы "
+                    "передавать значения первого слоя");
+      if (layer_ == 0) {
+        (*kv_states)[0].first_values = values;
+        (*kv_states)[0].has_first_values = true;
+      } else {
+        const Var& first = (*kv_states)[0].first_values;
+        LLM_CHECK_MSG((*kv_states)[0].has_first_values &&
+                          first.shape() == values.shape(),
+                      "value_residual: значения первого слоя недоступны или "
+                      "другой формы (слой " << layer_ << ")");
+        const Var own =
+            autograd::mul(values, autograd::slice(value_mix_, 0, 0, 1));
+        const Var inherited =
+            autograd::mul(first, autograd::slice(value_mix_, 0, 1, 1));
+        values = autograd::add(own, inherited);
+      }
     }
     if (config_.position == PositionKind::kRope) {
       keys = autograd::rope(keys, position_offset, rope_theta, rope_factors);
@@ -1089,6 +1114,9 @@ void Attention::merge_lora() {
 }
 
 void Attention::freeze() {
+  if (config_.value_residual && layer_ > 0) {
+    value_mix_ = Var::constant(value_mix_.value());
+  }
   if (config_.qk_norm) {
     query_norm_ = Var::constant(query_norm_.value());
     if (has_kv_) {
@@ -1130,6 +1158,12 @@ void Attention::collect(const std::string& prefix,
       key_norm.value = &key_norm_;
       out->push_back(key_norm);
     }
+  }
+  if (config_.value_residual && layer_ > 0) {
+    NamedParameter mix;
+    mix.name = prefix + ".value_mix";
+    mix.value = &value_mix_;
+    out->push_back(mix);
   }
   query_.collect(prefix + ".query", out);
   if (has_kv_ && !config_.uses_mla()) {

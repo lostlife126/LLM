@@ -590,7 +590,7 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
       LLM_CHECK_EQ(a.data()[i], b.data()[i]);
     }
   }
-  // Проверяем, что в заголовке версия 24.
+  // Проверяем, что в заголовке версия 25.
   {
     std::ifstream in(path.c_str(), std::ios::binary);
     uint32_t magic = 0;
@@ -598,7 +598,7 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&version), 4);
     LLM_CHECK_EQ(magic, 0x574d4c4cu);
-    LLM_CHECK_EQ(version, 24u);
+    LLM_CHECK_EQ(version, 25u);
   }
 
   // Старый формат v22: qwen35-чекпоинт без новых полей читается с дефолтами.
@@ -616,8 +616,9 @@ LLM_TEST(Qwen4, CheckpointRoundTripV24AndOldV22) {
 
     // Конфиг qwen35 в v24 занимает 507 байт, последние 12 — поля v24.
     // v24 этапа 3: 523 (этапы 1-2) + 68 (PLE) = 591 байт.
-    const std::size_t v24_fields = 28 + 68;
-    const std::size_t config_end = 16 + 523 + 68;
+    // Плюс один байт v25 (value_residual) в конце конфигурации.
+    const std::size_t v24_fields = 28 + 68 + 1;
+    const std::size_t config_end = 16 + 523 + 68 + 1;
     LLM_CHECK_GT(bytes.size(), config_end + v24_fields);
     LLM_CHECK_MSG(bytes[config_end + 0] == 5 && bytes[config_end + 1] == 0 &&
                       bytes[config_end + 2] == 0 && bytes[config_end + 3] == 0,
@@ -1004,7 +1005,7 @@ LLM_TEST(Qwen4, HcCheckpointRoundTripV24) {
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&version), 4);
     LLM_CHECK_EQ(magic, 0x574d4c4cu);
-    LLM_CHECK_EQ(version, 24u);
+    LLM_CHECK_EQ(version, 25u);
   }
   std::remove(path.c_str());
   std::remove(old_path.c_str());
@@ -1440,7 +1441,7 @@ LLM_TEST(Qwen4, PleCheckpointRoundTripV24) {
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&version), 4);
     LLM_CHECK_EQ(magic, 0x574d4c4cu);
-    LLM_CHECK_EQ(version, 24u);
+    LLM_CHECK_EQ(version, 25u);
   }
   std::remove(path.c_str());
 }
@@ -1723,7 +1724,7 @@ LLM_TEST(Qwen4, PresetCheckpointRoundTripV24) {
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&version), 4);
     LLM_CHECK_EQ(magic, 0x574d4c4cu);
-    LLM_CHECK_EQ(version, 24u);
+    LLM_CHECK_EQ(version, 25u);
   }
   std::remove(path.c_str());
 }

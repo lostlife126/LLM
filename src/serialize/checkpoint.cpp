@@ -13,7 +13,7 @@ namespace {
 
 const uint32_t kMagic = 0x574d4c4cu;  // "LLMW" в little-endian
 const uint32_t kVersion =
-    24;  // 2 — развилки, 3 — QK-норма и z-loss, 4 — дропаут,
+    25;  // 2 — развилки, 3 — QK-норма и z-loss, 4 — дропаут,
          // 5 — архитектурные поля Gemma 1/2/3,
          // 6 — механизмы Gemma 4 (PLE, shared KV, per-layer массивы, rope_freqs),
          // 7 — attention_bias (Qwen2/Qwen2.5),
@@ -35,6 +35,7 @@ const uint32_t kVersion =
          // 21 — latent what-if branching (count/rank/layer),
          // 22 — differentiable register file (count/rank/layer),
          // 23 — зарезервирована веткой 63 (hamiltonian residual),
+         // 25 — value_residual (Aurelia),
          // 24 — Qwen4 core (MoE shared sigmoid gate, norm_topk_prob,
          //      shared_expert_hidden, aux-loss global, GDN output gate)
          //      + Qwen4 HC / Gated Residual (hc_count, hc_lowrank)
@@ -232,6 +233,8 @@ void write_config(std::ofstream* file, const nn::ModelConfig& config) {
   for (std::size_t i = 0; i < config.ple_layer_ids.size(); ++i) {
     write_pod<int64_t>(file, config.ple_layer_ids[i]);
   }
+  // Версия 25: value-residual.
+  write_pod<uint8_t>(file, config.value_residual ? 1 : 0);
 }
 
 // Версия 1 не знала про архитектурные развилки. Их значения по умолчанию —
@@ -449,6 +452,9 @@ nn::ModelConfig read_config_body(std::ifstream* file, const std::string& path,
     LLM_CHECK_MSG(gate <= 1,
                   "неизвестная активация выходного гейта GDN в " << path);
     config.linear_output_gate = static_cast<nn::OutputGateAct>(gate);
+  }
+  if (version >= 25) {
+    config.value_residual = read_pod<uint8_t>(file, path) != 0;
   }
   config.validate();
   return config;

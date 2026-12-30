@@ -454,6 +454,19 @@ void ModelConfig::validate() const {
                     "флаг linear_attention слоя " << layer << " не 0/1");
     }
   }
+  if (value_residual) {
+    LLM_CHECK_MSG(n_layers >= 2, "value_residual требует хотя бы два слоя");
+    LLM_CHECK_MSG(!uses_mla() && !has_qwen35_features() &&
+                      shared_kv_layers == 0 && layer_kv_sources.empty() &&
+                      shared_kv_rank == 0,
+                  "value_residual несовместим с MLA, Gated DeltaNet и "
+                  "shared-KV");
+    for (int64_t layer = 1; layer < n_layers; ++layer) {
+      LLM_CHECK_MSG(layer_head_dim_at(layer) == layer_head_dim_at(0),
+                    "value_residual требует одинаковый head_dim во всех "
+                    "слоях");
+    }
+  }
   if (has_qwen35_features()) {
     LLM_CHECK_MSG(position == PositionKind::kRope,
                   "Qwen3.5 требует позиционное кодирование RoPE");
@@ -815,6 +828,9 @@ int64_t ModelConfig::parameter_count() const {
           attention += 2 * n_kv_heads * layer_head;  // смещения K и V
         }
       }
+      if (value_residual && layer > 0) {
+        attention += 2;                          // a_l и b_l смеси значений
+      }
       if (qk_norm) {
         norms += layer_head;                     // query_norm
         if (layer_has_kv(layer)) {
@@ -1011,6 +1027,9 @@ std::string ModelConfig::to_string() const {
   }
   if (v_norm) {
     oss << " v_norm";
+  }
+  if (value_residual) {
+    oss << " value_residual";
   }
   if (layer_output_scale) {
     oss << " layer_scale";
@@ -1846,6 +1865,7 @@ bool operator==(const ModelConfig& lhs, const ModelConfig& rhs) {
           lhs.linear_num_value_heads == rhs.linear_num_value_heads &&
           lhs.partial_rope_dim == rhs.partial_rope_dim &&
           lhs.attn_output_gate == rhs.attn_output_gate &&
+          lhs.value_residual == rhs.value_residual &&
           lhs.mla_kv_rank == rhs.mla_kv_rank &&
           lhs.mla_rope_dim == rhs.mla_rope_dim &&
           lhs.n_routed_experts == rhs.n_routed_experts &&
@@ -2019,6 +2039,8 @@ void apply_config_override(ModelConfig* config, const std::string& key,
     config->scale_embeddings = parse_override_bool(key, value);
   } else if (key == "layer_output_scale") {
     config->layer_output_scale = parse_override_bool(key, value);
+  } else if (key == "value_residual") {
+    config->value_residual = parse_override_bool(key, value);
   } else if (key == "attn_output_gate") {
     config->attn_output_gate = parse_override_bool(key, value);
   } else if (key == "rope_theta") {

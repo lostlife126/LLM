@@ -53,6 +53,8 @@ CANDIDATES = [
      "RMSNorm с весом (1+w); контроль для hyper-connections"),
     ("hc2", "norm=gemma,hc_count=2,hc_lowrank=16", True,
      "hyper-connections, 2 потока (Qwen4); сравнивать и с gemma_norm"),
+    ("value_residual", "value_residual=true", False,
+     "value-residual: значения первого слоя в значения остальных (ResFormer)"),
     ("untied", "tie_embeddings=false", True, "несвязанная выходная матрица"),
     ("softcap", "final_logit_softcapping=30", False, "softcap логитов 30"),
     ("zloss", "z_loss_coef=0.0001", False, "z-loss 1e-4"),

@@ -417,6 +417,14 @@ struct ModelConfig {
   int64_t linear_num_value_heads = 0;
   int64_t partial_rope_dim = 0;
   bool attn_output_gate = false;
+  // Value-residual (ResFormer, Zhou et al. 2024): значения первого слоя
+  // подмешиваются в значения всех следующих: v_l = a_l * v_l + b_l * v_0, где
+  // a_l и b_l — два обучаемых скаляра на слой (старт 0.5 и 0.5), v_0 —
+  // значения слоя 0 для тех же токенов. Первые значения несут «сырой» смысл
+  // токена и не теряются по мере углубления; параметров почти нет (2 на слой).
+  // Работает со стандартным вниманием и KV-кэшем: в кэш попадают уже
+  // смешанные значения. Несовместимо с MLA, shared-KV и Gated DeltaNet.
+  bool value_residual = false;
   // Активация выходного гейта GDN: у Qwen3.5 silu (по умолчанию),
   // у Qwen4 — sigmoid (output_gate_type="sigmoid").
   OutputGateAct linear_output_gate = OutputGateAct::kSilu;
@@ -452,10 +460,12 @@ struct ModelConfig {
            linear_value_head_dim > 0 || linear_num_key_heads > 0 ||
            linear_num_value_heads > 0;
   }
-  // Выходной гейт или скалярный частичный RoPE без раскладки Qwen3.5: модель
-  // работает, но в HF/GGUF не записывается (формат ждёт их только у Qwen3.5).
+  // Value-residual, а также выходной гейт или скалярный частичный RoPE без
+  // раскладки Qwen3.5: модель работает, но в HF/GGUF не записывается (формата
+  // для value-residual нет, остальное ждёт раскладки Qwen3.5).
   bool uses_unexportable_attention() const {
-    return !has_qwen35_features() && (attn_output_gate || partial_rope_dim > 0);
+    return value_residual ||
+           (!has_qwen35_features() && (attn_output_gate || partial_rope_dim > 0));
   }
   // Признаки ядра Qwen4 (этап 1: RMSNorm (1+w) задаётся через norm,
   // новые флаги MoE и активация гейта GDN). По умолчанию все false, поэтому

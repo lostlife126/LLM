@@ -9,6 +9,7 @@
 #include "nn/config.h"
 #include "nn/model.h"
 #include "nn/quantized_embedding.h"
+#include "serialize/checkpoint.h"
 #include "testing.h"
 
 namespace {
@@ -2659,4 +2660,186 @@ LLM_TEST(Model, GateRopeAndHyperConnectionsWorkOutsideQwen35) {
   LLM_CHECK(ModelConfig::by_name(specs[0]).uses_unexportable_attention());
   LLM_CHECK(ModelConfig::by_name(specs[1]).uses_unexportable_attention());
   LLM_CHECK(!base.uses_unexportable_attention());
+}
+
+namespace {
+
+ModelConfig value_residual_config(bool enabled) {
+  return ModelConfig::by_name(
+      std::string("bare:d_model=32,n_heads=2,n_kv_heads=2,n_layers=3,"
+                  "ffn_hidden=48,vocab_size=64,max_seq_len=16,value_residual=") +
+      (enabled ? "true" : "false"));
+}
+
+llm::nn::NamedParameter* find_parameter(
+    std::vector<llm::nn::NamedParameter>* params, const std::string& name) {
+  for (std::size_t i = 0; i < params->size(); ++i) {
+    if ((*params)[i].name == name) {
+      return &(*params)[i];
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+LLM_TEST(Model, ValueResidualAddsTwoScalarsPerLayerAfterTheFirst) {
+  const ModelConfig config = value_residual_config(true);
+  const ModelConfig plain = value_residual_config(false);
+  LLM_CHECK_EQ(config.parameter_count() - plain.parameter_count(),
+               static_cast<int64_t>(2 * (config.n_layers - 1)));
+  Model model(config, 3);
+  LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  LLM_CHECK(find_parameter(&params, "block.0.attention.value_mix") == nullptr);
+  llm::nn::NamedParameter* mix =
+      find_parameter(&params, "block.1.attention.value_mix");
+  LLM_CHECK(mix != nullptr);
+  // Старт: поровну своих значений и значений первого слоя.
+  LLM_CHECK_EQ(mix->value->value().numel(), static_cast<int64_t>(2));
+  LLM_CHECK_EQ(mix->value->value().data()[0], 0.5f);
+  LLM_CHECK_EQ(mix->value->value().data()[1], 0.5f);
+  // Однослойная модель и несовместимые режимы отвергаются.
+  LLM_EXPECT_THROWS(ModelConfig::by_name("bare:n_layers=1,value_residual=true"));
+  LLM_EXPECT_THROWS(
+      ModelConfig::by_name("bare:value_residual=true,shared_kv_layers=2"));
+}
+
+LLM_TEST(Model, ValueResidualWithMixOneZeroEqualsPlainModel) {
+  // При a=1, b=0 смесь возвращает собственные значения слоя, и модель обязана
+  // совпасть с обычной на тех же весах. Это ловит ошибку в порядке или
+  // форме подмешивания, а не только «что-то изменилось».
+  const ModelConfig config = value_residual_config(true);
+  Model with(config, 5);
+  Model plain(value_residual_config(false), 99);
+  std::vector<llm::nn::NamedParameter> from = with.parameters();
+  std::vector<llm::nn::NamedParameter> to = plain.parameters();
+  for (std::size_t i = 0; i < from.size(); ++i) {
+    llm::nn::NamedParameter* mirror = find_parameter(&to, from[i].name);
+    if (mirror == nullptr) {
+      // Единственные «лишние» параметры — смеси: ставим a=1, b=0.
+      LLM_CHECK(from[i].name.find("value_mix") != std::string::npos);
+      from[i].value->value().data()[0] = 1.0f;
+      from[i].value->value().data()[1] = 0.0f;
+      continue;
+    }
+    LLM_CHECK_EQ(mirror->value->value().numel(), from[i].value->value().numel());
+    for (int64_t k = 0; k < from[i].value->value().numel(); ++k) {
+      mirror->value->value().data()[k] = from[i].value->value().data()[k];
+    }
+  }
+  const std::vector<int32_t> ids = random_ids(8, config.vocab_size, 21);
+  const llm::Tensor a = with.forward(ids, 1, 8).value().contiguous();
+  const llm::Tensor b = plain.forward(ids, 1, 8).value().contiguous();
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    LLM_EXPECT_NEAR(a.data()[i], b.data()[i], 1e-5);
+  }
+  // А при a=0, b=1 слои >= 1 читают значения первого: выход меняется.
+  for (std::size_t i = 0; i < from.size(); ++i) {
+    if (from[i].name.find("value_mix") != std::string::npos) {
+      from[i].value->value().data()[0] = 0.0f;
+      from[i].value->value().data()[1] = 1.0f;
+    }
+  }
+  const llm::Tensor c = with.forward(ids, 1, 8).value().contiguous();
+  double difference = 0.0;
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    difference += std::abs(a.data()[i] - c.data()[i]);
+  }
+  LLM_CHECK_GT(difference, 1e-4);
+}
+
+LLM_TEST(Model, ValueResidualGradientsMatchFiniteDifferences) {
+  const ModelConfig config = value_residual_config(true);
+  Model model(config, 7);
+  const std::vector<int32_t> ids = random_ids(6, config.vocab_size, 4);
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  // Смеси двух слоёв и веса значений первого слоя: градиент последних идёт и
+  // по собственному пути слоя 0, и через подмешивание в слои 1 и 2.
+  const std::vector<std::string> targets = {
+      "block.1.attention.value_mix", "block.2.attention.value_mix",
+      "block.0.attention.value.weight"};
+  const float step = 1e-2f;
+  int checked = 0;
+  for (std::size_t t = 0; t < targets.size(); ++t) {
+    llm::nn::NamedParameter* parameter = find_parameter(&params, targets[t]);
+    LLM_CHECK(parameter != nullptr);
+    llm::Tensor& values = parameter->value->value();
+    for (int64_t index = 0; index < values.numel(); index += 11) {
+      for (std::size_t p = 0; p < params.size(); ++p) {
+        params[p].value->zero_grad();
+      }
+      Var loss = model.loss(ids, 1, 6);
+      loss.backward();
+      const float analytic = parameter->value->grad().data()[index];
+      const float original = values.data()[index];
+      double plus = 0.0;
+      double minus = 0.0;
+      {
+        llm::autograd::NoGradGuard no_grad;
+        values.data()[index] = original + step;
+        plus = *model.loss(ids, 1, 6).value().data();
+        values.data()[index] = original - step;
+        minus = *model.loss(ids, 1, 6).value().data();
+        values.data()[index] = original;
+      }
+      const double numeric = (plus - minus) / (2.0 * step);
+      const double scale = std::max(1e-2, std::fabs(numeric));
+      LLM_CHECK_MSG(std::fabs(numeric - analytic) / scale < 2e-2,
+                    "градиент " << targets[t] << "[" << index << "]: analytic="
+                                << analytic << " numeric=" << numeric);
+      ++checked;
+    }
+  }
+  LLM_CHECK_GT(checked, 4);
+}
+
+LLM_TEST(Model, ValueResidualKvCacheMatchesFullForward) {
+  // В кэш попадают уже смешанные значения, а значения первого слоя берутся для
+  // новых токенов заново: пошаговая генерация обязана совпасть с полным проходом.
+  const ModelConfig config = value_residual_config(true);
+  Model model(config, 13);
+  std::vector<llm::nn::NamedParameter> params = model.parameters();
+  // Не 0.5/0.5 по умолчанию: чтобы смесь заметно влияла.
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (params[i].name.find("value_mix") != std::string::npos) {
+      params[i].value->value().data()[0] = 0.3f;
+      params[i].value->value().data()[1] = 0.9f;
+    }
+  }
+  const std::vector<int32_t> ids = random_ids(7, config.vocab_size, 9);
+  llm::autograd::NoGradGuard no_grad;
+  const llm::Tensor full = model.forward(ids, 1, 7).value().contiguous();
+  llm::nn::KvCache cache(config, 1);
+  for (int64_t pos = 0; pos < 7; ++pos) {
+    const llm::Tensor step =
+        model.forward({ids[static_cast<std::size_t>(pos)]}, 1, 1, pos, &cache)
+            .value()
+            .contiguous();
+    for (int64_t v = 0; v < config.vocab_size; ++v) {
+      LLM_EXPECT_NEAR(step.data()[v], full.data()[pos * config.vocab_size + v],
+                      2e-4);
+    }
+  }
+}
+
+LLM_TEST(Model, ValueResidualSurvivesCheckpointAndIsNotExportable) {
+  const ModelConfig config = value_residual_config(true);
+  const std::string path = "test_value_residual.llmw";
+  Model saved(config, 17);
+  std::vector<llm::nn::NamedParameter> params = saved.parameters();
+  find_parameter(&params, "block.1.attention.value_mix")->value->value().data()[0] =
+      0.125f;
+  llm::serialize::save_checkpoint(path, &saved, 3);
+  LLM_CHECK(llm::serialize::read_config(path) == config);
+  Model loaded(config, 1);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &loaded),
+               static_cast<int64_t>(3));
+  std::remove(path.c_str());
+  std::vector<llm::nn::NamedParameter> again = loaded.parameters();
+  LLM_CHECK_EQ(find_parameter(&again, "block.1.attention.value_mix")
+                   ->value->value()
+                   .data()[0],
+               0.125f);
+  LLM_CHECK(config.uses_unexportable_attention());
 }

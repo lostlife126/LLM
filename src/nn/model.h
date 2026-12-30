@@ -40,6 +40,10 @@ struct SharedKvState {
   bool ready = false;
   autograd::Var keys;
   autograd::Var values;
+  // Value-residual: значения слоя 0 для текущих токенов (после нормировки,
+  // до записи в кэш). Заполняет слой 0 в элементе 0 массива, читают слои >= 1.
+  autograd::Var first_values;
+  bool has_first_values = false;
 };
 
 // Нормировка, скрывающая выбор между RMSNorm и LayerNorm.
@@ -270,6 +274,9 @@ class Attention {
   autograd::Var key_norm_;
   // Единичный вес для RMSNorm без веса на значениях (Gemma 4).
   autograd::Var value_norm_;
+  // Value-residual: два скаляра смеси (a_l, b_l); существуют только при
+  // config_.value_residual и layer_ > 0.
+  autograd::Var value_mix_;
   // Делители частот RoPE от rope_scaling; пусто — обычный RoPE.
   std::vector<float> rope_divisors_;
   // Множители для частичного RoPE: первые partial_dim/2 пар вращаются с
