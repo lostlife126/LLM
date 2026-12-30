@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "core/check.h"
+
 #include "read_file.h"
 #include "data/dataset.h"
 #include "nn/model.h"
@@ -39,7 +41,7 @@ struct Scope {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_app(int argc, char** argv) {
   if (argc < 4) {
     std::fprintf(stderr,
                  "использование: %s <чекпоинт.llmw> <словарь.bpe> "
@@ -106,4 +108,15 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   }
   return 0;
+}
+
+int main(int argc, char** argv) {
+  // Ошибки проверок печатаем сообщением и кодом 1, как остальные приложения:
+  // без перехвата на Windows это аварийное завершение с диалогом.
+  try {
+    return run_app(argc, argv);
+  } catch (const llm::CheckFailure& error) {
+    std::fprintf(stderr, "\n%s\n", error.what());
+    return 1;
+  }
 }

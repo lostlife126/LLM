@@ -244,7 +244,7 @@ bool sign_agrees(const std::vector<float>& delta) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_app(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr,
                  "использование: %s <корпус.txt> <словарь.bpe> [шагов] "
@@ -258,6 +258,8 @@ int main(int argc, char** argv) {
   const int seeds = argc > 4 ? std::atoi(argv[4]) : 2;
   // Необязательный фильтр: список подстрок через запятую. Позволяет догнать
   // несколько вариантов, не пересчитывая всю таблицу.
+  LLM_CHECK_MSG(steps > 0, "число шагов должно быть положительным");
+  LLM_CHECK_MSG(seeds > 0, "число зёрен должно быть положительным");
   const std::string filter = argc > 5 ? argv[5] : std::string();
   std::vector<std::string> wanted;
   if (!filter.empty()) {
@@ -391,4 +393,15 @@ int main(int argc, char** argv) {
       "сравнение парное (зёрна и порядок данных совпадают), поэтому решает не "
       "он,\nа разброс парных разностей и совпадение их знака\n");
   return 0;
+}
+
+int main(int argc, char** argv) {
+  // Ошибки проверок печатаем сообщением и кодом 1, как остальные приложения:
+  // без перехвата на Windows это аварийное завершение с диалогом.
+  try {
+    return run_app(argc, argv);
+  } catch (const llm::CheckFailure& error) {
+    std::fprintf(stderr, "\n%s\n", error.what());
+    return 1;
+  }
 }

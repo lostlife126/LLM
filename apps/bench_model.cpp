@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "core/check.h"
+
 #include "measure.h"
 
 #include "core/cpu.h"
@@ -40,7 +42,7 @@ std::vector<int32_t> random_ids(int64_t count, int64_t vocab) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_app(int argc, char** argv) {
   const std::string preset = argc > 1 ? argv[1] : "nano";
   const int64_t batch = argc > 2 ? std::atoi(argv[2]) : 16;
 
@@ -116,4 +118,15 @@ int main(int argc, char** argv) {
   std::printf("эффективно %.1f GFLOPS (пик умножения матриц — ./bench_gemm)\n",
               flops / step_seconds / 1e9);
   return 0;
+}
+
+int main(int argc, char** argv) {
+  // Ошибки проверок печатаем сообщением и кодом 1, как остальные приложения:
+  // без перехвата на Windows это аварийное завершение с диалогом.
+  try {
+    return run_app(argc, argv);
+  } catch (const llm::CheckFailure& error) {
+    std::fprintf(stderr, "\n%s\n", error.what());
+    return 1;
+  }
 }
