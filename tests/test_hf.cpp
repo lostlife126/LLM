@@ -1168,3 +1168,22 @@ LLM_TEST(Hf, Gemma3RopeScalingSurvivesConfigRoundTrip) {
             llm::nn::ModelConfig::RopeScalingKind::kLinear);
   LLM_EXPECT_NEAR(read.model.rope_scaling_factor, 8.0, 1e-6);
 }
+
+// Признаки Gemma 4 нельзя записать в раскладку HF: экспорт обязан отказать,
+// а не отдать неполный набор весов. Пресет Gemma 4 отвергался и прежней
+// проверкой форм, а вот Llama с множителями слоёв (layer_output_scale) она
+// пропускала.
+LLM_TEST(Hf, ExportRejectsGemma4Features) {
+  llm::nn::ModelConfig config = llm::nn::ModelConfig::gemma4();
+  config.vocab_size = 64;
+  config.max_seq_len = 16;
+  config.validate();
+  llm::nn::Model gemma4(config, 1);
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&gemma4));
+
+  llm::nn::ModelConfig llama = llm::nn::ModelConfig::tiny();
+  llama.layer_output_scale = true;
+  llama.validate();
+  llm::nn::Model scaled(llama, 1);
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&scaled));
+}

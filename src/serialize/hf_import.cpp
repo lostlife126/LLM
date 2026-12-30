@@ -766,6 +766,13 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
     }
     return out;
   }
+  // У Gemma 4 есть тензоры, которых раскладка Gemma 1-3 не знает (PLE, vnorm,
+  // множители слоёв, общий KV, свои размеры голов). Без этой проверки экспорт
+  // молча записал бы неполный набор весов.
+  // Для пресета Gemma 4 отказывала и прежняя проверка форм, но llama_like не
+  // смотрел на эти поля: Llama с множителями слоёв проходила бы насквозь.
+  LLM_CHECK_MSG(!shape.has_gemma4_features(),
+                "запись Gemma 4 в раскладку HuggingFace не поддержана");
   const bool gemma_like = shape.norm == nn::NormKind::kGemmaRmsNorm;
   const bool qwen3_like =
       shape.norm == nn::NormKind::kRmsNorm &&
