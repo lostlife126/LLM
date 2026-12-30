@@ -32,6 +32,7 @@ MODELS = {
     "qwen3_par": ("qwen3:d_model=128,n_layers=6,n_heads=4,n_kv_heads=2,"
                   "head_dim_override=64,ffn_hidden=353"),
     "qwen4": "qwen4",
+    "gemma4_par": "gemma4_par",
 }
 
 # Сетка lr: логарифмическая. Если лучшее значение на краю — сетку надо

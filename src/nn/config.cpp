@@ -1207,6 +1207,32 @@ ModelConfig ModelConfig::bare() {
   return config;
 }
 
+ModelConfig ModelConfig::gemma4_par() {
+  ModelConfig config = gemma4();
+  config.d_model = 128;
+  config.head_dim_override = 64;
+  // Локальные слои — голова 32, глобальные — 64; FFN глобальных вдвое шире.
+  config.layer_head_dim.assign(10, 32);
+  config.layer_ffn_hidden.assign(10, 0);
+  const int64_t local_ffn = 109;
+  for (int64_t layer = 0; layer < config.n_layers; ++layer) {
+    const bool global = !config.layer_is_sliding(layer);
+    config.layer_ffn_hidden[static_cast<std::size_t>(layer)] =
+        global ? 2 * local_ffn : local_ffn;
+    if (global) {
+      config.layer_head_dim[static_cast<std::size_t>(layer)] = 64;
+    }
+  }
+  config.ffn_hidden = local_ffn;
+  // Частичный RoPE глобальных слоёв: первая четверть пар из 32 (длина = 64/2).
+  config.rope_freqs.assign(32, 1.0e30f);
+  for (int i = 0; i < 8; ++i) {
+    config.rope_freqs[static_cast<std::size_t>(i)] = 1.0f;
+  }
+  config.validate();
+  return config;
+}
+
 ModelConfig ModelConfig::tiny() {
   ModelConfig config;
   config.vocab_size = 4096;
@@ -2280,6 +2306,8 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
     config = nano();
   } else if (base_name == "bare") {
     config = bare();
+  } else if (base_name == "gemma4_par") {
+    config = gemma4_par();
   } else if (base_name == "tiny") {
     config = tiny();
   } else if (base_name == "small") {

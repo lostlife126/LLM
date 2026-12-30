@@ -649,6 +649,14 @@ struct ModelConfig {
   // (1 535 104 против 1 535 872 параметров).
   static ModelConfig bare();
 
+  // Gemma 4 на бюджете bare/gemma3 (~1.54 млн параметров): те же механизмы, что
+  // у gemma4() (шаблон [4 локальных, 1 глобальный] ×2, общие K/V во второй
+  // половине слоёв, PLE, v_norm, softcap логитов, GeGLU, масштаб внимания 1),
+  // но d_model=128, голова 32 у локальных слоёв и 64 у глобальных (как
+  // отношение 256:512 у настоящей Gemma 4), FFN глобальных слоёв вдвое шире.
+  // Нужен для честного сравнения с Aurelia при равном бюджете.
+  static ModelConfig gemma4_par();
+
   static ModelConfig tiny();
   static ModelConfig small();
 

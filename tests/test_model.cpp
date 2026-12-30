@@ -2843,3 +2843,33 @@ LLM_TEST(Model, ValueResidualSurvivesCheckpointAndIsNotExportable) {
                0.125f);
   LLM_CHECK(config.uses_unexportable_attention());
 }
+
+LLM_TEST(Model, Gemma4ParPresetKeepsGemma4MechanismsAtBareBudget) {
+  const ModelConfig par = ModelConfig::by_name("gemma4_par");
+  LLM_CHECK(par == ModelConfig::gemma4_par());
+  // Механизмы Gemma 4 на месте.
+  LLM_CHECK(par.sandwich_norm && par.qk_norm && par.v_norm &&
+            par.layer_output_scale && par.scale_embeddings);
+  LLM_CHECK_GT(par.shared_kv_layers, static_cast<int64_t>(0));
+  LLM_CHECK_GT(par.ple_dim, static_cast<int64_t>(0));
+  LLM_CHECK_EQ(par.n_layers, static_cast<int64_t>(10));
+  // Шаблон [4 локальных, 1 глобальный] x2; у глобальных слоёв голова и FFN шире.
+  for (int64_t layer = 0; layer < par.n_layers; ++layer) {
+    const bool global = (layer + 1) % 5 == 0;
+    LLM_CHECK_EQ(par.layer_is_sliding(layer), !global);
+    LLM_CHECK_EQ(par.layer_head_dim_at(layer),
+                 static_cast<int64_t>(global ? 64 : 32));
+    LLM_CHECK_EQ(par.layer_ffn_hidden_at(layer),
+                 static_cast<int64_t>(global ? 218 : 109));
+  }
+  // Бюджет bare (1 535 104) с точностью 0.2%.
+  const int64_t reference = ModelConfig::bare().parameter_count();
+  LLM_CHECK_LT(std::abs(par.parameter_count() - reference) * 500, reference);
+  Model model(par, 5);
+  LLM_CHECK_EQ(model.parameter_count(), par.parameter_count());
+  const std::vector<int32_t> ids = random_ids(8, par.vocab_size, 2);
+  const llm::Tensor logits = model.forward(ids, 1, 8).value().contiguous();
+  for (int64_t i = 0; i < logits.numel(); ++i) {
+    LLM_CHECK(std::isfinite(logits.data()[i]));
+  }
+}
