@@ -1,5 +1,6 @@
 #include "ops/gdn.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -199,6 +200,9 @@ void gated_delta_net_backward(
   std::vector<double> grad_kv(static_cast<std::size_t>(vd));
   std::vector<double> delta(static_cast<std::size_t>(vd));
   std::vector<double> kv_mem(static_cast<std::size_t>(vd));
+  // Размер ключа у настоящих моделей 128 (Qwen3.5), поэтому не массив
+  // фиксированной длины: прежний лимит 64 запрещал обучение таких слоёв.
+  std::vector<double> q_grad_local(static_cast<std::size_t>(kd));
 
   for (int64_t b = 0; b < batch; ++b) {
     for (int64_t h = 0; h < n_v; ++h) {
@@ -239,12 +243,7 @@ void gated_delta_net_backward(
 
         // Вклад выхода y_t = scale * q_t^T S_t в dS и grad_q.
         const int64_t out_offset = (b * seq + t) * (n_v * vd) + h * vd;
-        double q_grad_local[64];
-        const bool small_kd = kd <= 64;
-        LLM_CHECK_MSG(small_kd, "GDN backward: key_dim > 64 не поддержан");
-        for (int64_t kk = 0; kk < kd; ++kk) {
-          q_grad_local[kk] = 0.0;
-        }
+        std::fill(q_grad_local.begin(), q_grad_local.end(), 0.0);
         for (int64_t d = 0; d < vd; ++d) {
           const double dy = static_cast<double>(gop[out_offset + d]);
           for (int64_t kk = 0; kk < kd; ++kk) {

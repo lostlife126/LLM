@@ -487,6 +487,26 @@ LLM_TEST(Nn, GradGatedDeltaNet) {
           }));
 }
 
+// Размер ключа настоящих слоёв GDN (Qwen3.5) — 128; обратный проход раньше
+// отказывал при key_dim > 64, то есть такие слои нельзя было обучать.
+LLM_TEST(Nn, GradGatedDeltaNetWideKey) {
+  const auto fn = [](const std::vector<Var>& v) {
+    const llm::autograd::GatedDeltaNetResult result =
+        llm::autograd::gated_delta_net(v[0], v[1], v[2], v[3], v[4], v[5],
+                                       0.1f);
+    return weighted_sum(result.output, 191);
+  };
+  LLM_EXPECT_GRADCHECK(
+      fn, std::vector<llm::Tensor>({
+              random_tensor(llm::Shape({1, 1, 2, 72}), 192, -0.3f, 0.3f),
+              random_tensor(llm::Shape({1, 1, 2, 72}), 193, -0.3f, 0.3f),
+              random_tensor(llm::Shape({1, 1, 2, 2}), 194),
+              random_tensor(llm::Shape({1, 1, 2}), 195, 0.1f, 0.9f),
+              random_tensor(llm::Shape({1, 1, 2}), 196, -1.0f, -0.05f),
+              random_tensor(llm::Shape({1, 1, 72, 2}), 197, -0.3f, 0.3f),
+          }));
+}
+
 LLM_TEST(Nn, GradThroughAttentionShapedChain) {
   // Цепочка той же формы, что и в настоящем внимании: оценки, маска, softmax,
   // взвешивание значений. Ошибка в стыке операций проявится здесь, даже если
