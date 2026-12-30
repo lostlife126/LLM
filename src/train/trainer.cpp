@@ -1095,7 +1095,8 @@ TrainReport train(nn::Model* model, const data::TokenDataset& dataset,
     const Clock::time_point optimize_start = Clock::now();
     const float raw_norm = optimizer.clip_grad_norm(config.grad_clip);
     const float norm = raw_norm;
-    const bool was_clipped = raw_norm > config.grad_clip;
+    const bool was_clipped =
+        config.grad_clip > 0.0f && raw_norm > config.grad_clip;
     if (was_clipped) {
       ++report.grad_clip_events;
     }

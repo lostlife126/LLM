@@ -230,6 +230,18 @@ LLM_TEST(Train, ClipGradNormPreservesDirection) {
   LLM_EXPECT_NEAR(problem.parameter.grad()(0, 0), 1.0, 1e-5);
 }
 
+// Порог 0 означает «без обрезки»: градиент остаётся как есть (а не обнуляется,
+// как при масштабе max_norm / norm), норма всё равно возвращается.
+LLM_TEST(Train, ClipGradNormZeroThresholdDisablesClipping) {
+  ScalarProblem problem(0.0f);
+  llm::train::AdamW optimizer(problem.handles, llm::train::AdamWConfig());
+  llm::autograd::sum_all(llm::autograd::mul_scalar(problem.parameter, 10.0f))
+      .backward();
+  const float norm = optimizer.clip_grad_norm(0.0f);
+  LLM_EXPECT_NEAR(norm, 10.0, 1e-5);
+  LLM_EXPECT_NEAR(problem.parameter.grad()(0, 0), 10.0, 1e-5);
+}
+
 LLM_TEST(Train, ClipGradNormLeavesSmallGradientsAlone) {
   ScalarProblem problem(0.0f);
   llm::train::AdamW optimizer(problem.handles, llm::train::AdamWConfig());

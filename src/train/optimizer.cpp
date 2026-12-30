@@ -83,7 +83,11 @@ float AdamW::clip_grad_norm(float max_norm) {
     sum_squares += AdamW::sum_squares(grad);
   }
   const double norm = std::sqrt(sum_squares);
-  if (norm <= static_cast<double>(max_norm) || norm == 0.0) {
+  // max_norm <= 0 — обрезка выключена (LLM_GRAD_CLIP=0): без этого условия
+  // масштаб max_norm / norm обнулил бы все градиенты, и обучение молча стояло
+  // бы на месте.
+  if (max_norm <= 0.0f || norm <= static_cast<double>(max_norm) ||
+      norm == 0.0) {
     return static_cast<float>(norm);
   }
 
