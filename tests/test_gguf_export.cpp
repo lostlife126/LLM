@@ -841,3 +841,30 @@ LLM_TEST(GgufExport, Gemma3LinearRopeScalingSurvivesRoundTrip) {
                   "gemma3 rope позиция " << pos << ": логиты " << diff);
   }
 }
+
+// Небольшой файл целиком лежит в буфере ofstream: ошибка записи (кончилось
+// место) проявляется только при сбросе буфера при закрытии, и finish() обязан
+// её заметить. /dev/full — устройство Linux, на котором любая запись
+// заканчивается ENOSPC.
+LLM_TEST(GgufExport, FinishReportsWriteFailure) {
+#ifdef __linux__
+  std::FILE* probe = std::fopen("/dev/full", "wb");
+  if (probe == nullptr) {
+    return;
+  }
+  std::fclose(probe);
+  llm::serialize::GgufWriter writer("/dev/full");
+  writer.add_u32("test.value", 1);
+  LLM_EXPECT_THROWS(writer.finish());
+#endif
+}
+
+LLM_TEST(GgufExport, RejectsExperimentalModules) {
+  ModelConfig config = ModelConfig::by_name(
+      "tessera:event_memory_rank=16,event_memory_layer=1");
+  Model model(config, 1);
+  const llm::Bpe tokenizer = make_bpe();
+  TempFile file("experimental.gguf");
+  LLM_EXPECT_THROWS(llm::serialize::export_gguf_model(
+      &model, tokenizer, file.path(), llm::serialize::GgufQuant::kF32, "x"));
+}

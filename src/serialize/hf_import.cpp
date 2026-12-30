@@ -773,6 +773,9 @@ std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   // смотрел на эти поля: Llama с множителями слоёв проходила бы насквозь.
   LLM_CHECK_MSG(!shape.has_gemma4_features(),
                 "запись Gemma 4 в раскладку HuggingFace не поддержана");
+  LLM_CHECK_MSG(!shape.uses_experimental_modules(),
+                "исследовательские модули (memory, segment, phasor, hyper, "
+                "branch, register) в раскладку HuggingFace не записываются");
   const bool gemma_like = shape.norm == nn::NormKind::kGemmaRmsNorm;
   const bool qwen3_like =
       shape.norm == nn::NormKind::kRmsNorm &&

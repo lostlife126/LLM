@@ -20,6 +20,9 @@ std::string detect_arch(const nn::ModelConfig& config) {
   LLM_CHECK_MSG(config.position == nn::PositionKind::kRope && !config.post_norm,
                 "экспорт в GGUF поддержан только для Gemma 1-4, Qwen2/Qwen2.5, "
                 "Qwen3 и Qwen3.5 (RoPE; без пост-нормировки)");
+  LLM_CHECK_MSG(!config.uses_experimental_modules(),
+                "исследовательские модули (memory, segment, phasor, hyper, "
+                "branch, register) в GGUF не записываются");
   if (config.has_qwen35_features()) {
     LLM_CHECK_MSG(config.norm == nn::NormKind::kRmsNorm &&
                       config.ffn == nn::FfnKind::kSwiGlu &&

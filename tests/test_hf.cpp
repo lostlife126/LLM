@@ -1187,3 +1187,13 @@ LLM_TEST(Hf, ExportRejectsGemma4Features) {
   llm::nn::Model scaled(llama, 1);
   LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&scaled));
 }
+
+// Исследовательские модули (здесь — event-memory) не имеют места ни в
+// раскладке HuggingFace, ни в GGUF: экспорт без отказа записал бы модель без
+// этих слоёв.
+LLM_TEST(Hf, ExportRejectsExperimentalModules) {
+  llm::nn::ModelConfig config = llm::nn::ModelConfig::by_name(
+      "tessera:event_memory_rank=16,event_memory_layer=1");
+  llm::nn::Model model(config, 1);
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&model));
+}

@@ -373,6 +373,15 @@ struct ModelConfig {
   int64_t register_layer = -1;
   bool uses_register_file() const { return register_count > 0; }
 
+  // Любой из исследовательских модулей Tessera (cross/event-memory,
+  // сегментация, phasor, hypernet, ветвление, регистры). Ни HF, ни GGUF их не
+  // знают: экспорт обязан отказывать, а не писать модель без этих слоёв.
+  bool uses_experimental_modules() const {
+    return uses_cross_memory() || uses_event_memory() || uses_segmentation() ||
+           uses_phasor_attention() || uses_context_hypernet() ||
+           uses_latent_branching() || uses_register_file();
+  }
+
   // Масштабирование позиций (rope_scaling в config.json): linear, yarn или
   // правило Llama 3. Диапазоны частот считаются по head_dim и rope_theta.
   enum class RopeScalingKind : uint8_t {
