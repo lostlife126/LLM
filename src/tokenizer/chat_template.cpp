@@ -162,11 +162,42 @@ std::string render_gemma_turns(const std::vector<ChatMessage>& messages,
   return out;
 }
 
+// Шаблон Qwen3: у ответов ассистента до последнего вопроса пользователя
+// остаётся только текст после последнего </think> без ведущих переводов строки
+// (рассуждение в историю не попадает). У шаблонов без <think> это ничего не
+// меняет.
+std::string strip_think_history(const std::string& content) {
+  const std::string close = "</think>";
+  const std::size_t at = content.rfind(close);
+  if (at == std::string::npos) {
+    return content;
+  }
+  std::size_t begin = at + close.size();
+  while (begin < content.size() && content[begin] == '\n') {
+    ++begin;
+  }
+  return content.substr(begin);
+}
+
 std::string render_chatml(const std::vector<ChatMessage>& messages,
-                          bool add_generation_prompt) {
+                          bool add_generation_prompt,
+                          const std::string& default_system) {
   const std::string start = chatml_start();
   const std::string end = chatml_end();
   std::string out;
+  const bool has_system = !messages.empty() &&
+                          (messages[0].role == "system" ||
+                           messages[0].role == "developer");
+  if (!has_system && !default_system.empty()) {
+    out += start + "system\n" + default_system + end + "\n";
+  }
+  std::size_t last_query = messages.size();
+  for (std::size_t i = messages.size(); i-- > 0;) {
+    if (messages[i].role == "user") {
+      last_query = i;
+      break;
+    }
+  }
   for (std::size_t i = 0; i < messages.size(); ++i) {
     const ChatMessage& message = messages[i];
     LLM_CHECK_MSG(message.role == "system" || message.role == "developer" ||
@@ -174,7 +205,12 @@ std::string render_chatml(const std::vector<ChatMessage>& messages,
                   "неизвестная роль сообщения: \"" << message.role << "\"");
     const std::string role =
         message.role == "developer" ? std::string("system") : message.role;
-    out += start + role + "\n" + message.content + end + "\n";
+    const bool historical_answer =
+        message.role == "assistant" && i < last_query;
+    out += start + role + "\n" +
+           (historical_answer ? strip_think_history(message.content)
+                              : message.content) +
+           end + "\n";
   }
   if (add_generation_prompt) {
     out += start + "assistant\n";
@@ -211,6 +247,11 @@ ChatTemplate ChatTemplate::from_text(const std::string& template_text,
       contains(template_text, chatml_end())) {
     out.kind_ = ChatTemplateKind::kChatML;
     out.supports_system_ = true;
+    const std::string qwen25 =
+        "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    if (contains(template_text, qwen25)) {
+      out.chatml_default_system_ = qwen25;
+    }
     return out;
   }
   LLM_CHECK_MSG(false,
@@ -267,7 +308,8 @@ const char* ChatTemplate::kind_name() const {
 std::string ChatTemplate::render(const std::vector<ChatMessage>& messages,
                                  bool add_generation_prompt) const {
   if (kind_ == ChatTemplateKind::kChatML) {
-    return render_chatml(messages, add_generation_prompt);
+    return render_chatml(messages, add_generation_prompt,
+                         chatml_default_system_);
   }
   if (kind_ == ChatTemplateKind::kGemma4) {
     return render_gemma4(messages, add_generation_prompt, bos_token_);

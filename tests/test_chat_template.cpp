@@ -203,3 +203,44 @@ LLM_TEST(ChatTemplate, RendersChatML) {
   LLM_CHECK_EQ(default_chatml.render(single, true),
                start + "user\nпривет" + end + "\n" + start + "assistant\n");
 }
+
+// Шаблон Qwen2.5 добавляет системное сообщение по умолчанию, если своего нет;
+// Qwen3 — нет. Рассуждение ранних ответов (до последнего вопроса) в историю не
+// попадает, как в шаблоне Qwen3.
+LLM_TEST(ChatTemplate, ChatMLDefaultSystemAndThinkHistory) {
+  const std::string start = std::string("<") + "|im_start|>";
+  const std::string end = std::string("<") + "|im_end|>";
+  const std::string qwen25 =
+      "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+  const llm::ChatTemplate with_default = llm::ChatTemplate::from_text(
+      start + "system\n" + qwen25 + end, "");
+  const llm::ChatTemplate without_default =
+      llm::ChatTemplate::from_text(start + "x" + end, "");
+  std::vector<llm::ChatMessage> messages(1);
+  messages[0].role = "user";
+  messages[0].content = "привет";
+  LLM_CHECK_EQ(with_default.render(messages, true),
+               start + "system\n" + qwen25 + end + "\n" + start +
+                   "user\nпривет" + end + "\n" + start + "assistant\n");
+  LLM_CHECK_EQ(without_default.render(messages, true),
+               start + "user\nпривет" + end + "\n" + start + "assistant\n");
+  // Своё системное сообщение заменяет умолчание.
+  std::vector<llm::ChatMessage> with_system(2);
+  with_system[0].role = "system";
+  with_system[0].content = "коротко";
+  with_system[1] = messages[0];
+  LLM_CHECK_EQ(with_default.render(with_system, false),
+               start + "system\nкоротко" + end + "\n" + start +
+                   "user\nпривет" + end + "\n");
+
+  std::vector<llm::ChatMessage> history(3);
+  history[0] = messages[0];
+  history[1].role = "assistant";
+  history[1].content = "<think>\nдумаю\n</think>\n\nответ";
+  history[2].role = "user";
+  history[2].content = "ещё";
+  LLM_CHECK_EQ(without_default.render(history, true),
+               start + "user\nпривет" + end + "\n" + start +
+                   "assistant\nответ" + end + "\n" + start + "user\nещё" +
+                   end + "\n" + start + "assistant\n");
+}

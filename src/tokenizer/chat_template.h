@@ -66,6 +66,10 @@ class ChatTemplate {
   // Gemma 3 приклеивает системное сообщение к первому ходу пользователя
   // (переменная first_user_prefix в шаблоне); у Gemma 2 система запрещена.
   bool gemma3_system_prefix_ = false;
+  // ChatML: системное сообщение по умолчанию, когда первое сообщение не
+  // system (шаблон Qwen2.5: "You are Qwen, created by Alibaba Cloud..."). Пусто
+  // — не добавлять (Qwen3 и далее).
+  std::string chatml_default_system_;
   std::string bos_token_;
 };
 
