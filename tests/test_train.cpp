@@ -1622,3 +1622,36 @@ LLM_TEST(Train, ResumeSnapshotIsWrittenAtomically) {
 
   std::remove(snapshot.c_str());
 }
+
+// Чекпоинт (в том числе «лучший») пишется через временный файл: неудачная
+// запись не должна уничтожать предыдущий рабочий файл.
+LLM_TEST(Train, CheckpointIsWrittenAtomically) {
+  const std::string path = "test_checkpoint_atomic.bin";
+  std::remove(path.c_str());
+#ifndef _WIN32
+  ::rmdir((path + ".tmp").c_str());
+#endif
+
+  ModelConfig config = test_config();
+  Model model(config, 5);
+  llm::serialize::save_checkpoint(path, &model, 3);
+  llm::serialize::save_checkpoint(path, &model, 9);
+  {
+    std::ifstream leftover((path + ".tmp").c_str(), std::ios::binary);
+    LLM_CHECK(!leftover.good());
+  }
+  Model same(config, 77);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &same),
+               static_cast<std::int64_t>(9));
+
+#ifndef _WIN32
+  const std::string blocker = path + ".tmp";
+  LLM_CHECK(::mkdir(blocker.c_str(), 0755) == 0);
+  LLM_EXPECT_THROWS(llm::serialize::save_checkpoint(path, &model, 100));
+  ::rmdir(blocker.c_str());
+  Model again(config, 78);
+  LLM_CHECK_EQ(llm::serialize::load_checkpoint(path, &again),
+               static_cast<std::int64_t>(9));
+#endif
+  std::remove(path.c_str());
+}

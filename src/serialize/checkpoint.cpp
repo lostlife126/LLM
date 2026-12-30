@@ -1,5 +1,6 @@
 #include "serialize/checkpoint.h"
 
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -475,31 +476,51 @@ uint32_t read_header(std::ifstream* file, const std::string& path) {
 
 void save_checkpoint(const std::string& path, nn::Model* model, int64_t step) {
   LLM_CHECK(model != nullptr);
-  std::ofstream file(path.c_str(), std::ios::binary);
-  LLM_CHECK_MSG(file.good(), "не удалось открыть для записи: " << path);
+  // Запись идёт во временный файл, и им подменяется чекпоинт только после
+  // успешного закрытия: обрыв или нехватка места посреди записи не должны
+  // уничтожать предыдущий (например, лучший) чекпоинт. Раньше ошибка финального
+  // сброса буфера при закрытии не проверялась вовсе.
+  const std::string temporary = path + ".tmp";
+  {
+    std::ofstream file(temporary.c_str(), std::ios::binary);
+    LLM_CHECK_MSG(file.good(), "не удалось открыть для записи: " << temporary);
 
-  write_pod<uint32_t>(&file, kMagic);
-  write_pod<uint32_t>(&file, kVersion);
-  write_pod<uint32_t>(&file, kEndianMarker);
-  write_pod<float>(&file, kFloatMarker);
-  write_config(&file, model->config());
-  write_pod<int64_t>(&file, step);
+    write_pod<uint32_t>(&file, kMagic);
+    write_pod<uint32_t>(&file, kVersion);
+    write_pod<uint32_t>(&file, kEndianMarker);
+    write_pod<float>(&file, kFloatMarker);
+    write_config(&file, model->config());
+    write_pod<int64_t>(&file, step);
 
-  const std::vector<nn::NamedParameter> parameters = model->parameters();
-  write_pod<uint32_t>(&file, static_cast<uint32_t>(parameters.size()));
+    const std::vector<nn::NamedParameter> parameters = model->parameters();
+    write_pod<uint32_t>(&file, static_cast<uint32_t>(parameters.size()));
 
-  for (std::size_t i = 0; i < parameters.size(); ++i) {
-    const Tensor& value = parameters[i].value->value();
-    LLM_CHECK(value.is_contiguous());
-    write_string(&file, parameters[i].name);
-    write_pod<uint32_t>(&file, static_cast<uint32_t>(value.rank()));
-    for (int axis = 0; axis < value.rank(); ++axis) {
-      write_pod<int64_t>(&file, value.dim(axis));
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      const Tensor& value = parameters[i].value->value();
+      LLM_CHECK(value.is_contiguous());
+      write_string(&file, parameters[i].name);
+      write_pod<uint32_t>(&file, static_cast<uint32_t>(value.rank()));
+      for (int axis = 0; axis < value.rank(); ++axis) {
+        write_pod<int64_t>(&file, value.dim(axis));
+      }
+      file.write(reinterpret_cast<const char*>(value.data()),
+                 static_cast<std::streamsize>(value.numel() * sizeof(float)));
     }
-    file.write(reinterpret_cast<const char*>(value.data()),
-               static_cast<std::streamsize>(value.numel() * sizeof(float)));
+    file.close();
+    if (!file) {
+      std::remove(temporary.c_str());
+      LLM_CHECK_MSG(false, "ошибка записи в " << temporary);
+    }
   }
-  LLM_CHECK_MSG(file.good(), "ошибка записи в " << path);
+  // На POSIX rename заменяет файл атомарно; Windows отказывает, если цель
+  // существует, и там старый файл приходится удалить заранее.
+  if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+    std::remove(path.c_str());
+    if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+      std::remove(temporary.c_str());
+      LLM_CHECK_MSG(false, "не удалось заменить чекпоинт " << path);
+    }
+  }
 }
 
 nn::ModelConfig read_config(const std::string& path) {
