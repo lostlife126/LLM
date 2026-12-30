@@ -1580,6 +1580,10 @@ LLM_TEST(Train, TesseraPresetsTrainAndCheckpoint) {
 LLM_TEST(Train, ResumeSnapshotIsWrittenAtomically) {
   const std::string snapshot = "test_resume_atomic.snap";
   std::remove(snapshot.c_str());
+#ifndef _WIN32
+  // Остаток от прерванного прогона: каталог на месте временного файла.
+  ::rmdir((snapshot + ".tmp").c_str());
+#endif
 
   ModelConfig config = test_config();
   Model model(config, 5);
