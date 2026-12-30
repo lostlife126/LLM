@@ -31,11 +31,19 @@ void apply_repetition_penalty(std::vector<float>* logits,
   }
   const std::size_t count = static_cast<std::size_t>(window);
   const std::size_t begin = history.size() > count ? history.size() - count : 0;
+  // Штраф накладывается один раз на каждый токен окна, сколько бы раз он там
+  // ни встретился (как в HF RepetitionPenaltyLogitsProcessor и llama.cpp).
+  // Иначе частые токены штрафовались бы степенью penalty^n.
+  std::vector<uint8_t> penalized(logits->size(), 0);
   for (std::size_t i = begin; i < history.size(); ++i) {
-    const std::size_t token = static_cast<std::size_t>(history[i]);
-    if (token >= logits->size()) {
+    if (history[i] < 0) {
       continue;
     }
+    const std::size_t token = static_cast<std::size_t>(history[i]);
+    if (token >= logits->size() || penalized[token] != 0) {
+      continue;
+    }
+    penalized[token] = 1;
     float& value = (*logits)[token];
     // У положительного логита штраф уменьшает величину делением, у
     // отрицательного — умножением. Единое деление сделало бы отрицательный

@@ -389,3 +389,20 @@ LLM_TEST(Sampler, TemperatureSharpensAndFlattens) {
                 "низкая температура выбирала лучший токен реже высокой: "
                     << sharp_best << " против " << flat_best);
 }
+
+// Штраф накладывается один раз на токен, сколько бы раз он ни встретился в
+// истории: токен 0 (логит 4) с penalty=2 даёт 2, а не 4/2/2 = 1, и должен
+// победить токен 1 (логит 1.5).
+LLM_TEST(Sampler, RepetitionPenaltyAppliedOncePerToken) {
+  SamplerConfig config;
+  config.temperature = 0.0f;
+  config.repetition_penalty = 2.0f;
+  Sampler sampler(config);
+
+  std::vector<int32_t> history;
+  history.push_back(0);
+  history.push_back(0);
+  std::vector<float> logits = {4.0f, 1.5f};
+  LLM_CHECK_EQ(sampler.sample(&logits, history), 0);
+  LLM_EXPECT_NEAR(logits[0], 2.0, 1e-6);
+}
