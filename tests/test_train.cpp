@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
 #include "autograd/ops.h"
@@ -1569,4 +1573,48 @@ LLM_TEST(Train, TesseraPresetsTrainAndCheckpoint) {
     }
     std::remove(path.c_str());
   }
+}
+
+// Снимок пишется через временный файл: если записать его не удалось, прежний
+// рабочий снимок остаётся нетронутым, а повторная запись заменяет его целиком.
+LLM_TEST(Train, ResumeSnapshotIsWrittenAtomically) {
+  const std::string snapshot = "test_resume_atomic.snap";
+  std::remove(snapshot.c_str());
+
+  ModelConfig config = test_config();
+  Model model(config, 5);
+  llm::train::AdamWConfig adam;
+  llm::train::AdamW optimizer(model.trainable_parameters(), adam);
+  llm::train::ResumeState state;
+  state.step = 3;
+  llm::train::save_resume(snapshot, &model, optimizer, state);
+
+  // Повторная запись поверх существующего снимка заменяет его и не оставляет
+  // временного файла.
+  state.step = 9;
+  llm::train::save_resume(snapshot, &model, optimizer, state);
+  {
+    std::ifstream leftover((snapshot + ".tmp").c_str(), std::ios::binary);
+    LLM_CHECK(!leftover.good());
+  }
+  Model same(config, 77);
+  llm::train::AdamW same_optimizer(same.trainable_parameters(), adam);
+  LLM_CHECK_EQ(llm::train::load_resume(snapshot, &same, &same_optimizer).step,
+               static_cast<std::int64_t>(9));
+
+#ifndef _WIN32
+  // Запись, которая не может начаться (место временного файла занято
+  // каталогом), обязана отказать и не тронуть прежний снимок.
+  const std::string blocker = snapshot + ".tmp";
+  LLM_CHECK(::mkdir(blocker.c_str(), 0755) == 0);
+  state.step = 100;
+  LLM_EXPECT_THROWS(llm::train::save_resume(snapshot, &model, optimizer, state));
+  ::rmdir(blocker.c_str());
+  Model again(config, 78);
+  llm::train::AdamW again_optimizer(again.trainable_parameters(), adam);
+  LLM_CHECK_EQ(llm::train::load_resume(snapshot, &again, &again_optimizer).step,
+               static_cast<std::int64_t>(9));
+#endif
+
+  std::remove(snapshot.c_str());
 }

@@ -1,5 +1,6 @@
 #include "train/resume.h"
 
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -88,42 +89,62 @@ bool resume_exists(const std::string& path) {
 void save_resume(const std::string& path, nn::Model* model,
                  const AdamW& optimizer, const ResumeState& state) {
   LLM_CHECK(model != nullptr);
-  std::ofstream file(path.c_str(), std::ios::binary);
-  LLM_CHECK_MSG(file.good(), "не удалось создать " << path);
+  // Пишем во временный файл и подменяем им снимок только после успешной
+  // записи: падение или нехватка места посреди записи не должны уничтожать
+  // предыдущий рабочий снимок.
+  const std::string temporary = path + ".tmp";
+  {
+    std::ofstream file(temporary.c_str(), std::ios::binary);
+    LLM_CHECK_MSG(file.good(), "не удалось создать " << temporary);
 
-  write_pod<uint32_t>(&file, kMagic);
-  write_pod<uint32_t>(&file, kVersion);
-  write_pod<uint32_t>(&file, kEndianMarker);
-  write_pod<float>(&file, kFloatMarker);
-  write_string(&file, model->config().to_string());
+    write_pod<uint32_t>(&file, kMagic);
+    write_pod<uint32_t>(&file, kVersion);
+    write_pod<uint32_t>(&file, kEndianMarker);
+    write_pod<float>(&file, kFloatMarker);
+    write_string(&file, model->config().to_string());
 
-  write_pod<int64_t>(&file, state.step);
-  write_pod<float>(&file, state.best_validation_loss);
-  write_pod<int64_t>(&file, state.best_step);
+    write_pod<int64_t>(&file, state.step);
+    write_pod<float>(&file, state.best_validation_loss);
+    write_pod<int64_t>(&file, state.best_step);
 
-  std::vector<nn::NamedParameter> parameters = model->parameters();
-  const std::vector<Tensor>& first = optimizer.first_moment();
-  const std::vector<Tensor>& second = optimizer.second_moment();
+    std::vector<nn::NamedParameter> parameters = model->parameters();
+    const std::vector<Tensor>& first = optimizer.first_moment();
+    const std::vector<Tensor>& second = optimizer.second_moment();
 
-  // Оптимизатор ведёт моменты только для обучаемых параметров, а модель знает
-  // все. При дообучении адаптерами это разные списки, поэтому в снимок идут
-  // оба: веса по именам модели, моменты по именам оптимизатора.
-  write_pod<uint32_t>(&file, static_cast<uint32_t>(parameters.size()));
-  for (std::size_t i = 0; i < parameters.size(); ++i) {
-    write_string(&file, parameters[i].name);
-    write_tensor(&file, parameters[i].value->value());
+    // Оптимизатор ведёт моменты только для обучаемых параметров, а модель знает
+    // все. При дообучении адаптерами это разные списки, поэтому в снимок идут
+    // оба: веса по именам модели, моменты по именам оптимизатора.
+    write_pod<uint32_t>(&file, static_cast<uint32_t>(parameters.size()));
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+      write_string(&file, parameters[i].name);
+      write_tensor(&file, parameters[i].value->value());
+    }
+
+    const std::vector<nn::NamedParameter>& tracked = optimizer.parameters();
+    LLM_CHECK_EQ(first.size(), tracked.size());
+    LLM_CHECK_EQ(second.size(), tracked.size());
+    write_pod<uint32_t>(&file, static_cast<uint32_t>(tracked.size()));
+    for (std::size_t i = 0; i < tracked.size(); ++i) {
+      write_string(&file, tracked[i].name);
+      write_tensor(&file, first[i]);
+      write_tensor(&file, second[i]);
+    }
+    file.close();
+    if (!file) {
+      std::remove(temporary.c_str());
+      LLM_CHECK_MSG(false, "запись снимка " << temporary << " не удалась");
+    }
   }
-
-  const std::vector<nn::NamedParameter>& tracked = optimizer.parameters();
-  LLM_CHECK_EQ(first.size(), tracked.size());
-  LLM_CHECK_EQ(second.size(), tracked.size());
-  write_pod<uint32_t>(&file, static_cast<uint32_t>(tracked.size()));
-  for (std::size_t i = 0; i < tracked.size(); ++i) {
-    write_string(&file, tracked[i].name);
-    write_tensor(&file, first[i]);
-    write_tensor(&file, second[i]);
+  // На POSIX rename заменяет файл атомарно. Windows отказывает, если цель
+  // существует, — там приходится сначала удалить старый снимок (временный
+  // файл к этому моменту уже целый).
+  if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+    std::remove(path.c_str());
+    if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+      std::remove(temporary.c_str());
+      LLM_CHECK_MSG(false, "не удалось заменить снимок " << path);
+    }
   }
-  LLM_CHECK_MSG(file.good(), "запись снимка " << path << " не удалась");
 }
 
 ResumeState load_resume(const std::string& path, nn::Model* model,
