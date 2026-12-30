@@ -775,3 +775,69 @@ LLM_TEST(GgufExport, Gemma4SharedKvSourceMatchesBetweenModelAndRunner) {
                                     << pos << ": логиты " << diff);
   }
 }
+
+// Gemma 3 4B и крупнее: линейное масштабирование RoPE глобальных слоёв
+// (gemma3.rope.scaling.type=linear). Импорт обязан его прочитать, а раннер и
+// nn::Model — применить к глобальным слоям и не применять к локальным.
+LLM_TEST(GgufExport, Gemma3LinearRopeScalingSurvivesRoundTrip) {
+  const llm::Bpe tokenizer = make_bpe();
+  ModelConfig config = make_config("gemma3", tokenizer.vocab_size());
+  config.rope_scaling = ModelConfig::RopeScalingKind::kLinear;
+  config.rope_scaling_factor = 8.0f;
+  config.validate();
+  Model original(config, 7);
+  fill_deterministic(&original);
+  const std::string path = "test_gguf_export_gemma3_rope.gguf";
+  const TempFile cleanup(path);
+  llm::serialize::export_gguf_model(&original, tokenizer, path,
+                                    llm::serialize::GgufQuant::kF32,
+                                    "gemma3-rope");
+  const llm::serialize::GgufFile file = llm::serialize::GgufFile::load(path);
+  const llm::serialize::GgufConfig parsed =
+      llm::serialize::read_gguf_config(file, config.max_seq_len);
+  LLM_CHECK_MSG(parsed.model == expected_config_after_gguf(config),
+                "конфигурация gemma3 разошлась: " << parsed.model.to_string());
+  LLM_CHECK(parsed.model.rope_scaling ==
+            ModelConfig::RopeScalingKind::kLinear);
+  Model reference(parsed.model, 99);
+  const llm::serialize::GgufImportReport report =
+      llm::serialize::import_gguf_weights(file, &reference);
+  LLM_CHECK(report.unused.empty());
+  expect_models_near(&original, &reference, 1e-5);
+  llm::infer::GgufGemmaRunner runner =
+      llm::infer::GgufGemmaRunner::load(file, config.max_seq_len);
+  runner.reset();
+  // Тот же вес без масштабирования даёт другие логиты: тест чувствителен.
+  ModelConfig plain_config = config;
+  plain_config.rope_scaling = ModelConfig::RopeScalingKind::kNone;
+  Model plain(plain_config, 7);
+  fill_deterministic(&plain);
+  const std::vector<int32_t> ids = {1, 50, 120, 3, 77, 9, 14, 8, 60, 2};
+  const Tensor scaled_logits =
+      original.forward(ids, 1, static_cast<int64_t>(ids.size()))
+          .value()
+          .contiguous();
+  const Tensor plain_logits =
+      plain.forward(ids, 1, static_cast<int64_t>(ids.size()))
+          .value()
+          .contiguous();
+  double difference = 0.0;
+  for (int64_t i = 0; i < scaled_logits.numel(); ++i) {
+    difference = std::max(
+        difference, static_cast<double>(std::fabs(
+                        scaled_logits.data()[i] - plain_logits.data()[i])));
+  }
+  LLM_CHECK_MSG(difference > 1e-4, "масштабирование RoPE не влияет на логиты");
+  std::vector<int32_t> prefix;
+  for (int pos = 0; pos < static_cast<int>(ids.size()); ++pos) {
+    prefix.push_back(ids[static_cast<std::size_t>(pos)]);
+    const std::vector<float> actual =
+        runner.forward_token(ids[static_cast<std::size_t>(pos)], pos);
+    const Tensor logits =
+        reference.forward(prefix, 1, pos + 1).value().contiguous();
+    const double diff =
+        max_logits_diff(actual, logits, pos, config.vocab_size);
+    LLM_CHECK_MSG(diff <= 1e-2,
+                  "gemma3 rope позиция " << pos << ": логиты " << diff);
+  }
+}

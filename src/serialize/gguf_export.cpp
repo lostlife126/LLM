@@ -68,10 +68,11 @@ std::string detect_arch(const nn::ModelConfig& config) {
                     config.scale_embeddings,
                 "экспорт в GGUF поддержан только для Gemma 1-4 "
                 "(RoPE, GeGLU, масштаб эмбеддингов)");
-  LLM_CHECK_MSG(!config.mlp_bias && !config.uses_rope_scaling(),
-                "mlp_bias и rope_scaling экспортируются в GGUF только для "
-                "Qwen2/Qwen3");
+  LLM_CHECK_MSG(!config.mlp_bias,
+                "mlp_bias экспортируется в GGUF только для Qwen2/Qwen3");
   if (config.has_gemma4_features()) {
+    LLM_CHECK_MSG(!config.uses_rope_scaling(),
+                  "rope_scaling у Gemma 4 задаётся тензором rope_freqs");
     LLM_CHECK_MSG(config.norm == nn::NormKind::kRmsNorm &&
                       config.sandwich_norm && config.qk_norm,
                   "экспорт Gemma 4 требует обычный RMSNorm, сэндвич-нормировку "
@@ -95,6 +96,9 @@ std::string detect_arch(const nn::ModelConfig& config) {
   const std::string arch = config.qk_norm
                                ? "gemma3"
                                : (config.sandwich_norm ? "gemma2" : "gemma");
+  LLM_CHECK_MSG(!config.uses_rope_scaling() || arch == "gemma3",
+                "rope_scaling экспортируется в GGUF только для Gemma 3 и "
+                "Qwen2/Qwen3");
 
   // В GGUF нет query_pre_attn_scalar: наш раннер и импорт выводят масштаб
   // внимания как 1/sqrt(head_dim) (0 в поле), кроме 27B-моделей, где

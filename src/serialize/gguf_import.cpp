@@ -381,7 +381,12 @@ GgufConfig read_gguf_config(const GgufFile& file, int64_t max_seq_len) {
   model.qk_norm = gemma3 || gemma4 || qwen3;
   model.attention_bias = file.has_tensor("blk.0.attn_q.bias");
   model.mlp_bias = file.has_tensor("blk.0.ffn_gate.bias");
-  if (!(gemma || gemma2 || gemma3 || gemma4)) {
+  // Gemma 3 (4B и крупнее) хранит линейное масштабирование RoPE глобальных
+  // слоёв (gemma3.rope.scaling.type=linear, factor=8): без него глобальные
+  // слои считались бы с немасштабированными частотами. Локальные слои его не
+  // получают (layer_has_local_rope). У Gemma 1/2/4 масштабирования в GGUF нет
+  // (Gemma 4 задаёт частоты тензором rope_freqs).
+  if (!(gemma || gemma2 || gemma4)) {
     parse_gguf_rope_scaling(file, prefix, &model);
   }
   model.attn_logit_softcapping = 0.0f;
