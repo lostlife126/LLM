@@ -19,6 +19,11 @@ compose = []
 for code in range(0x110000):
     if 0xD800 <= code <= 0xDFFF:
         continue
+    # Слоги хангыля раскладываются алгоритмически (см. unicode_nfc.cpp).
+    # Начиная с Python 3.12 unicodedata.decomposition отдаёт для них разложение,
+    # и без этой проверки в таблицу попало бы 11172 лишних записи.
+    if 0xAC00 <= code <= 0xD7A3:
+        continue
     parts = canonical_decomposition(code)
     if not parts:
         continue

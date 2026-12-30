@@ -263,3 +263,15 @@ LLM_TEST(Pretokenize, OghamSpaceMarkIsWhitespace) {
   expect_split(".\xE1\x9A\x80", kGpt4, {".", "\xE1\x9A\x80"});
   expect_split("\xE1\x9A\x80?", kGpt4, {"\xE1\x9A\x80", "?"});
 }
+
+LLM_TEST(Pretokenize, LettersAddedInUnicode14And15AreLetters) {
+  // Кави (U+11F02, Unicode 15) и кходжки (U+1123F, Unicode 15) — буквы, а
+  // комбинирующая метка U+0898 (Unicode 14) — метка. Раньше таблицы были
+  // старше, и такой текст бился на куски иначе, чем у эталона.
+  expect_split("a\xF0\x91\xBC\x82" "b", kGpt4,
+               {"a\xF0\x91\xBC\x82" "b"});
+  expect_split("a\xF0\x91\x88\xBF" "b", kGpt4,
+               {"a\xF0\x91\x88\xBF" "b"});
+  LLM_CHECK(llm::is_unicode_mark(0x0898u));
+  LLM_CHECK(llm::is_unicode_number(0x11F50u));
+}
