@@ -36,7 +36,7 @@ bool is_space(uint32_t code) {
   // пунктуации: именно они встречаются в текстах.
   return code == ' ' || code == '\t' || code == '\n' || code == '\r' ||
          code == '\v' || code == '\f' || code == 0x85u || code == 0xA0u ||
-         (code >= 0x2000u && code <= 0x200Au) || code == 0x2028u ||
+         code == 0x1680u || (code >= 0x2000u && code <= 0x200Au) || code == 0x2028u ||
          code == 0x2029u || code == 0x202Fu || code == 0x205Fu ||
          code == 0x3000u;
 }

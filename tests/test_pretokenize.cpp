@@ -255,3 +255,11 @@ LLM_TEST(Pretokenize, Qwen35KeepsCombiningMarksWithLetters) {
   expect_split("Hello world", llm::PretokenizeRule::kQwen35,
                {"Hello", " world"});
 }
+
+LLM_TEST(Pretokenize, OghamSpaceMarkIsWhitespace) {
+  // U+1680 входит в \s Unicode. Раньше его не считали пробелом, и вокруг него
+  // куски склеивались иначе, чем у эталонного регулярного выражения: пробел
+  // уходил в соседнюю пунктуацию вместо отдельного куска.
+  expect_split(".\xE1\x9A\x80", kGpt4, {".", "\xE1\x9A\x80"});
+  expect_split("\xE1\x9A\x80?", kGpt4, {"\xE1\x9A\x80", "?"});
+}
