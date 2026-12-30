@@ -173,3 +173,13 @@ LLM_TEST(Json, NestedStructureSurvivesReallocation) {
                  static_cast<int64_t>(i));
   }
 }
+
+// Блокнот Windows сохраняет «UTF-8» с меткой порядка байт; файл после правки
+// руками должен читаться так же, как без неё.
+LLM_TEST(Json, SkipsUtf8ByteOrderMark) {
+  const JsonDocument document =
+      JsonDocument::parse(std::string("\xEF\xBB\xBF{\"a\": 1}"));
+  LLM_CHECK_EQ(document.root().field("a").integer(), static_cast<int64_t>(1));
+  // Метка допустима только в самом начале.
+  LLM_EXPECT_THROWS(JsonDocument::parse(std::string("{\"a\": \xEF\xBB\xBF" "1}")));
+}

@@ -20,6 +20,14 @@ class Parser {
       : text_(text), nodes_(nodes) {}
 
   std::size_t parse_document() {
+    // Метка порядка байт UTF-8 (EF BB BF): блокнот Windows ставит её при
+    // сохранении «в UTF-8», и config.json после правки руками иначе перестаёт
+    // читаться с непонятной ошибкой про «значение ни с чего осмысленного».
+    if (text_.size() >= 3 && static_cast<unsigned char>(text_[0]) == 0xEF &&
+        static_cast<unsigned char>(text_[1]) == 0xBB &&
+        static_cast<unsigned char>(text_[2]) == 0xBF) {
+      position_ = 3;
+    }
     skip_whitespace();
     const std::size_t root = parse_value(0);
     skip_whitespace();
