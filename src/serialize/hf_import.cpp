@@ -681,6 +681,9 @@ HfImportReport import_hf_weights(const SafeTensors& file,
 std::vector<NamedTensor> export_hf_weights(nn::Model* model) {
   LLM_CHECK(model != nullptr);
   const nn::ModelConfig& shape = model->config();
+  LLM_CHECK_MSG(!shape.uses_unexportable_attention(),
+                "выходной гейт внимания и скалярный частичный RoPE без "
+                "раскладки Qwen3.5 в HF не записываются");
   if (shape.has_qwen35_features()) {
     std::vector<nn::NamedParameter> parameters = model->parameters();
     auto take = [&parameters](const std::string& name) -> Tensor {
@@ -1026,6 +1029,9 @@ int64_t qwen2_sliding_boundary(const nn::ModelConfig& config) {
 }  // namespace
 
 std::string hf_config_json(const nn::ModelConfig& config) {
+  LLM_CHECK_MSG(!config.uses_unexportable_attention(),
+                "выходной гейт внимания и скалярный частичный RoPE без "
+                "раскладки Qwen3.5 в HF config.json не записываются");
   if (config.has_qwen35_features()) {
     std::ostringstream out;
     out << std::setprecision(9);

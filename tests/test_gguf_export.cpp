@@ -868,3 +868,15 @@ LLM_TEST(GgufExport, RejectsExperimentalModules) {
   LLM_EXPECT_THROWS(llm::serialize::export_gguf_model(
       &model, tokenizer, file.path(), llm::serialize::GgufQuant::kF32, "x"));
 }
+
+LLM_TEST(GgufExport, RefusesGateWithoutQwen35Layout) {
+  const llm::Bpe tokenizer = make_bpe();
+  ModelConfig config = make_config("gemma", tokenizer.vocab_size());
+  config.attn_output_gate = true;
+  config.validate();
+  Model model(config, 7);
+  const TempFile cleanup("test_gguf_export_gate.gguf");
+  LLM_EXPECT_THROWS(llm::serialize::export_gguf_model(
+      &model, tokenizer, "test_gguf_export_gate.gguf",
+      llm::serialize::GgufQuant::kF32));
+}

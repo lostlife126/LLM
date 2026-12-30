@@ -23,6 +23,9 @@ std::string detect_arch(const nn::ModelConfig& config) {
   LLM_CHECK_MSG(!config.uses_experimental_modules(),
                 "исследовательские модули (memory, segment, phasor, hyper, "
                 "branch, register) в GGUF не записываются");
+  LLM_CHECK_MSG(!config.uses_unexportable_attention(),
+                "выходной гейт внимания и скалярный частичный RoPE без "
+                "раскладки Qwen3.5 в GGUF не записываются");
   if (config.has_qwen35_features()) {
     LLM_CHECK_MSG(config.norm == nn::NormKind::kRmsNorm &&
                       config.ffn == nn::FfnKind::kSwiGlu &&

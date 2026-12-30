@@ -440,12 +440,22 @@ struct ModelConfig {
   int64_t linear_conv_dim() const {
     return 2 * linear_key_dim() + linear_value_dim();
   }
+  // Признак раскладки Qwen3.5: гибрид с Gated DeltaNet. Выходной гейт
+  // внимания (attn_output_gate) и скалярный частичный RoPE (partial_rope_dim)
+  // сюда не входят: они работают в обычном слое внимания сами по себе, и их
+  // можно включать на любом трансформере (так их скринит Aurelia). Но у
+  // конфигурации с ними без Gated DeltaNet нет представления в HF/GGUF —
+  // экспорт такой конфигурации отказывает (см. uses_unexportable_attention()).
   bool has_qwen35_features() const {
     return full_attention_interval > 0 || !layer_linear_attention.empty() ||
            linear_conv_kernel > 0 || linear_key_head_dim > 0 ||
            linear_value_head_dim > 0 || linear_num_key_heads > 0 ||
-           linear_num_value_heads > 0 || partial_rope_dim > 0 ||
-           attn_output_gate;
+           linear_num_value_heads > 0;
+  }
+  // Выходной гейт или скалярный частичный RoPE без раскладки Qwen3.5: модель
+  // работает, но в HF/GGUF не записывается (формат ждёт их только у Qwen3.5).
+  bool uses_unexportable_attention() const {
+    return !has_qwen35_features() && (attn_output_gate || partial_rope_dim > 0);
   }
   // Признаки ядра Qwen4 (этап 1: RMSNorm (1+w) задаётся через norm,
   // новые флаги MoE и активация гейта GDN). По умолчанию все false, поэтому

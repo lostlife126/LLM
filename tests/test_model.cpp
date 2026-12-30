@@ -2625,3 +2625,38 @@ LLM_TEST(Model, GlobalLayerOverridesTouchOnlyGlobalLayers) {
   LLM_CHECK(plain.layer_partial_rope_dim.empty());
   LLM_EXPECT_THROWS(ModelConfig::by_name("bare:global_theta=0"));
 }
+
+LLM_TEST(Model, GateRopeAndHyperConnectionsWorkOutsideQwen35) {
+  // Выходной гейт внимания, скалярный частичный RoPE и hyper-connections
+  // раньше требовали остальных признаков Qwen3.5/Qwen4 (Gated DeltaNet,
+  // сэндвич-норм не было и т.д.), и на обычном трансформере их нельзя было
+  // включить. Теперь работают сами по себе; число параметров по формуле
+  // конфигурации обязано совпадать с реальным.
+  const ModelConfig base = ModelConfig::by_name("bare:n_layers=2");
+  const std::vector<std::string> specs = {
+      "bare:n_layers=2,attn_output_gate=true",
+      "bare:n_layers=2,partial_rope_dim=16",
+      "bare:n_layers=2,norm=gemma,hc_count=2,hc_lowrank=8"};
+  const int64_t seq = 6;
+  const std::vector<int32_t> ids = random_ids(seq, base.vocab_size, 11);
+  Model plain(base, 3);
+  const llm::Tensor reference = plain.forward(ids, 1, seq).value().contiguous();
+  for (const std::string& spec : specs) {
+    const ModelConfig config = ModelConfig::by_name(spec);
+    LLM_CHECK(!config.has_qwen35_features());
+    Model model(config, 3);
+    LLM_CHECK_EQ(model.parameter_count(), config.parameter_count());
+    const llm::Tensor logits = model.forward(ids, 1, seq).value().contiguous();
+    double difference = 0.0;
+    for (int64_t i = 0; i < logits.numel(); ++i) {
+      LLM_CHECK(std::isfinite(logits.data()[i]));
+      difference += std::abs(logits.data()[i] - reference.data()[i]);
+    }
+    // Механизм действительно что-то меняет, а не молча выключен.
+    LLM_CHECK_GT(difference, 1e-6);
+  }
+  // Без них конфигурация экспортируема, с гейтом или частичным RoPE — нет.
+  LLM_CHECK(ModelConfig::by_name(specs[0]).uses_unexportable_attention());
+  LLM_CHECK(ModelConfig::by_name(specs[1]).uses_unexportable_attention());
+  LLM_CHECK(!base.uses_unexportable_attention());
+}

@@ -1197,3 +1197,13 @@ LLM_TEST(Hf, ExportRejectsExperimentalModules) {
   llm::nn::Model model(config, 1);
   LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&model));
 }
+
+LLM_TEST(Hf, ExportRefusesGateWithoutQwen35Layout) {
+  // Формат HF ждёт выходной гейт и частичный RoPE только у Qwen3.5: молча
+  // записать их как обычный llama-подобный слой значило бы потерять механизм.
+  const llm::nn::ModelConfig config = llm::nn::ModelConfig::by_name(
+      "bare:n_layers=2,attn_output_gate=true");
+  llm::nn::Model model(config, 1);
+  LLM_EXPECT_THROWS(llm::serialize::hf_config_json(config));
+  LLM_EXPECT_THROWS(llm::serialize::export_hf_weights(&model));
+}
