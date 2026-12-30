@@ -153,11 +153,24 @@ SafeTensors SafeTensors::load(const std::string& path) {
                   path << ": файл оборвался на заголовке");
   }
 
-  // Данные — весь остаток файла.
-  std::ostringstream rest;
-  rest << file.rdbuf();
-  const std::string data = rest.str();
-  result.data_.assign(data.begin(), data.end());
+  // Данные — весь остаток файла. Читается сразу в итоговый буфер: через
+  // ostringstream и строку вместе с копией в вектор пик памяти был в три-четыре
+  // раза больше файла, а у шарда в несколько гигабайт это уже вопрос, хватит
+  // ли оперативной памяти.
+  const std::streampos data_start = file.tellg();
+  file.seekg(0, std::ios::end);
+  const std::streampos file_end = file.tellg();
+  LLM_CHECK_MSG(data_start >= 0 && file_end >= data_start,
+                path << ": не удалось определить размер файла");
+  const std::size_t data_size =
+      static_cast<std::size_t>(file_end - data_start);
+  file.seekg(data_start);
+  result.data_.resize(data_size);
+  if (data_size != 0) {
+    file.read(result.data_.data(), static_cast<std::streamsize>(data_size));
+    LLM_CHECK_MSG(static_cast<std::size_t>(file.gcount()) == data_size,
+                  path << ": файл оборвался при чтении данных");
+  }
 
   const JsonDocument document = JsonDocument::parse(header);
   const JsonValue root = document.root();
