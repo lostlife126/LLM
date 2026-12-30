@@ -173,6 +173,9 @@ void read_tokens(const JsonValue& root, HfConfig* result) {
   }
 }
 
+void parse_rope_scaling(const JsonValue& fields, const std::string& origin,
+                        nn::ModelConfig* model);
+
 void parse_gemma_config(const JsonValue& root, const std::string& origin,
                         const std::string& model_type, HfConfig* result) {
   nn::ModelConfig& model = result->model;
@@ -265,6 +268,13 @@ void parse_gemma_config(const JsonValue& root, const std::string& origin,
   }
   model.rope_theta = static_cast<float>(rope_theta);
   model.rope_local_theta = static_cast<float>(rope_local_theta);
+
+  // Gemma 3 4B и крупнее: rope_scaling {linear, factor 8} у глобальных слоёв
+  // (у локальных, с rope_local_base_freq, растяжения нет — см.
+  // layer_has_local_rope). Раньше такой config.json отвергался целиком.
+  if (gemma3) {
+    parse_rope_scaling(root, origin, &model);
+  }
 
   // --- мягкие ограничения и масштаб внимания ---
   if (gemma2 || gemma3) {

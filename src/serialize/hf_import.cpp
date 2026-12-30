@@ -1203,7 +1203,7 @@ std::string hf_config_json(const nn::ModelConfig& config) {
   out << "  \"num_key_value_heads\": " << config.n_kv_heads << ",\n";
   out << "  \"rms_norm_eps\": " << config.norm_eps << ",\n";
   out << "  \"rope_theta\": " << config.rope_theta << ",\n";
-  out << "  \"rope_scaling\": null,\n";
+  out << "  \"rope_scaling\": " << rope_scaling_json(config) << ",\n";
   out << "  \"tie_word_embeddings\": "
       << (config.tie_embeddings ? "true" : "false") << ",\n";
   out << "  \"use_cache\": true,\n";

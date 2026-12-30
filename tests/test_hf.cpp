@@ -1150,3 +1150,21 @@ LLM_TEST(Hf, Qwen35MissingTieWordEmbeddingsMeansUntied) {
   LLM_CHECK(!missing.tie_embeddings);
   LLM_CHECK(!missing.model.tie_embeddings);
 }
+
+// rope_scaling Gemma 3 (4B+: linear, factor 8) обязан пережить запись
+// config.json: раньше писался null, и перечитанная модель считала глобальные
+// слои без растяжения позиций.
+LLM_TEST(Hf, Gemma3RopeScalingSurvivesConfigRoundTrip) {
+  llm::nn::ModelConfig config = llm::nn::ModelConfig::gemma3();
+  config.vocab_size = 64;
+  config.max_seq_len = 64;
+  config.rope_scaling = llm::nn::ModelConfig::RopeScalingKind::kLinear;
+  config.rope_scaling_factor = 8.0f;
+  config.validate();
+  const std::string json = llm::serialize::hf_config_json(config);
+  const HfConfig read =
+      llm::serialize::parse_hf_config(json, "gemma3", config.max_seq_len);
+  LLM_CHECK(read.model.rope_scaling ==
+            llm::nn::ModelConfig::RopeScalingKind::kLinear);
+  LLM_EXPECT_NEAR(read.model.rope_scaling_factor, 8.0, 1e-6);
+}
