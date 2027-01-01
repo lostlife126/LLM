@@ -21,6 +21,27 @@
 
 namespace {
 
+// Версия формата чекпоинта обычной модели (без внешней инициализации): формат
+// не должен зависеть от того, откуда взялись начальные веса. Номер не зашит в
+// тест, чтобы очередное расширение формата не ломало проверку по делу.
+uint32_t checkpoint_version_of_plain_model(const llm::nn::ModelConfig& config,
+                                           const std::string& neighbour) {
+  const std::string path = neighbour + ".plain";
+  llm::nn::Model plain(config, 1);
+  llm::serialize::save_checkpoint(path, &plain, 0);
+  std::ifstream in(path.c_str(), std::ios::binary);
+  LLM_CHECK(in.good());
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+  in.read(reinterpret_cast<char*>(&version), sizeof(version));
+  LLM_CHECK(in.good());
+  in.close();
+  std::remove(path.c_str());
+  return version;
+}
+
+
 using llm::autograd::Var;
 using llm::nn::EmbInitStats;
 using llm::nn::Model;
@@ -338,7 +359,7 @@ LLM_TEST(Train, EmbInitTrainsDeterministicallyAndCheckpoints) {
     in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
     LLM_CHECK(in.good());
-    LLM_CHECK_EQ(version, static_cast<uint32_t>(24));
+    LLM_CHECK_EQ(version, checkpoint_version_of_plain_model(config, ckpt));
   }
   LLM_CHECK(llm::serialize::read_config(ckpt) == config);
   Model loaded(config, 999);
@@ -658,7 +679,7 @@ LLM_TEST(Train, EmbInitUntiedTrainsDeterministicallyAndCheckpoints) {
     in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
     LLM_CHECK(in.good());
-    LLM_CHECK_EQ(version, static_cast<uint32_t>(24));
+    LLM_CHECK_EQ(version, checkpoint_version_of_plain_model(config, ckpt));
   }
   LLM_CHECK(llm::serialize::read_config(ckpt) == config);
   Model loaded(config, 999);

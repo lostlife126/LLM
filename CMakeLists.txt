@@ -121,6 +121,9 @@ target_link_libraries(lora_scope PRIVATE llm_core)
 add_executable(bpe_train apps/bpe_train.cpp)
 target_link_libraries(bpe_train PRIVATE llm_core)
 
+add_executable(tokenize_dump apps/tokenize_dump.cpp)
+target_link_libraries(tokenize_dump PRIVATE llm_core)
+
 add_executable(bench_model apps/bench_model.cpp)
 target_link_libraries(bench_model PRIVATE llm_core)
 
