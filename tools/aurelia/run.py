@@ -122,7 +122,8 @@ def run_one(args, model, lr, seed):
     os.makedirs(run_dir(args.out, model, lr, seed), exist_ok=True)
     command = [args.train, args.corpus, args.vocab, MODELS[model],
                str(FIXED["steps"]), str(FIXED["batch"]),
-               repr(FIXED["dropout"]), str(seed), ckpt]
+               repr(args.dropout if args.dropout is not None
+                    else FIXED["dropout"]), str(seed), ckpt]
     print("запуск: %s lr=%s seed=%d" % (model, fmt_lr(lr), seed))
     if args.dry_run:
         print("  " + " ".join(command))
@@ -326,6 +327,9 @@ def main():
     parser.add_argument("--out", default="results/aurelia/stage0")
     parser.add_argument("--scale", default="1.5m", choices=sorted(SCALES),
                         help="масштаб моделей: набор спецификаций")
+    parser.add_argument("--dropout", type=float, default=None,
+                        help="dropout вместо протокольного 0 (рецепт; "
+                             "одинаков для всех моделей)")
     parser.add_argument("--env", action="append", default=[],
                         help="LLM_ИМЯ=значение для обучения (повторяемый): "
                              "общий рецепт, одинаковый для всех моделей")
