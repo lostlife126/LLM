@@ -2844,6 +2844,53 @@ LLM_TEST(Model, ValueResidualSurvivesCheckpointAndIsNotExportable) {
   LLM_CHECK(config.uses_unexportable_attention());
 }
 
+LLM_TEST(Model, Gemma4ParScalesWidthAndStaysAtBareBudgetOfSecondScale) {
+  // Масштаб 1 — прежний пресет без изменений.
+  LLM_CHECK(ModelConfig::gemma4_par(1, 109) == ModelConfig::gemma4_par());
+  const ModelConfig par = ModelConfig::by_name("gemma4_par2");
+  LLM_CHECK_EQ(par.d_model, static_cast<int64_t>(256));
+  LLM_CHECK_EQ(par.n_layers, static_cast<int64_t>(10));
+  // Головы и число пар частичного RoPE выросли вдвое, структура осталась.
+  for (int64_t layer = 0; layer < par.n_layers; ++layer) {
+    const bool global = (layer + 1) % 5 == 0;
+    LLM_CHECK_EQ(par.layer_is_sliding(layer), !global);
+    LLM_CHECK_EQ(par.layer_head_dim_at(layer),
+                 static_cast<int64_t>(global ? 128 : 64));
+    LLM_CHECK_EQ(par.layer_ffn_hidden_at(layer),
+                 static_cast<int64_t>(global ? 734 : 367));
+  }
+  LLM_CHECK_EQ(static_cast<int64_t>(par.rope_freqs.size()),
+               static_cast<int64_t>(64));
+  for (std::size_t i = 0; i < par.rope_freqs.size(); ++i) {
+    LLM_CHECK_EQ(par.rope_freqs[i] == 1.0f, i < 16);
+  }
+  // Бюджет bare второго масштаба (5 999 360) с точностью 0.1%; gemma3 и
+  // qwen3_par второго масштаба — тоже.
+  const int64_t reference =
+      ModelConfig::by_name("bare:d_model=256,n_heads=8,n_kv_heads=8,"
+                           "ffn_hidden=903")
+          .parameter_count();
+  LLM_CHECK_EQ(reference, static_cast<int64_t>(5999360));
+  const std::vector<ModelConfig> others = {
+      par,
+      ModelConfig::by_name("gemma3:d_model=256,n_heads=8,n_kv_heads=4,"
+                           "head_dim_override=64,ffn_hidden=732"),
+      ModelConfig::by_name("qwen3:d_model=256,n_layers=6,n_heads=8,"
+                           "n_kv_heads=4,head_dim_override=64,"
+                           "ffn_hidden=732")};
+  for (const ModelConfig& other : others) {
+    LLM_CHECK_LT(std::abs(other.parameter_count() - reference) * 1000,
+                 reference);
+  }
+  Model model(par, 5);
+  LLM_CHECK_EQ(model.parameter_count(), par.parameter_count());
+  const std::vector<int32_t> ids = random_ids(8, par.vocab_size, 2);
+  const llm::Tensor logits = model.forward(ids, 1, 8).value().contiguous();
+  for (int64_t i = 0; i < logits.numel(); ++i) {
+    LLM_CHECK(std::isfinite(logits.data()[i]));
+  }
+}
+
 LLM_TEST(Model, Gemma4ParPresetKeepsGemma4MechanismsAtBareBudget) {
   const ModelConfig par = ModelConfig::by_name("gemma4_par");
   LLM_CHECK(par == ModelConfig::gemma4_par());

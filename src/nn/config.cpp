@@ -1207,26 +1207,28 @@ ModelConfig ModelConfig::bare() {
   return config;
 }
 
-ModelConfig ModelConfig::gemma4_par() {
+ModelConfig ModelConfig::gemma4_par(int64_t width_scale, int64_t local_ffn) {
+  LLM_CHECK_MSG(width_scale >= 1, "gemma4_par: width_scale должен быть >= 1");
+  LLM_CHECK_MSG(local_ffn >= 1, "gemma4_par: local_ffn должен быть >= 1");
   ModelConfig config = gemma4();
-  config.d_model = 128;
-  config.head_dim_override = 64;
-  // Локальные слои — голова 32, глобальные — 64; FFN глобальных вдвое шире.
-  config.layer_head_dim.assign(10, 32);
+  config.d_model = 128 * width_scale;
+  config.head_dim_override = 64 * width_scale;
+  // Локальные слои — голова 32, глобальные — 64 (умножаются на width_scale);
+  // FFN глобальных вдвое шире.
+  config.layer_head_dim.assign(10, 32 * width_scale);
   config.layer_ffn_hidden.assign(10, 0);
-  const int64_t local_ffn = 109;
   for (int64_t layer = 0; layer < config.n_layers; ++layer) {
     const bool global = !config.layer_is_sliding(layer);
     config.layer_ffn_hidden[static_cast<std::size_t>(layer)] =
         global ? 2 * local_ffn : local_ffn;
     if (global) {
-      config.layer_head_dim[static_cast<std::size_t>(layer)] = 64;
+      config.layer_head_dim[static_cast<std::size_t>(layer)] = 64 * width_scale;
     }
   }
   config.ffn_hidden = local_ffn;
-  // Частичный RoPE глобальных слоёв: первая четверть пар из 32 (длина = 64/2).
-  config.rope_freqs.assign(32, 1.0e30f);
-  for (int i = 0; i < 8; ++i) {
+  // Частичный RoPE глобальных слоёв: первая четверть пар (длина головы / 2).
+  config.rope_freqs.assign(static_cast<std::size_t>(32 * width_scale), 1.0e30f);
+  for (int64_t i = 0; i < 8 * width_scale; ++i) {
     config.rope_freqs[static_cast<std::size_t>(i)] = 1.0f;
   }
   config.validate();
@@ -2308,6 +2310,9 @@ ModelConfig ModelConfig::by_name(const std::string& name) {
     config = bare();
   } else if (base_name == "gemma4_par") {
     config = gemma4_par();
+  } else if (base_name == "gemma4_par2") {
+    // Второй масштаб (~6 млн): ширина вдвое больше, local_ffn под бюджет bare2.
+    config = gemma4_par(2, 367);
   } else if (base_name == "tiny") {
     config = tiny();
   } else if (base_name == "small") {

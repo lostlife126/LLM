@@ -35,6 +35,22 @@ MODELS = {
     "gemma4_par": "gemma4_par",
 }
 
+# Второй масштаб (~6.0M параметров, d_model=256): ширина вдвое больше, число
+# слоёв то же, головы добавлены пропорционально (bare: 8 голов по 32). Бюджеты
+# подогнаны под bare (5 999 360): gemma3 и qwen3_par — ffn_hidden=732
+# (6 001 664 и 5 998 592), gemma4_par2 — local_ffn под тот же бюджет.
+# qwen4 на втором масштабе не считается: на первом он хуже всех на 0.25 нат
+# при любом lr, а прогон в 3-4 раза дороже.
+MODELS_6M = {
+    "bare": "bare:d_model=256,n_heads=8,n_kv_heads=8,ffn_hidden=903",
+    "gemma3": ("gemma3:d_model=256,n_heads=8,n_kv_heads=4,"
+               "head_dim_override=64,ffn_hidden=732"),
+    "qwen3_par": ("qwen3:d_model=256,n_layers=6,n_heads=8,n_kv_heads=4,"
+                  "head_dim_override=64,ffn_hidden=732"),
+    "gemma4_par": "gemma4_par2",
+}
+SCALES = {"1.5m": MODELS, "6m": MODELS_6M}
+
 # Сетка lr: логарифмическая. Если лучшее значение на краю — сетку надо
 # расширить (select печатает предупреждение).
 # Полная сетка. Не каждая модель обязана пройти все значения: если лучший lr
@@ -89,6 +105,12 @@ def train_env(args, lr):
     env["LLM_WEIGHT_DECAY"] = repr(FIXED["weight_decay"])
     env["LLM_EVAL_BATCHES"] = "-1"          # полная проверочная часть
     env["LLM_TEST_FRACTION"] = repr(FIXED["test_fraction"])
+    # Общий для всех моделей рецепт (EMA, PPMI-инициализация и т. п.).
+    for item in getattr(args, "env", None) or []:
+        name, sep, value = item.partition("=")
+        if not sep or not name.startswith("LLM_"):
+            raise SystemExit("--env ожидает LLM_ИМЯ=значение, получено %r" % item)
+        env[name] = value
     return env
 
 
@@ -296,11 +318,17 @@ def cmd_compare(args):
 
 
 def main():
+    global MODELS
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["sweep", "select", "final", "test", "compare"])
     parser.add_argument("--models", default=",".join(MODELS))
     parser.add_argument("--out", default="results/aurelia/stage0")
+    parser.add_argument("--scale", default="1.5m", choices=sorted(SCALES),
+                        help="масштаб моделей: набор спецификаций")
+    parser.add_argument("--env", action="append", default=[],
+                        help="LLM_ИМЯ=значение для обучения (повторяемый): "
+                             "общий рецепт, одинаковый для всех моделей")
     parser.add_argument("--corpus", default="data/tinyshakespeare.txt")
     parser.add_argument("--vocab", default="data/shakespeare-1024.bpe")
     parser.add_argument("--train", default="build/train")
@@ -313,6 +341,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    MODELS = SCALES[args.scale]
+    for item in args.env:
+        if "=" not in item or not item.startswith("LLM_"):
+            raise SystemExit("--env ожидает LLM_ИМЯ=значение, получено %r" % item)
     if args.steps > 0:
         FIXED["steps"] = args.steps
         print("ВНИМАНИЕ: --steps %d вместо протокольных 2000" % args.steps)
