@@ -121,6 +121,13 @@ def run_one(args, model, lr, seed):
         print("пропуск (готово): %s lr=%s seed=%d" % (model, fmt_lr(lr), seed))
         return
     os.makedirs(run_dir(args.out, model, lr, seed), exist_ok=True)
+    # Незаконченный прогон (контейнер перезапустили, процесс прервали) всегда
+    # начинается с нуля: остаток снимка *.resume не хранит усреднённые веса
+    # EMA, и обучение отказывается продолжать с него.
+    stale = ckpt + ".resume"
+    if os.path.exists(stale) and not args.dry_run:
+        os.remove(stale)
+        print("  удалён снимок незаконченного прогона: %s" % stale)
     command = [args.train, args.corpus, args.vocab, MODELS[model],
                str(FIXED["steps"]), str(FIXED["batch"]),
                repr(args.dropout if args.dropout is not None
