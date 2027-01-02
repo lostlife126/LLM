@@ -4,6 +4,7 @@
 Подкоманды (порядок работы):
 
   sweep    подбор скорости обучения для каждой базовой модели (seeds отбора);
+  refine   расширять сетку lr, пока лучшее значение лежит на краю пройденного;
   select   выбрать лучший lr по проверочным потерям, пометить границы сетки;
   final    5 сидов каждой модели на выбранном lr (seeds приёмки);
   test     один раз оценить отложенную тестовую часть (флаг-защита);
@@ -56,7 +57,7 @@ SCALES = {"1.5m": MODELS, "6m": MODELS_6M}
 # Полная сетка. Не каждая модель обязана пройти все значения: если лучший lr
 # модели оказался на краю пройденного, сетку для неё расширяют (select
 # предупреждает), и достаточно догнать недостающие значения.
-LR_GRID = [1e-4, 2e-4, 3e-4, 5e-4, 7e-4, 1e-3, 1.4e-3, 2e-3, 3e-3]
+LR_GRID = [1e-4, 2e-4, 3e-4, 5e-4, 7e-4, 1e-3, 1.4e-3, 2e-3, 3e-3, 4e-3, 6e-3]
 
 SWEEP_SEEDS = [2001, 2002]          # на них принимаются решения об lr
 FINAL_SEEDS = [1234, 1235, 1236, 1237, 1238]
@@ -202,6 +203,52 @@ def cmd_select(args):
     print("\nзаписано: %s" % target)
 
 
+def mean_val(args, model, lr, seeds):
+    values = [val_loss(args, model, lr, s) for s in seeds]
+    if any(v is None for v in values):
+        return None
+    return sum(values) / len(values)
+
+
+def cmd_refine(args):
+    """Расширять сетку lr, пока лучшее значение лежит на краю пройденного.
+
+    Для каждой модели: если лучший lr — самый большой (самый маленький) из
+    пройденных, а в LR_GRID есть следующее значение, оно проходится на сидах
+    отбора, и проверка повторяется. Останавливается, когда лучший lr внутри
+    пройденного или сетка кончилась (тогда печатает ТРЕБУЕТ РЕШЕНИЯ).
+    """
+    seeds = [int(x) for x in args.seeds.split(",")] if args.seeds else SWEEP_SEEDS
+    grid = sorted(LR_GRID)
+    for model in chosen_models(args):
+        while True:
+            tried = [lr for lr in grid if mean_val(args, model, lr, seeds) is not None]
+            if len(tried) < 2:
+                raise SystemExit("%s: для refine нужно минимум два пройденных lr"
+                                 % model)
+            best = min(tried, key=lambda lr: mean_val(args, model, lr, seeds))
+            index = grid.index(best)
+            if best == tried[-1] and index + 1 < len(grid):
+                following = grid[index + 1]
+            elif best == tried[0] and index > 0:
+                following = grid[index - 1]
+            else:
+                if best in (tried[0], tried[-1]):
+                    print("%s: ТРЕБУЕТ РЕШЕНИЯ: лучший lr=%s на краю всей "
+                          "сетки LR_GRID" % (model, fmt_lr(best)))
+                else:
+                    print("%s: лучший lr=%s внутри пройденного [%s .. %s]"
+                          % (model, fmt_lr(best), fmt_lr(tried[0]),
+                             fmt_lr(tried[-1])))
+                break
+            print("%s: лучший lr=%s на краю, добавляю lr=%s"
+                  % (model, fmt_lr(best), fmt_lr(following)))
+            for seed in seeds:
+                run_one(args, model, following, seed)
+            if args.dry_run:
+                break
+
+
 def load_best(args):
     target = os.path.join(args.out, "best_lr.json")
     if not os.path.exists(target):
@@ -322,7 +369,7 @@ def main():
     global MODELS
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["sweep", "select", "final", "test", "compare"])
+    parser.add_argument("command", choices=["sweep", "refine", "select", "final", "test", "compare"])
     parser.add_argument("--models", default=",".join(MODELS))
     parser.add_argument("--out", default="results/aurelia/stage0")
     parser.add_argument("--scale", default="1.5m", choices=sorted(SCALES),
@@ -352,8 +399,9 @@ def main():
     if args.steps > 0:
         FIXED["steps"] = args.steps
         print("ВНИМАНИЕ: --steps %d вместо протокольных 2000" % args.steps)
-    {"sweep": cmd_sweep, "select": cmd_select, "final": cmd_final,
-     "test": cmd_test, "compare": cmd_compare}[args.command](args)
+    {"sweep": cmd_sweep, "refine": cmd_refine, "select": cmd_select,
+     "final": cmd_final, "test": cmd_test,
+     "compare": cmd_compare}[args.command](args)
 
 
 if __name__ == "__main__":
